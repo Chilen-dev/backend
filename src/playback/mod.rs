@@ -5,8 +5,9 @@ pub(crate) mod state;
 mod tests;
 
 use std::{
+    ops::Deref,
     path::PathBuf,
-    sync::{Arc, LazyLock, RwLock},
+    sync::{Arc, LazyLock, RwLock, RwLockReadGuard},
     thread,
     time::Duration,
 };
@@ -20,8 +21,8 @@ use crate::{
     Error,
     music_lib::{Track, tracks_from_m3u8, tracks_from_paths},
     playback::state::{
-        PLAYER_STATE, background_save_state, restore_state_from_cache, unwrap_state_mut,
-        unwrap_state_ref,
+        PLAYER_STATE, background_save_state, player_state_mut, player_state_ref,
+        restore_state_from_cache,
     },
 };
 
@@ -161,9 +162,28 @@ static PLAYER_HANDLE: LazyLock<Arc<RwLock<Option<Arc<rodio::Player>>>>> =
 pub(crate) static PLAYER_HANDLE: LazyLock<Arc<RwLock<Option<Arc<rodio::Player>>>>> =
     LazyLock::new(|| Arc::new(RwLock::new(None)));
 
-pub(crate) fn player_handle() -> Result<Arc<rodio::Player>, Error> {
-    if let Some(player) = PLAYER_HANDLE.read().unwrap().clone() {
-        Ok(player)
+/// A read-locked view of the audio [`Player`], guaranteed to be connected by [`player_handle`].
+pub(crate) struct PlayerHandleRef(RwLockReadGuard<'static, Option<Arc<Player>>>);
+
+impl Deref for PlayerHandleRef {
+    type Target = Player;
+
+    fn deref(&self) -> &Self::Target {
+        // Guaranteed to be `Some` by the acquiring function.
+        self.0
+            .as_ref()
+            .map(Arc::as_ref)
+            .expect("player handle should be connected")
+    }
+}
+
+/// Reads the audio player handle, acquiring the lock here so call sites cannot forget it.
+///
+/// Fails with [`Error::PlayerNotConnected`] when the handle is not initialized.
+pub(crate) fn player_handle() -> Result<PlayerHandleRef, Error> {
+    let guard = PLAYER_HANDLE.read().unwrap();
+    if guard.is_some() {
+        Ok(PlayerHandleRef(guard))
     } else {
         warn!("The player handle is not connected");
         Err(Error::PlayerNotConnected)
@@ -173,8 +193,7 @@ pub(crate) fn player_handle() -> Result<Arc<rodio::Player>, Error> {
 /// Play the current track or a track at a specified index in the queue.
 pub fn play(index: Option<usize>) -> Result<(), Error> {
     let player = player_handle()?;
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     if let Some(id) = index {
         trace!("Playing a track at index {id}");
         let track = match state.play_track(id) {
@@ -240,8 +259,7 @@ pub fn pause() -> Result<(), Error> {
         // FIX: Audio popping by adding a 10ms fade out effect here
         // NOTE: This is a missing feature in Rodio, see https://github.com/RustAudio/rodio/issues/889
         player.pause();
-        let mut state_guard = PLAYER_STATE.write().unwrap();
-        let state = unwrap_state_mut(state_guard.as_mut())?;
+        let mut state = player_state_mut()?;
         state.set_playback_state(PlaybackState::Paused);
         Ok(())
     }
@@ -254,8 +272,7 @@ pub fn stop() -> Result<(), Error> {
         Err(Error::PlayerStopped)
     } else {
         player.stop();
-        let mut state_guard = PLAYER_STATE.write().unwrap();
-        let state = unwrap_state_mut(state_guard.as_mut())?;
+        let mut state = player_state_mut()?;
         state.set_playback_state(PlaybackState::Stopped);
         Ok(())
     }
@@ -263,22 +280,19 @@ pub fn stop() -> Result<(), Error> {
 
 pub fn toggle_playing() -> Result<(), Error> {
     trace!("Toggling playback state");
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     let playback_state = state.playback_state;
+
     match playback_state {
-        PlaybackState::Paused => {
-            drop(state_guard);
-            play(None)
-        }
+        PlaybackState::Paused => play(None),
         PlaybackState::Playing => {
-            drop(state_guard);
+            drop(state);
             pause()
         }
         PlaybackState::Stopped => {
             if state.current().is_some() {
                 let pos = state.position;
-                drop(state_guard);
+                drop(state);
                 play(Some(pos))
             } else {
                 Err(Error::QueueEmpty)
@@ -289,15 +303,13 @@ pub fn toggle_playing() -> Result<(), Error> {
 
 #[cfg(feature = "mpris")]
 pub(crate) fn get_playback_state() -> Result<PlaybackState, Error> {
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     Ok(state.playback_state)
 }
 
 #[cfg(feature = "mpris")]
 pub(crate) fn get_current_meta() -> Result<Option<mpris_server::Metadata>, Error> {
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     match state.current() {
         Some(track) => Ok(Some(mpris::get_meta(track, state.position))),
         None => Ok(None),
@@ -306,22 +318,19 @@ pub(crate) fn get_current_meta() -> Result<Option<mpris_server::Metadata>, Error
 
 #[cfg(feature = "mpris")]
 pub(crate) fn get_loop_state() -> Result<LoopState, Error> {
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     Ok(state.loop_state)
 }
 
 #[cfg(feature = "mpris")]
 pub(crate) fn get_shuffle_state() -> Result<ShuffleState, Error> {
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     Ok(state.shuffle_state)
 }
 
 #[cfg(feature = "mpris")]
 pub(crate) fn get_player_position() -> Result<Duration, Error> {
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     Ok(state.player_position)
 }
 
@@ -333,29 +342,25 @@ pub(crate) fn get_player_volume() -> Result<PlayerVolume, Error> {
 
 #[cfg(feature = "mpris")]
 pub(crate) fn can_play() -> Result<bool, Error> {
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     Ok(state.can_play())
 }
 
 #[cfg(feature = "mpris")]
 pub(crate) fn can_pause() -> Result<bool, Error> {
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     Ok(state.playback_state == PlaybackState::Playing)
 }
 
 #[cfg(feature = "mpris")]
 pub(crate) fn can_go_next() -> Result<bool, Error> {
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     Ok(state.can_go_next())
 }
 
 #[cfg(feature = "mpris")]
 pub(crate) fn can_go_previous() -> Result<bool, Error> {
-    let state_guard = PLAYER_STATE.read().unwrap();
-    let state = unwrap_state_ref(state_guard.as_ref())?;
+    let state = player_state_ref()?;
     Ok(state.can_go_previous())
 }
 
@@ -439,8 +444,7 @@ pub fn open_uri(uri: PathBuf) -> Result<(), Error> {
 /// if shuffle is enabled.
 pub fn play_new_queue(queue: impl Into<Queue>, index: Option<usize>) -> Result<(), Error> {
     let queue = queue.into();
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     state.play_new_queue(queue, index);
 
     let player = player_handle()?;
@@ -472,8 +476,7 @@ pub fn play_new_queue(queue: impl Into<Queue>, index: Option<usize>) -> Result<(
 pub fn set_queue(queue: impl Into<Queue>) -> Result<(), Error> {
     trace!("Setting a new queue");
     let queue = queue.into();
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     state.set_queue(queue);
     let player = player_handle()?;
     player.stop();
@@ -497,8 +500,7 @@ pub fn set_queue(queue: impl Into<Queue>) -> Result<(), Error> {
 
 pub fn append_to_queue(queue: &mut Vec<Arc<Track>>) -> Result<(), Error> {
     trace!("Appending tracks to queue");
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     state.append_tracks(queue);
     background_save_state(state.clone());
     Ok(())
@@ -506,8 +508,7 @@ pub fn append_to_queue(queue: &mut Vec<Arc<Track>>) -> Result<(), Error> {
 
 pub fn remove_from_queue(indices: Vec<usize>) -> Result<(), Error> {
     trace!("Removing {} tracks from queue", indices.len());
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     let previous = state.current().cloned();
     state.remove_tracks(indices)?;
     let player = player_handle()?;
@@ -537,8 +538,7 @@ pub fn remove_from_queue(indices: Vec<usize>) -> Result<(), Error> {
 
 pub fn skip_next() -> Result<(), Error> {
     trace!("Skipping to the next track");
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     if let Some(track) = state.next_track() {
         let player = player_handle()?;
         match track.open_source() {
@@ -569,8 +569,7 @@ pub fn skip_next() -> Result<(), Error> {
 
 pub fn skip_previous() -> Result<(), Error> {
     trace!("Skipping to the previous track");
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
 
     let guard = crate::CONFIG.read().unwrap();
     let config = guard.as_ref().unwrap();
@@ -578,7 +577,7 @@ pub fn skip_previous() -> Result<(), Error> {
         && state.player_position > threshold
     {
         trace!("Player position above skip threshold, resetting player position instead");
-        drop(state_guard);
+        drop(state);
         return set_player_position(Duration::ZERO);
     }
 
@@ -612,8 +611,7 @@ pub fn skip_previous() -> Result<(), Error> {
 
 pub fn set_loop_state(loop_state: LoopState) -> Result<(), Error> {
     trace!("Setting loop state to {loop_state:?}");
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     state.set_loop_state(loop_state);
     background_save_state(state.clone());
     Ok(())
@@ -621,17 +619,16 @@ pub fn set_loop_state(loop_state: LoopState) -> Result<(), Error> {
 
 pub fn cycle_loop_state() -> Result<(), Error> {
     trace!("Cycling loop state");
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
-    state.set_loop_state(state.loop_state.cycle());
+    let mut state = player_state_mut()?;
+    let new_loop = state.loop_state.cycle();
+    state.set_loop_state(new_loop);
     background_save_state(state.clone());
     Ok(())
 }
 
 pub fn set_shuffle_state(shuffle_state: ShuffleState) -> Result<(), Error> {
     trace!("Setting shuffle state to {shuffle_state:?}");
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     state.set_shuffle_state(shuffle_state);
     background_save_state(state.clone());
     Ok(())
@@ -639,8 +636,7 @@ pub fn set_shuffle_state(shuffle_state: ShuffleState) -> Result<(), Error> {
 
 pub fn toggle_shuffle_state() -> Result<(), Error> {
     trace!("Toggling shuffle state");
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     let shuffle_state = state.shuffle_state.toggle();
     trace!("Setting shuffle state to {shuffle_state:?}");
     state.set_shuffle_state(shuffle_state);
@@ -651,8 +647,7 @@ pub fn toggle_shuffle_state() -> Result<(), Error> {
 pub fn set_player_position(position: Duration) -> Result<(), Error> {
     trace!("Setting player position to {:?}", position.as_secs());
     let player = player_handle()?;
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     if state.playback_state == PlaybackState::Stopped {
         return Err(Error::PlayerStopped);
     }
@@ -661,7 +656,7 @@ pub fn set_player_position(position: Duration) -> Result<(), Error> {
     } else if let Some(track) = state.current()
         && position > track.duration
     {
-        drop(state_guard);
+        drop(state);
         skip_next()
     } else if let Err(e) = player.try_seek(position) {
         error!("Could not set player position: {e}");
@@ -734,8 +729,7 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
     let pos = match delta {
         SignedDuration::Positive(positive_dur) => {
             let current_track = {
-                let mut state_guard = PLAYER_STATE.write().unwrap();
-                let state = unwrap_state_mut(state_guard.as_mut())?;
+                let state = player_state_mut()?;
                 state.current().cloned()
             };
 
@@ -763,9 +757,7 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
         error!("Could not set player position: {e}");
         Err(Error::SeekNotSupported)
     } else {
-        let mut state_guard = PLAYER_STATE.write().unwrap();
-        let state = unwrap_state_mut(state_guard.as_mut())?;
-        state.set_player_position(pos);
+        player_state_mut()?.set_player_position(pos);
         Ok(())
     }
 }
@@ -774,8 +766,7 @@ pub fn set_player_volume(volume: PlayerVolume) -> Result<(), Error> {
     trace!("Setting player volume to {:?}", volume);
     let player = player_handle()?;
     player.set_volume(volume.get());
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
+    let mut state = player_state_mut()?;
     state.set_player_volume(volume);
     background_save_state(state.clone());
     Ok(())

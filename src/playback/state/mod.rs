@@ -5,7 +5,7 @@ use std::{
     fs::{File, read},
     io::Write,
     path::PathBuf,
-    sync::{Arc, LazyLock, RwLock},
+    sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread,
     time::Duration,
 };
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use rand::seq::SliceRandom;
 use serde_json::{Deserializer, Serializer};
+use std::ops::{Deref, DerefMut};
 
 use crate::{
     Error,
@@ -780,19 +781,56 @@ static STATE_FILE: LazyLock<PathBuf> = LazyLock::new(|| {
 pub(crate) static PLAYER_STATE: LazyLock<Arc<RwLock<Option<PlayerState>>>> =
     LazyLock::new(|| Arc::new(RwLock::new(None)));
 
-pub(crate) fn unwrap_state_ref(maybe_state: Option<&PlayerState>) -> Result<&PlayerState, Error> {
-    match maybe_state {
-        Some(state) => Ok(state),
-        None => Err(Error::StateNotInitialized),
+/// A read-locked view of the [`PlayerState`], guaranteed to be initialized by [`player_state_ref`].
+pub(crate) struct PlayerStateRef(RwLockReadGuard<'static, Option<PlayerState>>);
+
+impl Deref for PlayerStateRef {
+    type Target = PlayerState;
+
+    fn deref(&self) -> &Self::Target {
+        // Guaranteed to be `Some` by the acquiring function.
+        self.0.as_ref().expect("player state should be initialized")
     }
 }
 
-pub(crate) fn unwrap_state_mut(
-    maybe_state: Option<&mut PlayerState>,
-) -> Result<&mut PlayerState, Error> {
-    match maybe_state {
-        Some(state) => Ok(state),
-        None => Err(Error::StateNotInitialized),
+/// A write-locked view of the [`PlayerState`], guaranteed to be initialized by [`player_state_mut`].
+pub(crate) struct PlayerStateMut(RwLockWriteGuard<'static, Option<PlayerState>>);
+
+impl Deref for PlayerStateMut {
+    type Target = PlayerState;
+
+    fn deref(&self) -> &Self::Target {
+        // Guaranteed to be `Some` by the acquiring function.
+        self.0.as_ref().expect("player state should be initialized")
+    }
+}
+
+impl DerefMut for PlayerStateMut {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // Guaranteed to be `Some` by the acquiring function.
+        self.0.as_mut().expect("player state should be initialized")
+    }
+}
+
+/// Reads the [`PlayerState`], acquiring the lock here so call sites cannot forget it.
+///
+/// Fails with [`Error::StateNotInitialized`] if the state was not initialized yet.
+pub(crate) fn player_state_ref() -> Result<PlayerStateRef, Error> {
+    let guard = PLAYER_STATE.read().unwrap();
+    if guard.is_some() {
+        Ok(PlayerStateRef(guard))
+    } else {
+        Err(Error::StateNotInitialized)
+    }
+}
+
+/// The mutable counterpart of [`player_state_ref`].
+pub(crate) fn player_state_mut() -> Result<PlayerStateMut, Error> {
+    let guard = PLAYER_STATE.write().unwrap();
+    if guard.is_some() {
+        Ok(PlayerStateMut(guard))
+    } else {
+        Err(Error::StateNotInitialized)
     }
 }
 

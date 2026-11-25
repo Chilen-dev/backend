@@ -19,7 +19,7 @@ use crate::{
     playback::{
         self, Error, LoopState, PlaybackState, PlayerVolume, SUPPORTED_MIME_TYPES, ShuffleState,
         SignedDuration, open_uri,
-        state::{self, PLAYER_STATE},
+        state::{self, player_state_ref},
     },
 };
 
@@ -419,8 +419,7 @@ impl PlayerInterface for MprisInterface {
     }
 
     async fn can_seek(&self) -> mpris_server::zbus::fdo::Result<bool> {
-        let state_guard = PLAYER_STATE.read().unwrap();
-        match state::unwrap_state_ref(state_guard.as_ref()) {
+        match player_state_ref() {
             Ok(state) => Ok(state.can_seek()),
             Err(e) => {
                 error!("Could not check if the player can seek: {e}");
@@ -463,14 +462,11 @@ async fn start_server(identity: String, identifier: &str) -> Result<(), mpris_se
         }
     };
 
-    let state = {
-        let state_guard = playback::state::PLAYER_STATE.read().unwrap();
-        match playback::state::unwrap_state_ref(state_guard.as_ref()) {
-            Ok(state) => state.clone(),
-            Err(e) => {
-                error!("Could not get the initial server properties: {e}");
-                playback::state::PlayerState::default()
-            }
+    let state = match player_state_ref() {
+        Ok(state) => state.clone(),
+        Err(e) => {
+            error!("Could not get the initial server properties: {e}");
+            state::PlayerState::default()
         }
     };
 
