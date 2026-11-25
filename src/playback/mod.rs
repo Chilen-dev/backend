@@ -546,7 +546,7 @@ pub fn skip_next() -> Result<(), Error> {
         let player = player_handle()?;
         match track.open_source() {
             Ok(source) => {
-                state.set_player_position(Duration::default());
+                state.set_player_position(Duration::ZERO);
                 state.set_playback_state(PlaybackState::Playing);
                 player.clear();
                 player.append(source);
@@ -582,14 +582,14 @@ pub fn skip_previous() -> Result<(), Error> {
     {
         trace!("Player position above skip threshold, resetting player position instead");
         drop(state_guard);
-        return set_player_position(Duration::default());
+        return set_player_position(Duration::ZERO);
     }
 
     if let Some(track) = state.previous_track() {
         let player = player_handle()?;
         match track.open_source() {
             Ok(source) => {
-                state.set_player_position(Duration::default());
+                state.set_player_position(Duration::ZERO);
                 state.set_playback_state(PlaybackState::Playing);
                 player.clear();
                 player.append(source);
@@ -685,11 +685,15 @@ pub fn set_player_position(position: Duration) -> Result<(), Error> {
     }
 }
 
-/// When seeking, if the resulting position would result in a value less than this threshold, set
+/// When seeking, if the resulting position would result in a value smaller than this threshold, set
 /// the position to 0s.
 ///
 /// Similarly, if the difference between the duration of the current track and the resulting
 /// position would be smaller than this value, skip to the next track.
+///
+/// This is to avoid the track not playing from the start when the user likely intends to seek to
+/// the start or playing for a split second when the user likely meant to skip to the next track by
+/// seeking forward.
 static SEEK_ROUND_THRESHOLD: Duration = Duration::from_secs(1);
 
 // TODO: Add mime type(s) for M3U8 files (if it makes sense)
@@ -730,7 +734,7 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
             SignedDuration::Positive(dur) => dur,
             SignedDuration::Negative(dur) => dur,
         };
-        if dur == Duration::default() {
+        if dur == Duration::ZERO {
             info!("Refusing to seek by 0s");
             return Err(Error::InvalidDuration);
         }
@@ -766,7 +770,7 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
             trace!("Seeking player by -{negative_dur:?}");
             let sub = player.get_pos().saturating_sub(negative_dur);
             if sub < SEEK_ROUND_THRESHOLD {
-                Duration::default()
+                Duration::ZERO
             } else {
                 sub
             }
@@ -846,7 +850,7 @@ pub(crate) fn init(
                 player.pause();
                 if let Err(e) = player.try_seek(state.player_position) {
                     error!("Couldn't set initial player position: {e}");
-                    state.set_player_position(Duration::default());
+                    state.set_player_position(Duration::ZERO);
                 }
                 drop(player_guard);
             }
@@ -873,7 +877,7 @@ pub(crate) fn init(
         if !player.is_paused() && !player.empty() {
             state.increment_player_position(sleep_duration);
         } else if player.empty() && state.is_playing() {
-            state.set_player_position(Duration::default());
+            state.set_player_position(Duration::ZERO);
             let track = match state.next_track() {
                 Some(track) => track,
                 None => {

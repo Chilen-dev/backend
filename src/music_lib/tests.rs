@@ -20,7 +20,7 @@ fn unique_playlists(count: usize) -> Vec<Playlist> {
         playlists.push(Playlist {
             name: ("Test".to_owned() + &i.to_string()).into_boxed_str(),
             tracks: Box::new([]),
-            duration: Duration::default(),
+            duration: Duration::ZERO,
             unmatched: Box::new([]),
             id: i as u64,
             cover: Cover::none(),
@@ -35,7 +35,7 @@ fn playlist_track_removal() {
     let mut playlist = Playlist {
         name: "Test".to_string().into(),
         tracks: tracks.clone(),
-        duration: Duration::default(),
+        duration: Duration::ZERO,
         unmatched: Box::new([]),
         id: 0,
         cover: Cover::none(),

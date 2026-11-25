@@ -388,7 +388,7 @@ impl PlayerState {
         }
         .send();
         self.on_track_changed();
-        self.set_player_position(Duration::default());
+        self.set_player_position(Duration::ZERO);
     }
 
     pub(crate) fn append_tracks(&mut self, tracks: &mut Vec<Arc<Track>>) {
@@ -471,7 +471,7 @@ impl PlayerState {
         }
         self.position = self.position.saturating_sub(position_shift);
         if prev_track != self.current().cloned() {
-            self.set_player_position(Duration::default());
+            self.set_player_position(Duration::ZERO);
             self.on_track_changed();
         }
 
@@ -621,7 +621,7 @@ impl PlayerState {
     pub(crate) fn set_playback_state(&mut self, playback_state: PlaybackState) {
         self.playback_state = playback_state;
         if self.playback_state == PlaybackState::Stopped {
-            self.set_player_position(Duration::default());
+            self.set_player_position(Duration::ZERO);
         }
         self.on_playback_state_changed();
     }
@@ -630,7 +630,7 @@ impl PlayerState {
         if index < self.tracks.len() {
             self.position = index;
             self.on_track_changed();
-            self.set_player_position(Duration::default());
+            self.set_player_position(Duration::ZERO);
             self.current()
         } else {
             None

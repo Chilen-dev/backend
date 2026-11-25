@@ -7,7 +7,8 @@ use crate::{
     EVENT_SENDER,
     music_lib::{Track, get_library},
     playback::{
-        LoopState, PLAYER_HANDLE, PlaybackState, Queue, ShuffleState, set_queue,
+        LoopState, PLAYER_HANDLE, PlaybackState, Queue, ShuffleState, SignedDuration, seek,
+        set_queue,
         state::{PLAYER_STATE, PlayerState},
     },
     tests::setup_test_env,
@@ -172,7 +173,7 @@ fn shuffle_track_stays_the_same() {
 #[test]
 fn test_set_queue() {
     setup_test_env();
-    let lib = get_library().expect("Couldn't get the music library");
+    let lib = get_library();
     let tracks: Vec<_> = lib.tracks;
     set_queue(crate::playback::Queue::Custom {
         label: String::new(),
@@ -185,7 +186,7 @@ fn test_set_queue() {
     let player = player_guard.as_ref().unwrap();
     assert!(player.is_paused());
     assert_eq!(state.playback_state, PlaybackState::Stopped);
-    assert_eq!(state.player_position, Duration::default());
+    assert_eq!(state.player_position, Duration::ZERO);
     assert_eq!(state.position, 0);
     assert_eq!(state.tracks, tracks);
 }
@@ -256,5 +257,65 @@ fn test_set_queue_emits_tracks_changed() {
     assert!(
         found_tracks_changed,
         "set_queue did not emit Event::TracksChanged"
+    );
+}
+
+#[test]
+fn seek_zero_delta_is_rejected() {
+    setup_test_env();
+    let result = seek(SignedDuration::Positive(Duration::ZERO));
+    assert!(matches!(result, Err(crate::Error::InvalidDuration)));
+}
+
+#[test]
+fn seek_on_sub_threshold_track_skips_next() {
+    setup_test_env();
+    let lib = get_library();
+
+    set_queue(Queue::Custom {
+        label: String::new(),
+        tracks: lib.tracks.clone(),
+    })
+    .expect("Couldn't set the queue");
+
+    let mut short = Track::unique_tracks(1).into_iter().next().unwrap();
+    short.duration = Duration::from_millis(500);
+
+    let mut state = PlayerState {
+        tracks: lib.tracks.clone(),
+        ..PlayerState::default()
+    };
+    state.tracks.insert(0, Arc::new(short));
+    *PLAYER_STATE.write().unwrap() = Some(state);
+
+    // Pre-fix, `duration - SEEK_ROUND_THRESHOLD` underflowed and panicked while holding the
+    // `PLAYER_STATE` write lock, poisoning it for every later backend call.
+    seek(SignedDuration::Positive(Duration::from_millis(300)))
+        .expect("Seeking on a sub-threshold track must not panic");
+
+    let state_guard = PLAYER_STATE.read().unwrap();
+    let state = state_guard.as_ref().unwrap();
+    assert_eq!(state.position, 1);
+    assert_eq!(state.playback_state, PlaybackState::Playing);
+}
+
+#[test]
+fn seek_below_round_threshold_seeks_in_place() {
+    setup_test_env();
+    let lib = get_library();
+
+    let state = PlayerState {
+        tracks: lib.tracks.clone(),
+        ..PlayerState::default()
+    };
+    *PLAYER_STATE.write().unwrap() = Some(state);
+
+    seek(SignedDuration::Positive(Duration::from_secs(1)))
+        .expect("Seeking within the threshold must succeed");
+
+    let state_guard = PLAYER_STATE.read().unwrap();
+    assert_eq!(
+        state_guard.as_ref().unwrap().player_position,
+        Duration::from_secs(1)
     );
 }

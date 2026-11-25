@@ -98,9 +98,13 @@ pub(crate) fn unwrap_lib_mut(
 }
 
 #[cfg(test)]
-pub(crate) fn get_library() -> Result<MusicLibrary, Error> {
-    let guard = MUSIC_LIBRARY.read().unwrap();
-    unwrap_lib_ref(guard.as_ref()).cloned()
+pub(crate) fn get_library() -> MusicLibrary {
+    MUSIC_LIBRARY
+        .read()
+        .unwrap()
+        .as_ref()
+        .expect("Couldn't get the music library")
+        .clone()
 }
 
 /// Save the library state to a file.
