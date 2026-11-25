@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use rodio::Player;
 
@@ -25,7 +25,7 @@ pub(crate) fn setup_audio_sink() {
     let player = Player::connect_new(handle.mixer());
     // Mute the player so I don't hear screams of the damned during testing
     player.set_volume(0.0);
-    *PLAYER_HANDLE.write().unwrap() = Some(player);
+    *PLAYER_HANDLE.write().unwrap() = Some(Arc::new(player));
 }
 
 pub(crate) fn setup_music_library() {

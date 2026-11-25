@@ -189,20 +189,25 @@ pub struct Config {
     pub rewind_threshold: Option<Duration>,
 }
 
-pub(crate) static PLAYER_HANDLE: LazyLock<Arc<RwLock<Option<rodio::Player>>>> =
+#[cfg(not(test))]
+static PLAYER_HANDLE: LazyLock<Arc<RwLock<Option<Arc<rodio::Player>>>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(None)));
+#[cfg(test)]
+pub(crate) static PLAYER_HANDLE: LazyLock<Arc<RwLock<Option<Arc<rodio::Player>>>>> =
     LazyLock::new(|| Arc::new(RwLock::new(None)));
 
-pub(crate) fn unwrap_player(maybe_player: Option<&rodio::Player>) -> Result<&rodio::Player, Error> {
-    match maybe_player {
-        Some(player) => Ok(player),
-        None => Err(Error::StateNotInitialized),
+pub(crate) fn player_handle() -> Result<Arc<rodio::Player>, Error> {
+    if let Some(player) = PLAYER_HANDLE.read().unwrap().clone() {
+        Ok(player)
+    } else {
+        warn!("The player handle is not connected");
+        Err(Error::PlayerNotConnected)
     }
 }
 
 /// Play the current track or a track at a specified index in the queue.
 pub fn play(index: Option<usize>) -> Result<(), Error> {
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = unwrap_player(player_guard.as_ref())?;
+    let player = player_handle()?;
     let mut state_guard = PLAYER_STATE.write().unwrap();
     let state = unwrap_state_mut(state_guard.as_mut())?;
     if let Some(id) = index {
@@ -476,8 +481,7 @@ pub fn play_new_queue(queue: impl Into<Queue>, index: Option<usize>) -> Result<(
     let state = unwrap_state_mut(state_guard.as_mut())?;
     state.play_new_queue(queue, index);
 
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = unwrap_player(player_guard.as_ref())?;
+    let player = player_handle()?;
     player.stop();
     if let Some(track) = state.current() {
         match track.open_source() {
@@ -509,8 +513,7 @@ pub fn set_queue(queue: impl Into<Queue>) -> Result<(), Error> {
     let mut state_guard = PLAYER_STATE.write().unwrap();
     let state = unwrap_state_mut(state_guard.as_mut())?;
     state.set_queue(queue);
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = unwrap_player(player_guard.as_ref())?;
+    let player = player_handle()?;
     player.stop();
     if let Some(track) = state.current() {
         match track.open_source() {
@@ -545,8 +548,7 @@ pub fn remove_from_queue(indices: Vec<usize>) -> Result<(), Error> {
     let state = unwrap_state_mut(state_guard.as_mut())?;
     let previous = state.current().cloned();
     state.remove_tracks(indices)?;
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = unwrap_player(player_guard.as_ref())?;
+    let player = player_handle()?;
     if previous.as_ref() != state.current() {
         if let Some(track) = state.current() {
             match track.open_source() {
@@ -576,8 +578,7 @@ pub fn skip_next() -> Result<(), Error> {
     let mut state_guard = PLAYER_STATE.write().unwrap();
     let state = unwrap_state_mut(state_guard.as_mut())?;
     if let Some(track) = state.next_track() {
-        let player_guard = PLAYER_HANDLE.read().unwrap();
-        let player = unwrap_player(player_guard.as_ref())?;
+        let player = player_handle()?;
         match track.open_source() {
             Ok(source) => {
                 state.set_player_position(Duration::default());
@@ -620,8 +621,7 @@ pub fn skip_previous() -> Result<(), Error> {
     }
 
     if let Some(track) = state.previous_track() {
-        let player_guard = PLAYER_HANDLE.read().unwrap();
-        let player = unwrap_player(player_guard.as_ref())?;
+        let player = player_handle()?;
         match track.open_source() {
             Ok(source) => {
                 state.set_player_position(Duration::default());
@@ -820,8 +820,7 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
 
 pub fn set_player_volume(volume: PlayerVolume) -> Result<(), Error> {
     trace!("Setting player volume to {:?}", volume);
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = unwrap_player(player_guard.as_ref())?;
+    let player = player_handle()?;
     player.set_volume(volume.get());
     let mut state_guard = PLAYER_STATE.write().unwrap();
     let state = unwrap_state_mut(state_guard.as_mut())?;
@@ -869,7 +868,7 @@ pub(crate) fn init(
     trace!("Player handle initialized, audio playback should work fine!");
 
     *PLAYER_STATE.write().unwrap() = Some(state);
-    *PLAYER_HANDLE.write().unwrap() = Some(player);
+    *PLAYER_HANDLE.write().unwrap() = Some(Arc::new(player));
 
     let mut state_guard = PLAYER_STATE.write().unwrap();
     let state = state_guard.as_mut().unwrap();
