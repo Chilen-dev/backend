@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::{
     fs::{File, read},
     io::Write,
@@ -348,7 +351,7 @@ impl PlayerState {
         self.queue_source = queue.source();
         self.tracks = queue.tracks();
         self.set_playback_state(PlaybackState::Stopped);
-        if self.shuffle_state.enabled() {
+        if self.shuffle_enabled() {
             self.shuffle();
         }
         Event::QueueSourceChanged(self.queue_source.clone()).send();
@@ -364,23 +367,21 @@ impl PlayerState {
     pub(crate) fn play_new_queue(&mut self, queue: impl Into<Queue>, index: Option<usize>) {
         trace!("Setting a new queue");
         let queue = queue.into();
-        let shuffle_enabled = self.shuffle_state.enabled();
-        if shuffle_enabled {
-            // Setting this manually to prevent needless shuffling
-            self.shuffle_state = ShuffleState::Off;
-        }
-        self.position = index.unwrap_or_default();
         self.queue_source = queue.source();
-        Event::QueueSourceChanged(self.queue_source.clone()).send();
         self.tracks = queue.tracks();
-        if shuffle_enabled {
-            self.shuffle_state = ShuffleState::On;
+
+        self.position = index
+            .unwrap_or_default()
+            .min(self.tracks.len().saturating_sub(1));
+        if self.shuffle_enabled() {
             if index.is_some() {
                 self.shuffle();
             } else {
                 self.full_shuffle();
             }
         }
+
+        Event::QueueSourceChanged(self.queue_source.clone()).send();
         Event::TracksChanged {
             position: self.position,
             tracks: self.tracks.clone(),
@@ -550,7 +551,7 @@ impl PlayerState {
             use mpris_server::Property;
 
             let properties = vec![
-                Property::Shuffle(self.shuffle_state.enabled()),
+                Property::Shuffle(self.shuffle_enabled()),
                 Property::CanGoPrevious(self.can_go_previous()),
                 Property::CanGoNext(self.can_go_next()),
             ];
@@ -727,7 +728,7 @@ impl PlayerState {
         vec![
             Property::PlaybackStatus(mpris::playback_state_2_mpris(&self.playback_state)),
             Property::LoopStatus(mpris::loop_state_2_mpris(&self.loop_state)),
-            Property::Shuffle(self.shuffle_state.enabled()),
+            Property::Shuffle(self.shuffle_enabled()),
             Property::Volume(self.player_volume.get()),
             Property::CanGoNext(self.can_go_next()),
             Property::CanGoPrevious(self.can_go_previous()),
