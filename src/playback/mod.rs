@@ -233,8 +233,7 @@ pub fn play(index: Option<usize>) -> Result<(), Error> {
 
 pub fn pause() -> Result<(), Error> {
     trace!("Pausing the current media");
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = player_guard.as_ref().unwrap();
+    let player = player_handle()?;
     if player.is_paused() {
         Err(Error::PlayerPaused)
     } else {
@@ -250,8 +249,7 @@ pub fn pause() -> Result<(), Error> {
 
 pub fn stop() -> Result<(), Error> {
     trace!("Stopping the playback");
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = player_guard.as_ref().unwrap();
+    let player = player_handle()?;
     if player.empty() {
         Err(Error::PlayerStopped)
     } else {
@@ -329,8 +327,7 @@ pub(crate) fn get_player_position() -> Result<Duration, Error> {
 
 #[cfg(feature = "mpris")]
 pub(crate) fn get_player_volume() -> Result<PlayerVolume, Error> {
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = unwrap_player(player_guard.as_ref())?;
+    let player = player_handle()?;
     Ok(PlayerVolume::new(player.volume()))
 }
 
@@ -653,19 +650,12 @@ pub fn toggle_shuffle_state() -> Result<(), Error> {
 
 pub fn set_player_position(position: Duration) -> Result<(), Error> {
     trace!("Setting player position to {:?}", position.as_secs());
-    let player_guard = PLAYER_HANDLE.read().unwrap();
+    let player = player_handle()?;
     let mut state_guard = PLAYER_STATE.write().unwrap();
     let state = unwrap_state_mut(state_guard.as_mut())?;
     if state.playback_state == PlaybackState::Stopped {
         return Err(Error::PlayerStopped);
     }
-    let player = match player_guard.as_ref() {
-        Some(player) => player,
-        None => {
-            warn!("Cannot set player position, player is not connected");
-            return Err(Error::PlayerNotConnected);
-        }
-    };
     if player.empty() {
         Err(Error::QueueEmpty)
     } else if let Some(track) = state.current()
@@ -740,14 +730,7 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
         }
     }
 
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = match player_guard.as_ref() {
-        Some(player) => player,
-        None => {
-            warn!("Cannot seek, the player is not connected");
-            return Err(Error::PlayerNotConnected);
-        }
-    };
+    let player = player_handle()?;
     let pos = match delta {
         SignedDuration::Positive(positive_dur) => {
             let current_track = {
@@ -844,6 +827,7 @@ pub(crate) fn init(
     if let Some(track) = state.current() {
         match track.open_source() {
             Ok(source) => {
+                // It's fine to unwrap here, since we've just set the handle
                 let player_guard = PLAYER_HANDLE.read().unwrap();
                 let player = player_guard.as_ref().unwrap();
                 player.append(source);
@@ -872,6 +856,8 @@ pub(crate) fn init(
         thread::sleep(sleep_duration);
         let mut state_guard = PLAYER_STATE.write().unwrap();
         let state = state_guard.as_mut().unwrap();
+
+        // Same here, we assume that the handle is valid for as long as this runs
         let player_guard = PLAYER_HANDLE.read().unwrap();
         let player = player_guard.as_ref().unwrap();
         if !player.is_paused() && !player.empty() {

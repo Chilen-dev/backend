@@ -7,7 +7,7 @@ use crate::{
     EVENT_SENDER,
     music_lib::{Track, get_library},
     playback::{
-        LoopState, PLAYER_HANDLE, PlaybackState, Queue, ShuffleState, SignedDuration, seek,
+        LoopState, PlaybackState, Queue, ShuffleState, SignedDuration, player_handle, seek,
         set_queue,
         state::{PLAYER_STATE, PlayerState},
     },
@@ -182,8 +182,7 @@ fn test_set_queue() {
     .expect("Couldn't set the track queue");
     let mut state_guard = PLAYER_STATE.write().unwrap();
     let state = state_guard.as_mut().unwrap();
-    let player_guard = PLAYER_HANDLE.read().unwrap();
-    let player = player_guard.as_ref().unwrap();
+    let player = player_handle().unwrap();
     assert!(player.is_paused());
     assert_eq!(state.playback_state, PlaybackState::Stopped);
     assert_eq!(state.player_position, Duration::ZERO);

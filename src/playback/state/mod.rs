@@ -485,7 +485,7 @@ impl PlayerState {
         Ok(())
     }
 
-    /// Shuffles all tracks in the queue, without preserving the current playing track.
+    /// Shuffles all tracks in the queue, without preserving the currently playing track.
     fn full_shuffle(&mut self) {
         if self.tracks.is_empty() {
             use log::warn;
