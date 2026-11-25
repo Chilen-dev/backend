@@ -725,7 +725,7 @@ pub fn set_player_position(position: Duration) -> Result<(), Error> {
 ///
 /// Similarly, if the difference between the duration of the current track and the resulting
 /// position would be smaller than this value, skip to the next track.
-static SEEK_ROUND_THRESHOLD: LazyLock<Duration> = LazyLock::new(|| Duration::from_secs(1));
+static SEEK_ROUND_THRESHOLD: Duration = Duration::from_secs(1);
 
 // TODO: Add mime type(s) for M3U8 files (if it makes sense)
 /// Mime types supported by the music player.
@@ -760,6 +760,17 @@ static SUPPORTED_MIME_TYPES: LazyLock<Vec<String>> = LazyLock::new(|| {
 });
 
 pub fn seek(delta: SignedDuration) -> Result<(), Error> {
+    {
+        let dur = match delta {
+            SignedDuration::Positive(dur) => dur,
+            SignedDuration::Negative(dur) => dur,
+        };
+        if dur == Duration::default() {
+            info!("Refusing to seek by 0s");
+            return Err(Error::InvalidDuration);
+        }
+    }
+
     let player_guard = PLAYER_HANDLE.read().unwrap();
     let player = match player_guard.as_ref() {
         Some(player) => player,
@@ -768,25 +779,18 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
             return Err(Error::PlayerNotConnected);
         }
     };
-    let mut state_guard = PLAYER_STATE.write().unwrap();
-    let state = unwrap_state_mut(state_guard.as_mut())?;
     let pos = match delta {
         SignedDuration::Positive(positive_dur) => {
-            if positive_dur == Duration::default() {
-                info!("Refusing to seek by 0s");
-                return Err(Error::InvalidDuration);
-            }
-            let sum = match positive_dur.checked_add(player.get_pos()) {
-                Some(sum) => sum,
-                None => {
-                    error!("Overflow detected while seeking, aborting");
-                    return Err(Error::DurationOverflow);
-                }
+            let current_track = {
+                let mut state_guard = PLAYER_STATE.write().unwrap();
+                let state = unwrap_state_mut(state_guard.as_mut())?;
+                state.current().cloned()
             };
-            if let Some(track) = state.current()
-                && sum > track.duration - *SEEK_ROUND_THRESHOLD
+
+            let sum = positive_dur.saturating_add(player.get_pos());
+            if let Some(track) = current_track
+                && sum > track.duration.saturating_sub(SEEK_ROUND_THRESHOLD)
             {
-                drop(state_guard);
                 return skip_next();
             } else {
                 trace!("Seeking player by {positive_dur:?}");
@@ -794,19 +798,9 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
             }
         }
         SignedDuration::Negative(negative_dur) => {
-            if negative_dur == Duration::default() {
-                info!("Refusing to seek by 0s");
-                return Err(Error::InvalidDuration);
-            }
             trace!("Seeking player by -{negative_dur:?}");
-            let sub = match player.get_pos().checked_sub(negative_dur) {
-                Some(sub) => sub,
-                None => {
-                    error!("Overflow detected while seeking");
-                    return Err(Error::DurationOverflow);
-                }
-            };
-            if sub < *SEEK_ROUND_THRESHOLD {
+            let sub = player.get_pos().saturating_sub(negative_dur);
+            if sub < SEEK_ROUND_THRESHOLD {
                 Duration::default()
             } else {
                 sub
@@ -817,6 +811,8 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
         error!("Could not set player position: {e}");
         Err(Error::SeekNotSupported)
     } else {
+        let mut state_guard = PLAYER_STATE.write().unwrap();
+        let state = unwrap_state_mut(state_guard.as_mut())?;
         state.set_player_position(pos);
         Ok(())
     }
