@@ -327,7 +327,7 @@ impl PlayerState {
     }
 
     pub(crate) fn on_playback_state_changed(&self) {
-        trace!("Playback state changed: {}", self.playback_state);
+        trace!("Playback state changed: {:?}", self.playback_state);
 
         Event::PlaybackStateChanged(self.playback_state).send();
 

@@ -41,16 +41,6 @@ pub enum PlaybackState {
     Stopped,
 }
 
-impl std::fmt::Display for PlaybackState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Playing => write!(f, "Playing"),
-            Self::Paused => write!(f, "Paused"),
-            Self::Stopped => write!(f, "Stopped"),
-        }
-    }
-}
-
 /// Specifies how the player loops playback.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LoopState {
@@ -97,25 +87,6 @@ impl ShuffleState {
     }
 }
 
-impl std::fmt::Display for ShuffleState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Off => write!(f, "Off"),
-            Self::On => write!(f, "On"),
-        }
-    }
-}
-
-impl std::fmt::Display for LoopState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Off => write!(f, "Off"),
-            Self::Track => write!(f, "Track"),
-            Self::Playlist => write!(f, "Playlist"),
-        }
-    }
-}
-
 /// Signed duration type used for seeking.
 ///
 /// This is just a bare bones type that shouldn't be used as a [`Duration`] replacement in most
@@ -148,12 +119,6 @@ pub struct PlayerVolume {
 impl Default for PlayerVolume {
     fn default() -> Self {
         Self { volume: 1.0 }
-    }
-}
-
-impl std::fmt::Display for PlayerVolume {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Player volume: {}", self.volume)
     }
 }
 

@@ -54,22 +54,6 @@ pub struct Track {
     pub date: Option<Timestamp>,
 }
 
-impl std::fmt::Display for Track {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} - {}",
-            self.artists
-                .clone()
-                .unwrap_or(Box::new(["Unknown".to_string().into_boxed_str()]))
-                .join(", "),
-            self.title
-                .clone()
-                .unwrap_or("Unknown".to_string().into_boxed_str()),
-        )
-    }
-}
-
 #[cfg(not(test))]
 use std::{collections::HashSet, sync::RwLock};
 impl Track {

@@ -128,7 +128,7 @@ fn shuffle_track_stays_the_same() {
     let loops = [LoopState::Off, LoopState::Track, LoopState::Playlist];
     for loop_state in loops {
         state.set_loop_state(loop_state);
-        println!("For loop state: {loop_state}");
+        println!("For loop state: {loop_state:?}");
         for i in 0..TEST_ITER_COUNT {
             let pre_track = if loop_state == LoopState::Track {
                 Some(state.current().unwrap().clone())
@@ -149,7 +149,7 @@ fn shuffle_track_stays_the_same() {
                 }
             }
             println!(
-                "i: {i}, position: {}, shuffle: {}, tracks: {}, shuffled_tracks: {}",
+                "i: {i}, position: {}, shuffle: {:?}, tracks: {}, shuffled_tracks: {}",
                 state.position,
                 state.shuffle_state,
                 state.tracks.len(),
