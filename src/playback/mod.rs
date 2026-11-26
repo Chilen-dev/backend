@@ -287,7 +287,10 @@ pub fn toggle_playing() -> Result<(), Error> {
     let playback_state = state.playback_state;
 
     match playback_state {
-        PlaybackState::Paused => play(None),
+        PlaybackState::Paused => {
+            drop(state);
+            play(None)
+        }
         PlaybackState::Playing => {
             drop(state);
             pause()
