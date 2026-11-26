@@ -272,6 +272,7 @@ impl PlayerState {
     }
 
     pub(crate) fn remove_tracks(&mut self, mut indices: Vec<usize>) -> Result<(), Error> {
+        indices.sort_unstable();
         indices.dedup();
         let position_shift = indices.iter().filter(|i| **i < self.position).count();
         let mut to_remove = vec![false; self.tracks.len()];

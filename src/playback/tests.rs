@@ -19,6 +19,24 @@ use crate::{
 const TEST_ITER_COUNT: u32 = 100;
 
 #[test]
+fn remove_tracks_non_adjacent_duplicates() {
+    // Regression for T1.11: non-adjacent duplicates double-counted `position_shift`,
+    // landing the queue on the wrong track.
+    let tracks: Vec<_> = Track::unique_tracks(5).into_iter().map(Arc::new).collect();
+    let mut state = PlayerState {
+        tracks: tracks.clone(),
+        position: 4,
+        ..Default::default()
+    };
+
+    state.remove_tracks(vec![3, 1, 3]).unwrap();
+
+    assert_eq!(state.tracks.len(), 3);
+    assert_eq!(state.position, 2);
+    assert_eq!(state.current().unwrap(), &tracks[4]);
+}
+
+#[test]
 fn skip_next() {
     let mut state = PlayerState {
         tracks: Track::unique_tracks(5).into_iter().map(Arc::new).collect(),
