@@ -13,7 +13,7 @@ use std::{
 use std::{fs::create_dir_all, path::PathBuf, sync::LazyLock};
 
 #[cfg(not(test))]
-use image::{ImageBuffer, ImageReader, Rgb, imageops::resize};
+use image::{DynamicImage, ImageBuffer, ImageReader, Rgb, imageops::resize};
 #[cfg(not(test))]
 use lofty::{
     picture::{Picture, PictureType},
@@ -37,6 +37,9 @@ use crate::music_lib::{
 pub enum ImageFormat {
     #[default]
     Png,
+    /// Not recommended: image 0.25's built-in JPEG encoder is much slower than its
+    /// PNG and WebP encoders, so encoding two covers per track visibly drags the
+    /// initial index. Choose Png or WebP unless JPEG is required externally.
     Jpeg,
     WebP,
 }
@@ -345,8 +348,21 @@ fn pick_front_cover_or_replacement(pictures: &[Picture]) -> Result<&Picture, Cov
 }
 
 #[cfg(not(test))]
-fn needs_resize<I: image::GenericImageView>(image: &I, target_resolution: u32) -> bool {
-    image.width() > target_resolution || image.height() > target_resolution
+fn needs_resize<I: image::GenericImageView>(image: &I, max_resolution: u32) -> bool {
+    image.width() > max_resolution || image.height() > max_resolution
+}
+
+#[cfg(not(test))]
+fn encode_cover<W: std::io::Write + std::io::Seek>(
+    image: &DynamicImage,
+    w: &mut W,
+    format: ImageFormat,
+) -> Result<(), image::ImageError> {
+    match format {
+        // `write_to` refuses color types carrying alpha (Rgba8) for Jpeg; flatten to RGB8
+        ImageFormat::Jpeg => image.to_rgb8().write_to(w, image::ImageFormat::Jpeg),
+        _ => image.write_to(w, format.into()),
+    }
 }
 
 #[cfg(not(test))]
@@ -405,19 +421,19 @@ pub(crate) fn get_track_cover(
             }
         };
 
-        let cover = match config.covers.resolution.maximum_resolution() {
+        let cover: DynamicImage = match config.covers.resolution.maximum_resolution() {
             Some(res) => {
                 if needs_resize(image, res) {
-                    resize(image, res, res, config.covers.filter)
+                    resize(image, res, res, config.covers.filter).into()
                 } else {
-                    image.clone().into()
+                    image.clone()
                 }
             }
-            None => image.clone().into(),
+            None => image.clone(),
         };
 
         match File::create(&cover_path) {
-            Ok(mut file) => match cover.write_to(&mut file, config.covers.format.into()) {
+            Ok(mut file) => match encode_cover(&cover, &mut file, config.covers.format) {
                 Ok(_) => {
                     covers_lookup_set
                         .write()
@@ -427,6 +443,9 @@ pub(crate) fn get_track_cover(
                 }
                 Err(e) => {
                     warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
+                    // Leave no truncated file behind: it poisons the cache and the
+                    // playlist tiler reads these files back.
+                    let _ = std::fs::remove_file(&cover_path);
                     false
                 }
             },
@@ -455,15 +474,16 @@ pub(crate) fn get_track_cover(
             }
         };
 
-        let thumbnail = resize(
+        let thumbnail: DynamicImage = resize(
             image,
             config.covers.thumbnail_resolution,
             config.covers.thumbnail_resolution,
             config.covers.filter,
-        );
+        )
+        .into();
 
         match File::create(&thumbnail_path) {
-            Ok(mut file) => match thumbnail.write_to(&mut file, config.covers.format.into()) {
+            Ok(mut file) => match encode_cover(&thumbnail, &mut file, config.covers.format) {
                 Ok(_) => {
                     covers_lookup_set
                         .write()
@@ -473,6 +493,7 @@ pub(crate) fn get_track_cover(
                 }
                 Err(e) => {
                     warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
+                    let _ = std::fs::remove_file(&thumbnail_path);
                     false
                 }
             },
