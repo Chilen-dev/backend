@@ -1,26 +1,24 @@
+//! State management of the player.
+
+pub(crate) mod persistence;
 #[cfg(test)]
 mod tests;
 
 use std::{
-    fs::{File, read},
-    io::Write,
-    path::PathBuf,
     sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread,
     time::Duration,
 };
 
-use log::{error, trace, warn};
-use serde::{Deserialize, Serialize};
+use log::{error, trace};
 
 use rand::seq::SliceRandom;
-use serde_json::{Deserializer, Serializer};
 use std::ops::{Deref, DerefMut};
 
 use crate::{
     Error,
-    music_lib::{Album, Artist, CACHE_DIR, Genre, Playlist, Track, find_tracks_by_hashes},
-    playback::{LoopState, PlaybackState, PlayerVolume, ShuffleState},
+    music_lib::Track,
+    playback::{LoopState, PlaybackState, PlayerVolume, Queue, QueueSource, ShuffleState},
 };
 
 #[cfg(feature = "mpris")]
@@ -51,113 +49,6 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Queue {
-    Playlist(Arc<Playlist>),
-    Album(Arc<Album>),
-    Artist(Arc<Artist>),
-    Genre(Arc<Genre>),
-    AllTracks(Vec<Arc<Track>>),
-    Custom {
-        label: String,
-        tracks: Vec<Arc<Track>>,
-    },
-}
-
-impl From<Arc<Playlist>> for Queue {
-    fn from(value: Arc<Playlist>) -> Self {
-        Self::Playlist(value)
-    }
-}
-
-impl From<Arc<Album>> for Queue {
-    fn from(value: Arc<Album>) -> Self {
-        Self::Album(value)
-    }
-}
-
-impl From<Arc<Artist>> for Queue {
-    fn from(value: Arc<Artist>) -> Self {
-        Self::Artist(value)
-    }
-}
-
-impl From<Arc<Genre>> for Queue {
-    fn from(value: Arc<Genre>) -> Self {
-        Self::Genre(value)
-    }
-}
-
-impl Queue {
-    pub fn source(&self) -> QueueSource {
-        match self {
-            Self::Playlist(playlist) => QueueSource::Playlist {
-                name: playlist.name.clone().into_string(),
-            },
-            Self::Album(album) => QueueSource::Album {
-                title: album.title.clone().into_string(),
-            },
-            Self::Artist(artist) => QueueSource::Artist {
-                name: artist.name.clone().into_string(),
-            },
-            Self::Genre(genre) => QueueSource::Genre {
-                name: genre.name.clone().into_string(),
-            },
-            Self::AllTracks(_) => QueueSource::AllTracks,
-            Self::Custom { label, tracks: _ } => QueueSource::Custom {
-                label: label.clone(),
-            },
-        }
-    }
-
-    pub fn tracks(self) -> Vec<Arc<Track>> {
-        match self {
-            Self::Playlist(playlist) => playlist.tracks.to_vec(),
-            Self::Album(album) => album.tracks.to_vec(),
-            Self::Artist(artist) => artist.tracks.to_vec(),
-            Self::Genre(genre) => genre.tracks.to_vec(),
-            Self::AllTracks(tracks) => tracks,
-            Self::Custom { label: _, tracks } => tracks,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub enum QueueSource {
-    #[default]
-    None,
-    AllTracks,
-    Custom {
-        label: String,
-    },
-    Playlist {
-        name: String,
-    },
-    Album {
-        title: String,
-    },
-    Artist {
-        name: String,
-    },
-    Genre {
-        name: String,
-    },
-}
-
-impl QueueSource {
-    pub fn identity(&self) -> Option<&str> {
-        match self {
-            Self::None => None,
-            Self::AllTracks => Some("All tracks"),
-            Self::Custom { label } => Some(label),
-            Self::Playlist { name } => Some(name),
-            Self::Album { title } => Some(title),
-            Self::Artist { name } => Some(name),
-            Self::Genre { name } => Some(name),
-        }
-    }
-}
-
 /// Data structure used to store playback state on the disc and in the RAM at runtime.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayerState {
@@ -174,48 +65,6 @@ pub struct PlayerState {
     pub queue_source: QueueSource,
     pub shuffle_state: ShuffleState,
     pub loop_state: LoopState,
-}
-
-impl TryFrom<PlayerStateRaw> for PlayerState {
-    type Error = Error;
-    fn try_from(value: PlayerStateRaw) -> Result<Self, Self::Error> {
-        let (tracks, shuffled_track_indices) = {
-            let result = find_tracks_by_hashes(value.track_hashes)?;
-            if !result.unmatched.is_empty() {
-                warn!("{} missing tracks in the queue", result.unmatched.len());
-                let indices = result.matched.iter().enumerate().map(|(i, _)| i).collect();
-                (result.matched, indices)
-            } else {
-                let mut indices_deduped = value.shuffled_track_indices;
-                indices_deduped.dedup();
-                if result.matched.len() == indices_deduped.len()
-                    && indices_deduped.iter().max().unwrap_or(&0) < &result.matched.len()
-                {
-                    (result.matched, indices_deduped)
-                } else {
-                    let indices = result.matched.iter().enumerate().map(|(i, _)| i).collect();
-                    (result.matched, indices)
-                }
-            }
-        };
-        let playback_state = if tracks.is_empty() {
-            PlaybackState::Stopped
-        } else {
-            PlaybackState::Paused
-        };
-        let position = value.position.min(tracks.len().saturating_sub(1));
-        Ok(Self {
-            position,
-            player_position: value.player_position,
-            player_volume: value.player_volume,
-            playback_state,
-            tracks,
-            shuffled_track_indices,
-            queue_source: value.queue_source,
-            shuffle_state: value.shuffle_state,
-            loop_state: value.loop_state,
-        })
-    }
 }
 
 impl PlayerState {
@@ -744,40 +593,6 @@ impl PlayerState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PlayerStateRaw {
-    position: usize,
-    player_position: Duration,
-    player_volume: PlayerVolume,
-    track_hashes: Vec<u64>,
-    shuffled_track_indices: Vec<usize>,
-    queue_source: QueueSource,
-    shuffle_state: ShuffleState,
-    loop_state: LoopState,
-}
-
-impl From<PlayerState> for PlayerStateRaw {
-    fn from(value: PlayerState) -> Self {
-        let track_hashes = Track::hash_tracks(value.tracks);
-        Self {
-            position: value.position,
-            player_position: value.player_position,
-            player_volume: value.player_volume,
-            track_hashes,
-            shuffled_track_indices: value.shuffled_track_indices,
-            queue_source: value.queue_source,
-            shuffle_state: value.shuffle_state,
-            loop_state: value.loop_state,
-        }
-    }
-}
-
-static STATE_FILE: LazyLock<PathBuf> = LazyLock::new(|| {
-    let mut data = CACHE_DIR.read().unwrap().clone().unwrap();
-    data.push("player_state");
-    data
-});
-
 pub(crate) static PLAYER_STATE: LazyLock<Arc<RwLock<Option<PlayerState>>>> =
     LazyLock::new(|| Arc::new(RwLock::new(None)));
 
@@ -831,85 +646,5 @@ pub(crate) fn player_state_mut() -> Result<PlayerStateMut, Error> {
         Ok(PlayerStateMut(guard))
     } else {
         Err(Error::StateNotInitialized)
-    }
-}
-
-pub(crate) fn save_state(state: PlayerState) -> Result<(), String> {
-    let state_raw: PlayerStateRaw = state.into();
-    let state_file = STATE_FILE.clone();
-
-    let mut data = Vec::new();
-    if let Err(e) = state_raw.serialize(&mut Serializer::new(&mut data)) {
-        error!("Could not serialize the player state: {e}");
-        return Err(e.to_string());
-    }
-
-    let mut file = match File::create(state_file) {
-        Ok(file) => file,
-        Err(e) => {
-            error!("Could not open the player state cache in write-only mode: {e}");
-            return Err(e.to_string());
-        }
-    };
-
-    match file.write_all(&data) {
-        Ok(_) => {
-            trace!("Saved player state to cache");
-            Ok(())
-        }
-        Err(e) => {
-            error!("Could not write to the player state cache: {e}");
-            Err(e.to_string())
-        }
-    }
-}
-
-pub(crate) fn background_save_state(state: PlayerState) {
-    thread::spawn(|| {
-        if let Err(e) = save_state(state) {
-            error!("Could not save player state to cache: {e}");
-        }
-    });
-}
-
-pub(crate) fn restore_state_from_cache() -> Result<PlayerState, String> {
-    let state_file = STATE_FILE.clone();
-
-    trace!("Restoring player state from {state_file:?}");
-
-    let state_exists = match state_file.try_exists() {
-        Ok(exists) => exists,
-        Err(e) => {
-            error!("Could not check if the player state file exists: {e}");
-            return Err(e.to_string());
-        }
-    };
-
-    if state_exists {
-        let data = match read(state_file) {
-            Ok(data) => data,
-            Err(e) => {
-                error!("Could not read the player state cache: {e}");
-                return Err(e.to_string());
-            }
-        };
-
-        let state_raw = match PlayerStateRaw::deserialize(&mut Deserializer::from_slice(&data)) {
-            Ok(data) => data,
-            Err(e) => {
-                error!("Could not decode the contents of the player state file: {e}");
-                return Err(e.to_string());
-            }
-        };
-
-        match PlayerState::try_from(state_raw) {
-            Ok(state) => Ok(state),
-            Err(e) => {
-                error!("Could not restore player state from cache: {e}");
-                Err(e.to_string())
-            }
-        }
-    } else {
-        Ok(PlayerState::default())
     }
 }

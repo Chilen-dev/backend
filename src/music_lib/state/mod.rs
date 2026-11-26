@@ -3,8 +3,7 @@ mod playlist;
 mod track;
 
 use std::{
-    fs::{File, read},
-    io::Write,
+    fs::{read, rename},
     path::PathBuf,
     sync::{LazyLock, RwLock},
     time::{Duration, SystemTime},
@@ -108,38 +107,39 @@ pub(crate) fn get_library() -> MusicLibrary {
 }
 
 /// Save the library state to a file.
+///
+/// Serializes the current state while the read lock is held, so the bytes always represent one
+/// coherent state, and queues them for the persistence thread, which performs the atomic write.
 pub(crate) fn save_library() -> Result<(), Error> {
     trace!("Saving the library state");
 
-    let lib = MUSIC_LIBRARY.read().unwrap().clone();
+    let data = {
+        let lib = MUSIC_LIBRARY.read().unwrap();
+        match lib.as_ref() {
+            Some(lib) => {
+                let stored = MusicLibraryStored::from(lib.clone());
 
-    if let Some(lib_data) = lib {
-        let lib = MusicLibraryStored::from(lib_data.clone());
-
-        let library_state = LIBRARY_FILE.clone();
-
-        let mut data = Vec::new();
-        lib.serialize(&mut Serializer::new(&mut data)).unwrap();
-
-        let mut file = match File::create(library_state) {
-            Ok(file) => file,
-            Err(e) => {
-                error!("Could not open the library state in write-only mode: {e}");
-                return Err(Error::StateWriteFailed);
+                let mut data = Vec::new();
+                stored.serialize(&mut Serializer::new(&mut data)).unwrap();
+                data
             }
-        };
-
-        match file.write_all(&data) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                error!("Could not write to the library: {e}");
-                Err(Error::StateWriteFailed)
+            None => {
+                error!("Cannot save the library since it is uninitialized!");
+                return Err(Error::LibraryNotInitialized);
             }
         }
-    } else {
-        error!("Cannot save the library since it is uninitialized!");
-        Err(Error::LibraryNotInitialized)
+    };
+
+    if DATA_DIR.read().unwrap().is_none() {
+        error!("Cannot save the library, the data directory is not set!");
+        return Err(Error::LibraryNotInitialized);
     }
+
+    crate::persistence::queue_save(crate::persistence::SaveJob {
+        path: LIBRARY_FILE.clone(),
+        bytes: data,
+    });
+    Ok(())
 }
 
 // FIX: This function hangs if if the `MusicLibrary` struct changes (and can't be deserialized)
@@ -195,7 +195,7 @@ pub(crate) fn load(
             return Err(Error::StateNotAFile);
         }
 
-        let data = match read(library_state) {
+        let data = match read(&library_state) {
             Ok(data) => data,
             Err(e) => {
                 error!("Could not read the library: {e}");
@@ -212,7 +212,16 @@ pub(crate) fn load(
                 config.indexer,
             ),
             Err(e) => {
-                error!("Could not decode the contents of the library state file: {e}");
+                // The contents are corrupt. Quarantine the file next to the original instead of
+                // silently dropping user data, then start fresh.
+                let quarantine_path = crate::persistence::corrupt_path(&library_state);
+                if let Err(rename_err) = rename(&library_state, &quarantine_path) {
+                    error!("Could not quarantine the corrupt library file: {rename_err}");
+                }
+                error!(
+                    "Could not decode the contents of the library state file: {e} — quarantined to {:?}, creating a new library",
+                    quarantine_path
+                );
                 trace!("Creating a new library");
                 MusicLibrary::new(tracks.into_iter().collect())
             }

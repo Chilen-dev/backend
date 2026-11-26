@@ -1,4 +1,5 @@
 pub mod music_lib;
+pub(crate) mod persistence;
 pub mod playback;
 #[cfg(test)]
 mod tests;
@@ -316,7 +317,7 @@ pub fn shutdown() -> Result<(), String> {
     let guard = playback::state::PLAYER_STATE.read().unwrap();
     match guard.as_ref().cloned() {
         Some(state) => {
-            if let Err(e) = playback::state::save_state(state) {
+            if let Err(e) = playback::state::persistence::save_state(state) {
                 error!("Couldn't save playback state on quit: {e}");
                 return Err(e);
             }

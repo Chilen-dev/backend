@@ -1,5 +1,6 @@
 #[cfg(feature = "mpris")]
 mod mpris;
+mod queue;
 pub(crate) mod state;
 #[cfg(test)]
 mod tests;
@@ -21,12 +22,14 @@ use crate::{
     Error,
     music_lib::{Track, tracks_from_m3u8, tracks_from_paths},
     playback::state::{
-        PLAYER_STATE, background_save_state, player_state_mut, player_state_ref,
-        restore_state_from_cache,
+        PLAYER_STATE,
+        persistence::{RestoreError, background_save_state, restore_state_from_cache},
+        player_state_mut, player_state_ref,
     },
 };
 
-pub use state::{Event, PlayerState, Queue, QueueSource};
+pub use queue::*;
+pub use state::{Event, PlayerState};
 
 /// Playback state of the player.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -783,12 +786,22 @@ pub(crate) fn init(
             debug!("Restored player state from cache");
             state
         }
-        Err(e) => {
-            // FIX: This breaks the state in the player somehow
-            error!("Could not restore player state from cache: {e}");
+        Err(restore_error) => {
+            // Only a corrupt cache file is overwritten with a fresh state after this; an I/O
+            // failure leaves the existing file untouched, since it is not known to be broken.
             let state = PlayerState::default();
-            debug!("Creating a new state and attempting to save it in cache");
-            background_save_state(state.clone());
+            if matches!(restore_error, RestoreError::Corrupt(_)) {
+                debug!("Creating a new state and attempting to save it in cache");
+                background_save_state(state.clone());
+            }
+            match restore_error {
+                RestoreError::Unreadable(e) => {
+                    error!("Could not restore player state from cache: {e}")
+                }
+                RestoreError::Corrupt(e) => {
+                    error!("Player state cache is corrupt, recreating: {e}")
+                }
+            }
             state
         }
     };
@@ -841,6 +854,12 @@ pub(crate) fn init(
 
     trace!("Playback module initialized");
 
+    // The player position is enqueued for persistence periodically, so a crash loses at most
+    // this much of the current position. The saver coalesces these with any pending operation
+    // saves, so the cost is negligible; paused sessions skip the periodic save entirely.
+    const POSITION_SAVE_TICKS: u32 = 100;
+    let mut ticks_since_save: u32 = 0;
+
     let sleep_duration = Duration::from_millis(100);
     loop {
         thread::sleep(sleep_duration);
@@ -873,6 +892,12 @@ pub(crate) fn init(
                     continue;
                 }
             }
+        }
+        // The position only changes while playing, so paused sessions skip the periodic save.
+        ticks_since_save += 1;
+        if ticks_since_save >= POSITION_SAVE_TICKS && state.is_playing() {
+            ticks_since_save = 0;
+            background_save_state(state.clone());
         }
         drop(state_guard);
         drop(player_guard);
