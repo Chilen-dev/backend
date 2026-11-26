@@ -215,3 +215,42 @@ fn lib_track_removal() {
         Error::IndexOutOfBounds
     );
 }
+
+// Test regression: when `remove_tracks` errors, the playlist must remain fully intact in memory.
+// Before the fix, the three maps were unregistered before the fallible playlist mutation, so any
+// error left the playlist gone from memory and the next successful save persisted the loss.
+#[test]
+fn playlist_survives_failed_track_removal() {
+    testing_init_config();
+    let tracks = Track::unique_tracks(10);
+    let mut lib = MusicLibrary::new_testing(tracks.clone());
+
+    lib.create_playlist(
+        "Test1",
+        &Some(vec![tracks[0].path.clone(), tracks[1].path.clone()]),
+    )
+    .unwrap();
+
+    assert_eq!(
+        lib.remove_tracks("Test1", vec![0, 0]).unwrap_err(),
+        Error::DuplicateItems
+    );
+    assert_eq!(
+        lib.remove_tracks("Test1", vec![9]).unwrap_err(),
+        Error::IndexOutOfBounds
+    );
+
+    // The playlist is still registered in all three collections, untouched.
+    let playlist = lib
+        .find_playlist_by_name("Test1")
+        .expect("playlist should have survived the failed removal");
+    assert_eq!(playlist.tracks.len(), 2);
+    assert!(lib.find_playlist_by_id(playlist.id).is_some());
+    assert!(lib.playlists.iter().any(|p| p.id == playlist.id));
+
+    // Valid indices still work and keep the playlist registered.
+    lib.remove_tracks("Test1", vec![0]).unwrap();
+    let playlist = lib.find_playlist_by_name("Test1").unwrap();
+    assert_eq!(playlist.tracks.len(), 1);
+    assert!(lib.find_playlist_by_id(playlist.id).is_some());
+}

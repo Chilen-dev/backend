@@ -18,5 +18,8 @@ check:
 	just doc
 	cargo deny check
 
+fmt:
+	cargo fmt --all
+
 loc:
 	cloc src/

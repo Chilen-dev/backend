@@ -464,6 +464,25 @@ impl MusicLibrary {
         Ok(())
     }
 
+    /// Replaces the playlist at `index` with a new version of it across all three collections:
+    /// the vec slot, the name table and the id table.
+    ///
+    /// The old name key is dropped first, so renaming goes through this same path; the vec is
+    /// re-sorted afterwards, which only matters when the name changed (it is the sort key).
+    fn replace_playlist(&mut self, index: usize, playlist: Playlist) {
+        let old_name = self.playlists[index].name.clone();
+        let new_name = playlist.name.clone();
+        let playlist = Arc::new(playlist);
+        self.playlists[index] = playlist.clone();
+        self.playlists_by_name.remove(old_name.as_ref());
+        self.playlists_by_name
+            .insert(playlist.name.clone(), playlist.clone());
+        self.playlists_by_id.insert(playlist.id, playlist);
+        if old_name != new_name {
+            sort_playlists(&mut self.playlists);
+        }
+    }
+
     pub fn find_track_by_path(&self, path: &str) -> Option<Arc<Track>> {
         self.tracks_by_path.get(path).cloned()
     }
@@ -599,7 +618,8 @@ impl MusicLibrary {
             cover,
         });
         self.playlists.push(playlist.clone());
-        self.playlists_by_name.insert(name.into(), playlist);
+        self.playlists_by_name.insert(name.into(), playlist.clone());
+        self.playlists_by_id.insert(playlist.id, playlist);
         sort_playlists(&mut self.playlists);
         crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
@@ -619,20 +639,9 @@ impl MusicLibrary {
             Some(pos) => pos,
             None => return Err(Error::UnknownPlaylist(source.to_string())),
         };
-        let src_playlist = self.playlists[src_playlist_index].clone();
-        let playlist_id = src_playlist.id;
-        let mut playlist = src_playlist.as_ref().clone();
+        let mut playlist = self.playlists[src_playlist_index].as_ref().clone();
         playlist.name = target.to_string().into();
-
-        self.playlists.remove(src_playlist_index);
-        self.playlists_by_name.remove(source);
-        self.playlists_by_id.remove(&playlist_id);
-        let playlist = Arc::new(playlist);
-        self.playlists.push(playlist.clone());
-        self.playlists_by_name
-            .insert(target.into(), playlist.clone());
-        self.playlists_by_id.insert(playlist_id, playlist);
-        sort_playlists(&mut self.playlists);
+        self.replace_playlist(src_playlist_index, playlist);
 
         crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
@@ -653,20 +662,12 @@ impl MusicLibrary {
         }
 
         let mut playlist = self.playlists[playlist_index].as_ref().clone();
-        self.playlists.remove(playlist_index);
-        self.playlists_by_name.remove(&playlist.name);
-        self.playlists_by_id.remove(&playlist.id);
 
         let mut tracks = std::mem::take(&mut playlist.tracks).into_vec();
         tracks.append(&mut result.matched);
         playlist.tracks = tracks.into_boxed_slice();
 
-        let playlist = Arc::new(playlist);
-        self.playlists.push(playlist.clone());
-        self.playlists_by_name
-            .insert(playlist.name.clone(), playlist.clone());
-        self.playlists_by_id.insert(playlist.id, playlist);
-        sort_playlists(&mut self.playlists);
+        self.replace_playlist(playlist_index, playlist);
 
         crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
@@ -682,17 +683,8 @@ impl MusicLibrary {
         };
         let mut playlist = self.playlists[playlist_index].as_ref().clone();
 
-        self.playlists.remove(playlist_index);
-        self.playlists_by_name.remove(&playlist.name);
-        self.playlists_by_id.remove(&playlist.id);
-
         playlist.remove_tracks(tracks)?;
-        let playlist = Arc::new(playlist);
-        self.playlists.push(playlist.clone());
-        self.playlists_by_name
-            .insert(playlist.name.clone(), playlist.clone());
-        self.playlists_by_id.insert(playlist.id, playlist);
-        sort_playlists(&mut self.playlists);
+        self.replace_playlist(playlist_index, playlist);
 
         crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
