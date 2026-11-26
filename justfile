@@ -8,7 +8,7 @@ open-doc:
 	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps chilen_backend --all-features --open
 
 test:
-	cargo test --workspace
+	cargo test --workspace --all-features
 	cargo test --workspace --no-default-features --features codec-wav
 
 check:

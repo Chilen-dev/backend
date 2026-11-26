@@ -701,37 +701,44 @@ pub fn set_player_position(position: Duration) -> Result<(), Error> {
 /// seeking forward.
 static SEEK_ROUND_THRESHOLD: Duration = Duration::from_secs(1);
 
-// TODO: Make this dependant on the codec features
-// TODO: Add mime type(s) for M3U8 files (if it makes sense)
-/// Mime types supported by the music player.
+/// Mime types the backend can open via [`open_uri`], reported as the MPRIS `SupportedMimeType`s
+/// property.
 ///
-/// Chilen uses the `rodio` crate for audio playback, which itself uses
-/// [Symphonia](https://github.com/pdeljanov/Symphonia) for decoding audio files. Chilen supports
-/// all audio formats Symphonia does.
+/// Audio mime types mirror the enabled `codec-*` features. Codec is only listed when its decoder is
+/// actually compiled in. Playlist types are always listed.
 #[cfg(feature = "mpris")]
 static SUPPORTED_MIME_TYPES: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let arr = [
-        "audio/aac",
-        "audio/32kadpcm",
-        "audio/aiff",
-        "audio/x-aiff",
-        "audio/x-caf",
-        "audio/flac",
-        "audio/matroska",
-        "audio/mpeg",
-        "audio/mp4",
-        "audio/MPA",
-        "audio/mpa-robust",
-        "audio/ogg",
-        "audio/vorbis",
-        "audio/vorbis-config",
-        "audio/vnd.wave",
-        "audio/wav",
-        "audio/wave",
-        "audio/x-wav",
-        "audio/webm",
-    ];
-    arr.into_iter().map(|t| t.to_string()).collect()
+    let mut mime_types: Vec<&str> = Vec::new();
+
+    #[cfg(feature = "codec-mp3")]
+    mime_types.extend(["audio/mpeg", "audio/MPA", "audio/mpa-robust"]);
+    #[cfg(feature = "codec-mpa")]
+    mime_types.extend(["audio/MPA", "audio/mpa-robust"]);
+    #[cfg(feature = "codec-vorbis")]
+    mime_types.extend(["audio/ogg", "audio/vorbis", "audio/vorbis-config"]);
+    #[cfg(feature = "codec-opus")]
+    mime_types.extend(["audio/ogg", "audio/webm"]);
+    #[cfg(feature = "codec-flac")]
+    mime_types.extend(["audio/flac", "audio/x-flac"]);
+    #[cfg(feature = "codec-aac")]
+    mime_types.extend(["audio/aac", "audio/mp4"]);
+    #[cfg(feature = "codec-alac")]
+    mime_types.extend(["audio/mp4"]);
+    #[cfg(feature = "codec-wav")]
+    mime_types.extend(["audio/vnd.wave", "audio/wav", "audio/wave", "audio/x-wav"]);
+    #[cfg(feature = "codec-aiff")]
+    mime_types.extend(["audio/aiff", "audio/x-aiff"]);
+    #[cfg(feature = "codec-caf")]
+    mime_types.extend(["audio/x-caf"]);
+    #[cfg(feature = "codec-mkv")]
+    mime_types.extend(["audio/matroska", "audio/webm"]);
+
+    // `open_uri` reads M3U(M8) playlists directly, regardless of the codec features.
+    mime_types.extend(["audio/x-mpegurl", "application/vnd.apple.mpegurl"]);
+
+    mime_types.sort_unstable();
+    mime_types.dedup();
+    mime_types.into_iter().map(String::from).collect()
 });
 
 pub fn seek(delta: SignedDuration) -> Result<(), Error> {
