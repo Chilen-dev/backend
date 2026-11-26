@@ -28,7 +28,7 @@ use crate::playback::mpris;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    StateInitialized(PlayerState),
+    Initialized(PlayerState),
     PositionChanged(usize),
     PlayerPositionChanged(Duration),
     PlayerVolumeChanged(PlayerVolume),
@@ -309,7 +309,7 @@ impl PlayerState {
 
     pub fn handle_event(&mut self, event: Event) {
         match event {
-            Event::StateInitialized(player_state) => *self = player_state,
+            Event::Initialized(player_state) => *self = player_state,
             Event::PositionChanged(pos) => self.position = pos,
             Event::PlayerPositionChanged(player_position) => self.player_position = player_position,
             Event::PlayerVolumeChanged(player_volume) => self.player_volume = player_volume,
