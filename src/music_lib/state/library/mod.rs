@@ -121,6 +121,19 @@ pub struct MusicLibrary {
     genres_by_name: HashMap<Box<str>, Arc<Genre>>,
 }
 
+/// Returns the most common cover in the given tracks, falling back to the first track's cover.
+fn commonest_cover(tracks: &[Arc<Track>]) -> Cover {
+    let mut counts: HashMap<Cover, usize> = HashMap::with_capacity(tracks.len());
+    for track in tracks {
+        *counts.entry(track.cover.clone()).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(k, _)| k)
+        .unwrap_or(tracks[0].cover.clone())
+}
+
 impl MusicLibrary {
     pub(super) fn new(tracks: Vec<Track>) -> Self {
         crate::send_event(Event::LoadProgressChanged(Progress::RebuildingLibrary));
@@ -198,12 +211,7 @@ impl MusicLibrary {
                     }
                 }
 
-                let mut counts: HashMap<Cover, usize> = HashMap::with_capacity(tracks.len());
-                for track in &tracks {
-                    *counts.entry(track.cover.clone()).or_insert(0) += 1;
-                }
-                let commonest = counts.into_iter().max_by_key(|(_, c)| *c).map(|(k, _)| k);
-                let cover = commonest.unwrap_or(tracks[0].cover.clone());
+                let cover = commonest_cover(&tracks);
 
                 let date = tracks.iter().filter_map(|t| t.date).max();
                 let duration = tracks.iter().map(|t| t.duration).sum();
@@ -315,12 +323,7 @@ impl MusicLibrary {
                 let mut tracks: Vec<_> = tracks_by_genre[name].clone().into_iter().collect();
                 sort_tracks(&mut tracks);
 
-                let mut counts: HashMap<Cover, usize> = HashMap::with_capacity(tracks.len());
-                for track in &tracks {
-                    *counts.entry(track.cover.clone()).or_insert(0) += 1;
-                }
-                let commonest = counts.into_iter().max_by_key(|(_, c)| *c).map(|(k, _)| k);
-                let cover = commonest.unwrap_or(tracks[0].cover.clone());
+                let cover = commonest_cover(&tracks);
 
                 let mut artists: Vec<_> = artists_by_genre
                     .get(name)
@@ -499,6 +502,15 @@ impl MusicLibrary {
         self.playlists_by_id.get(&id)
     }
 
+    /// Finds the index of the playlist with the given name, or fails with
+    /// [`Error::UnknownPlaylist`].
+    fn playlist_index(&self, name: &str) -> Result<usize, Error> {
+        self.playlists
+            .iter()
+            .position(|p| p.name.as_ref() == name)
+            .ok_or_else(|| Error::UnknownPlaylist(name.to_string()))
+    }
+
     pub fn find_album(&self, title: &str) -> Option<&Arc<Album>> {
         self.albums_by_title.get(title)
     }
@@ -554,14 +566,11 @@ impl MusicLibrary {
         }
 
         for name in &playlists {
-            if let Some(index) = self.playlists.iter().position(|p| p.name.as_ref() == *name) {
-                let id = self.playlists[index].id;
-                self.playlists.remove(index);
-                self.playlists_by_name.remove(*name);
-                self.playlists_by_id.remove(&id);
-            } else {
-                return Err(Error::UnknownPlaylist(name.to_string()));
-            }
+            let index = self.playlist_index(name)?;
+            let id = self.playlists[index].id;
+            self.playlists.remove(index);
+            self.playlists_by_name.remove(*name);
+            self.playlists_by_id.remove(&id);
         }
 
         crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
@@ -631,14 +640,7 @@ impl MusicLibrary {
         trace!("Renaming playlist \"{source}\" to \"{target}\"");
         self.check_name(target)?;
 
-        let src_playlist_index = match self
-            .playlists
-            .iter()
-            .position(|p| p.name.as_ref() == source)
-        {
-            Some(pos) => pos,
-            None => return Err(Error::UnknownPlaylist(source.to_string())),
-        };
+        let src_playlist_index = self.playlist_index(source)?;
         let mut playlist = self.playlists[src_playlist_index].as_ref().clone();
         playlist.name = target.to_string().into();
         self.replace_playlist(src_playlist_index, playlist);
@@ -651,10 +653,7 @@ impl MusicLibrary {
         let name = name.trim();
         trace!("Adding tracks to playlist \"{name}\"");
 
-        let playlist_index = match self.playlists.iter().position(|p| p.name.as_ref() == name) {
-            Some(i) => i,
-            None => return Err(Error::UnknownPlaylist(name.to_string())),
-        };
+        let playlist_index = self.playlist_index(name)?;
 
         let mut result = self.find_tracks_by_hashes(tracks);
         if let Some(unmatched) = result.unmatched.first() {
@@ -677,10 +676,8 @@ impl MusicLibrary {
         let name = name.trim();
         trace!("Removing tracks from playlist \"{name}\"");
 
-        let playlist_index = match self.playlists.iter().position(|p| p.name.as_ref() == name) {
-            Some(i) => i,
-            None => return Err(Error::UnknownPlaylist(name.to_string())),
-        };
+        let playlist_index = self.playlist_index(name)?;
+
         let mut playlist = self.playlists[playlist_index].as_ref().clone();
 
         playlist.remove_tracks(tracks)?;
