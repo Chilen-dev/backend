@@ -7,8 +7,8 @@ use crate::{
     EVENT_SENDER,
     music_lib::{Track, get_library},
     playback::{
-        LoopState, PlaybackState, Queue, ShuffleState, SignedDuration, player_handle, seek,
-        set_queue,
+        LoopState, PlaybackState, Queue, ShuffleState, SignedDuration, player_handle,
+        remove_from_queue, seek, set_queue,
         state::{PLAYER_STATE, PlayerState},
     },
     tests::setup_test_env,
@@ -17,6 +17,33 @@ use crate::{
 // Higher values will reduce the chance of false positives but will increase the runtime of some
 // tests.
 const TEST_ITER_COUNT: u32 = 100;
+
+#[test]
+fn removing_current_track_while_paused_stays_paused() {
+    // Regression for T1.10: removing the current track force-marked the state
+    // `Playing` without a `player.play()` — silent sink, desynced state/MPRIS.
+    setup_test_env();
+    let lib = get_library();
+
+    set_queue(Queue::Custom {
+        label: String::new(),
+        tracks: lib.tracks.clone(),
+    })
+    .expect("Couldn't set the queue");
+    {
+        let mut guard = PLAYER_STATE.write().unwrap();
+        guard
+            .as_mut()
+            .unwrap()
+            .set_playback_state(PlaybackState::Paused);
+    }
+
+    remove_from_queue(vec![0]).expect("Couldn't remove the current track");
+
+    let guard = PLAYER_STATE.read().unwrap();
+    let state = guard.as_ref().unwrap();
+    assert_eq!(state.playback_state, PlaybackState::Paused);
+}
 
 #[test]
 fn remove_tracks_non_adjacent_duplicates() {

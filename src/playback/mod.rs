@@ -514,28 +514,41 @@ pub fn append_to_queue(queue: &mut Vec<Arc<Track>>) -> Result<(), Error> {
 
 pub fn remove_from_queue(indices: Vec<usize>) -> Result<(), Error> {
     trace!("Removing {} tracks from queue", indices.len());
+    let player = player_handle()?;
     let mut state = player_state_mut()?;
+    let previous_state = state.playback_state;
     let previous = state.current().cloned();
     state.remove_tracks(indices)?;
-    let player = player_handle()?;
     if previous.as_ref() != state.current() {
-        if let Some(track) = state.current() {
-            match track.open_source() {
-                Ok(source) => {
-                    player.stop();
-                    player.append(source);
-                    state.set_playback_state(PlaybackState::Playing);
+        if previous_state == PlaybackState::Playing {
+            if let Some(track) = state.current() {
+                match track.open_source() {
+                    Ok(source) => {
+                        state.set_player_position(Duration::ZERO);
+                        state.set_playback_state(PlaybackState::Playing);
+                        player.clear();
+                        player.append(source);
+                        player.play();
+                    }
+                    Err(e) => {
+                        error!("Could not open audio source: {e}");
+                        player.stop();
+                        state.set_playback_state(PlaybackState::Stopped);
+                        return Err(Error::SourceError);
+                    }
                 }
-                Err(e) => {
-                    error!("Could not open audio source: {e}");
-                    player.stop();
-                    state.set_playback_state(PlaybackState::Stopped);
-                    return Err(Error::SourceError);
-                }
+            } else {
+                player.stop();
+                state.set_playback_state(PlaybackState::Stopped);
             }
         } else {
+            // `Player::append` feeds the mixer buffer up front and blocks forever on a
+            // paused/stopped sink whose buffer can no longer drain, so a swapped-in
+            // track is only loaded while the transport is Playing. The resume paths
+            // (`play(None)` on an empty sink, skip fns, seek) load on demand.
+            state.set_player_position(Duration::ZERO);
             player.stop();
-            state.set_playback_state(PlaybackState::Stopped);
+            state.set_playback_state(previous_state);
         }
     }
     background_save_state(state.clone());
@@ -544,9 +557,9 @@ pub fn remove_from_queue(indices: Vec<usize>) -> Result<(), Error> {
 
 pub fn skip_next() -> Result<(), Error> {
     trace!("Skipping to the next track");
+    let player = player_handle()?;
     let mut state = player_state_mut()?;
     if let Some(track) = state.next_track() {
-        let player = player_handle()?;
         match track.open_source() {
             Ok(source) => {
                 state.set_player_position(Duration::ZERO);
@@ -575,6 +588,7 @@ pub fn skip_next() -> Result<(), Error> {
 
 pub fn skip_previous() -> Result<(), Error> {
     trace!("Skipping to the previous track");
+    let player = player_handle()?;
     let mut state = player_state_mut()?;
 
     let guard = crate::CONFIG.read().unwrap();
@@ -584,11 +598,11 @@ pub fn skip_previous() -> Result<(), Error> {
     {
         trace!("Player position above skip threshold, resetting player position instead");
         drop(state);
+        drop(player);
         return set_player_position(Duration::ZERO);
     }
 
     if let Some(track) = state.previous_track() {
-        let player = player_handle()?;
         match track.open_source() {
             Ok(source) => {
                 state.set_player_position(Duration::ZERO);
@@ -687,6 +701,7 @@ pub fn set_player_position(position: Duration) -> Result<(), Error> {
 /// seeking forward.
 static SEEK_ROUND_THRESHOLD: Duration = Duration::from_secs(1);
 
+// TODO: Make this dependant on the codec features
 // TODO: Add mime type(s) for M3U8 files (if it makes sense)
 /// Mime types supported by the music player.
 ///
@@ -743,6 +758,7 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
             if let Some(track) = current_track
                 && sum > track.duration.saturating_sub(SEEK_ROUND_THRESHOLD)
             {
+                drop(player);
                 return skip_next();
             } else {
                 trace!("Seeking player by {positive_dur:?}");
