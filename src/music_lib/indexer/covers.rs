@@ -254,81 +254,40 @@ const FRONT_COVER_PRIORITY: [PictureType; 21] = [
     PictureType::OtherIcon,
 ];
 
+/// Resolves and creates a cover cache dir below the configured cache dir.
+fn cache_dir(segments: &[&str]) -> Result<PathBuf, CoverError> {
+    let Some(mut cache) = CACHE_DIR.read().unwrap().clone() else {
+        return Err(CoverError::CacheDirError {
+            path: PathBuf::new(),
+            error: "The cache directory is not configured".to_string(),
+        });
+    };
+    for segment in segments {
+        cache.push(segment);
+    }
+    if !cache.is_dir()
+        && let Err(e) = create_dir_all(&cache)
+    {
+        error!("Could not create directory at {cache:?}!");
+        return Err(CoverError::CoverWriteError {
+            path: cache,
+            error: e.to_string(),
+        });
+    }
+    Ok(cache)
+}
+
 pub(crate) static TRACK_COVER_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>> =
-    LazyLock::new(|| {
-        let mut cache = CACHE_DIR.read().unwrap().clone().unwrap();
-        cache.push("covers");
-        cache.push("tracks");
-        cache.push("hires");
-        if !cache.is_dir()
-            && let Err(e) = create_dir_all(&cache)
-        {
-            error!("Could not create directory at {cache:?}!");
-            Err(CoverError::CoverWriteError {
-                path: cache,
-                error: e.to_string(),
-            })
-        } else {
-            Ok(cache)
-        }
-    });
+    LazyLock::new(|| cache_dir(&["covers", "tracks", "hires"]));
 
 pub(crate) static TRACK_THUMBNAIL_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>> =
-    LazyLock::new(|| {
-        let mut cache = CACHE_DIR.read().unwrap().clone().unwrap();
-        cache.push("covers");
-        cache.push("tracks");
-        cache.push("thumbnails");
-        if !cache.is_dir()
-            && let Err(e) = create_dir_all(&cache)
-        {
-            error!("Could not create directory at {cache:?}!");
-            Err(CoverError::CoverWriteError {
-                path: cache,
-                error: e.to_string(),
-            })
-        } else {
-            Ok(cache)
-        }
-    });
+    LazyLock::new(|| cache_dir(&["covers", "tracks", "thumbnails"]));
 
 pub(crate) static PLAYLIST_COVER_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>> =
-    LazyLock::new(|| {
-        let mut cache = CACHE_DIR.read().unwrap().clone().unwrap();
-        cache.push("covers");
-        cache.push("playlists");
-        cache.push("hires");
-        if !cache.is_dir()
-            && let Err(e) = create_dir_all(&cache)
-        {
-            error!("Could not create directory at {cache:?}!");
-            Err(CoverError::CoverWriteError {
-                path: cache,
-                error: e.to_string(),
-            })
-        } else {
-            Ok(cache)
-        }
-    });
+    LazyLock::new(|| cache_dir(&["covers", "playlists", "hires"]));
 
 pub(crate) static PLAYLIST_THUMBNAIL_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>> =
-    LazyLock::new(|| {
-        let mut cache = CACHE_DIR.read().unwrap().clone().unwrap();
-        cache.push("covers");
-        cache.push("playlists");
-        cache.push("thumbnails");
-        if !cache.is_dir()
-            && let Err(e) = create_dir_all(&cache)
-        {
-            error!("Could not create directory at {cache:?}!");
-            Err(CoverError::CoverWriteError {
-                path: cache,
-                error: e.to_string(),
-            })
-        } else {
-            Ok(cache)
-        }
-    });
+    LazyLock::new(|| cache_dir(&["covers", "playlists", "thumbnails"]));
 
 #[cfg(not(test))]
 fn pick_front_cover_or_replacement(pictures: &[Picture]) -> Result<&Picture, CoverError> {
