@@ -345,6 +345,11 @@ fn pick_front_cover_or_replacement(pictures: &[Picture]) -> Result<&Picture, Cov
 }
 
 #[cfg(not(test))]
+fn needs_resize<I: image::GenericImageView>(image: &I, target_resolution: u32) -> bool {
+    image.width() > target_resolution || image.height() > target_resolution
+}
+
+#[cfg(not(test))]
 pub(crate) fn get_track_cover(
     tag: &Tag,
     config: indexer::Config,
@@ -402,7 +407,7 @@ pub(crate) fn get_track_cover(
 
         let cover = match config.covers.resolution.maximum_resolution() {
             Some(res) => {
-                if image.height() > res || image.height() > res {
+                if needs_resize(image, res) {
                     resize(image, res, res, config.covers.filter)
                 } else {
                     image.clone().into()
@@ -605,7 +610,7 @@ pub(crate) fn get_playlist_cover(
 
                 let cover = match config.covers.resolution.maximum_resolution() {
                     Some(res) => {
-                        if image.height() > res && image.height() > res {
+                        if needs_resize(image, res) {
                             resize(image, res, res, config.covers.filter)
                         } else {
                             image.clone()
