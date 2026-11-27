@@ -37,9 +37,8 @@ use crate::music_lib::{
 pub enum ImageFormat {
     #[default]
     Png,
-    /// Not recommended: image 0.25's built-in JPEG encoder is much slower than its
-    /// PNG and WebP encoders, so encoding two covers per track visibly drags the
-    /// initial index. Choose Png or WebP unless JPEG is required externally.
+    /// Not recommended: image 0.25's built-in JPEG encoder is much slower than its PNG and WebP
+    /// encoders.
     Jpeg,
     WebP,
 }

@@ -498,6 +498,7 @@ impl MusicLibrary {
         self.playlists_by_name.get(name)
     }
 
+    /// Looks up a playlist by its session-scoped [`Playlist::id`].
     pub fn find_playlist_by_id(&self, id: u64) -> Option<&Arc<Playlist>> {
         self.playlists_by_id.get(&id)
     }

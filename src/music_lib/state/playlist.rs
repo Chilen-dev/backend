@@ -19,10 +19,14 @@ pub struct Playlist {
     pub tracks: Box<[Arc<Track>]>,
     pub duration: Duration,
     pub cover: Cover,
-    /// Unique per-session ID for identifying the playlist in the library.
+    /// Unique ID for identifying the playlist in the library, **valid within the current
+    /// session only**.
     ///
-    /// This ID is not dependent on the contents of the playlist or it's name, and once a playlist
-    /// with a specific ID has been created, no new playlist can reclaim it.
+    /// This ID is not dependent on the contents of the playlist or its name, and once a playlist
+    /// with a specific ID has been created, no new playlist in the same session can reclaim it.
+    /// However, the ID is re-derived on every `load()`/`reindex()`: the same playlist gets a
+    /// *different* ID after a reload. Consumer persistence of playlist IDs across reloads
+    /// must therefore use name - or contents-based identity.
     pub id: u64,
     pub(crate) unmatched: Box<[u64]>,
 }
