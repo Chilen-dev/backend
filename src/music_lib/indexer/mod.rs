@@ -1,5 +1,3 @@
-pub mod covers;
-
 use std::{
     num::NonZero,
     path::PathBuf,

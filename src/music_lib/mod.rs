@@ -1,3 +1,4 @@
+pub mod covers;
 pub mod indexer;
 pub mod sorting;
 
@@ -245,6 +246,18 @@ pub(crate) fn tracks_from_paths(
     }
 
     Ok(out)
+}
+
+pub(crate) fn find_playlist_by_name(name: &str) -> Result<Option<Arc<Playlist>>, Error> {
+    let guard = MUSIC_LIBRARY.read().unwrap();
+    let lib = unwrap_lib_ref(guard.as_ref())?;
+    Ok(lib.find_playlist_by_name(name).cloned())
+}
+
+pub(crate) fn find_track_by_id(id: TrackId) -> Result<Option<Arc<Track>>, Error> {
+    let guard = MUSIC_LIBRARY.read().unwrap();
+    let lib = unwrap_lib_ref(guard.as_ref())?;
+    Ok(lib.find_track_by_id(id).cloned())
 }
 
 pub(crate) fn find_tracks_by_ids(tracks: &[TrackId]) -> Result<IdMatchingResult, Error> {

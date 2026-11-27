@@ -5,7 +5,7 @@ doc:
 	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps -p chilen_backend --all-features
 
 open-doc:
-	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps chilen_backend --all-features --open
+	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps -p chilen_backend --all-features --open
 
 test:
 	cargo test --workspace --all-features

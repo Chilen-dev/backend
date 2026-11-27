@@ -1,102 +1,31 @@
+mod config;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 #[cfg(not(test))]
-use std::hash::{Hash, Hasher};
-#[cfg(not(test))]
 use std::io::Read;
-use std::num::NonZero;
 use std::sync::{Arc, RwLock, mpsc};
-use std::thread::available_parallelism;
 #[cfg(not(test))]
-use std::{fs::File, hash::DefaultHasher, io::Cursor};
+use std::{fs::File, io::Cursor};
 use std::{fs::create_dir_all, path::PathBuf, sync::LazyLock};
 
 #[cfg(not(test))]
 use image::{DynamicImage, ImageBuffer, ImageReader, Rgb, imageops::resize};
+use lofty::picture::{Picture, PictureType};
 #[cfg(not(test))]
-use lofty::{
-    picture::{Picture, PictureType},
-    tag::Tag,
-};
-use log::{error, trace, warn};
+use lofty::tag::Tag;
+use log::error;
+#[cfg(not(test))]
+use log::warn;
 use serde::{Deserialize, Serialize};
 
-pub use image::imageops::FilterType as CoverFilter;
+pub use config::*;
 
 #[cfg(not(test))]
 use crate::music_lib::indexer::{self, CacheMode};
-use crate::music_lib::{CACHE_DIR, Playlist, Track, TrackId};
-
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ImageFormat {
-    #[default]
-    Png,
-    /// Not recommended: image 0.25's built-in JPEG encoder is much slower than its PNG and WebP
-    /// encoders.
-    Jpeg,
-    WebP,
-}
-
-impl From<ImageFormat> for image::ImageFormat {
-    fn from(value: ImageFormat) -> Self {
-        match value {
-            ImageFormat::Png => Self::Png,
-            ImageFormat::Jpeg => Self::Jpeg,
-            ImageFormat::WebP => Self::WebP,
-        }
-    }
-}
-
-impl ImageFormat {
-    pub(crate) fn extension(&self) -> &str {
-        match self {
-            Self::Png => "png",
-            Self::Jpeg => "jpg",
-            Self::WebP => "webp",
-        }
-    }
-}
-
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CoverResolution {
-    Low,
-    #[default]
-    Balanced,
-    High,
-    Lossless,
-    Custom(u32),
-}
-
-impl CoverResolution {
-    #[cfg(not(test))]
-    pub(crate) fn maximum_resolution(self) -> Option<u32> {
-        match self {
-            CoverResolution::Low => Some(256),
-            CoverResolution::Balanced => Some(512),
-            CoverResolution::High => Some(1024),
-            CoverResolution::Lossless => None,
-            CoverResolution::Custom(pixels) => Some(pixels),
-        }
-    }
-}
-
-/// Data on a cover extracted by the backend for a specific library item.
-pub struct NewCover {
-    thumbnail: PathBuf,
-    cover: PathBuf,
-}
-
-impl NewCover {
-    /// Returns the path to the low resolution thumbnail image.
-    pub fn thumbnail(&self) -> &PathBuf {
-        &self.thumbnail
-    }
-
-    /// Returns the path to the high resolution cover image.
-    pub fn cover(&self) -> &PathBuf {
-        &self.cover
-    }
-}
+use crate::music_lib::{
+    CACHE_DIR, Playlist, Track, TrackId, find_playlist_by_name, find_track_by_id,
+};
 
 /// Accessor trait for library items that can display cover images.
 pub trait CoverAccessor {
@@ -107,7 +36,7 @@ pub trait CoverAccessor {
     /// frontend re-render.
     ///
     /// Consequtive fetches return the [`Cover`] instantly, without the caching step.
-    fn fetch_cover(&self) -> Option<NewCover>;
+    fn fetch_cover(&self) -> Option<CoverHandle>;
 }
 
 /// The item for which the cover has to be extracted.
@@ -128,7 +57,7 @@ impl ExtractionTask {
 }
 
 enum ExtractionEvent {
-    /// A new task to perform.
+    /// Query a new task to perform.
     Task(ExtractionTask),
     /// An extraction thread has finished.
     Finished(TaskKey),
@@ -144,21 +73,15 @@ fn run_extraction_thread(task: ExtractionTask) {
     todo!()
 }
 
-static TRACK_COVER_AVAILABILITY: LazyLock<RwLock<HashSet<TrackId>>> =
+/// This isn't like the [`PLAYLIST_COVER_AVAILABILITY`] value, where we just store playlist names
+/// that have available covers, because tracks can have the same cover images. Those are saved based
+/// on the **image hash**, not the [`TrackId`] to avoid duplication.
+static TRACK_COVER_LOOKUP_SET: LazyLock<RwLock<HashMap<TrackId, CoverId>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Playlists key their covers by **name** - the playlist cover path is name-hash derived.
+static PLAYLIST_COVER_AVAILABILITY: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
-
-static PLAYLIST_COVER_AVAILABILITY: LazyLock<RwLock<HashSet<TrackId>>> =
-    LazyLock::new(|| RwLock::new(HashSet::new()));
-
-/// The maximum number of cover extraction threads that can be running concurrently.
-static MAX_EXTRACTION_THREADS: RwLock<Option<NonZero<usize>>> = RwLock::new(None);
-
-pub(crate) fn set_max_extraction_thread_count(count: NonZero<usize>) {
-    trace!("Setting the maximum number of cover extraction threads to {count}");
-    let one = NonZero::new(1).unwrap();
-    let cap = available_parallelism().unwrap_or(one);
-    *MAX_EXTRACTION_THREADS.write().unwrap() = Some(count.clamp(one, cap));
-}
 
 static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
     use std::thread;
@@ -170,7 +93,6 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
         .spawn(move || {
             let mut tasks: VecDeque<ExtractionTask> = VecDeque::new();
             let mut active: HashSet<TaskKey> = HashSet::new();
-            let thread_cap = available_parallelism().unwrap_or(NonZero::new(1).unwrap());
             let mut running_task_count = 0;
 
             while let Ok(event) = receiver.recv() {
@@ -186,12 +108,7 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
                     }
                 }
 
-                let max_tasks = MAX_EXTRACTION_THREADS
-                    .read()
-                    .unwrap()
-                    .map(|v| v.clamp(NonZero::new(1).unwrap(), thread_cap))
-                    .unwrap_or(thread_cap);
-
+                let max_tasks = config::max_extraction_threads();
                 while running_task_count < max_tasks.get()
                     && let Some(task) = tasks.pop_front()
                 {
@@ -204,40 +121,161 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
     sender
 });
 
+fn query_extraction(task: ExtractionTask) {
+    let _ = TASK_QUEUE.send(ExtractionEvent::Task(task));
+}
+
 /// Clears all of the cached covers and resets the lookup tables in the background.
 ///
 /// Once the cache has been cleared, a [`Event::CoverCacheCleared`] is sent.
 pub fn purge_cache() {
+    *TRACK_COVER_LOOKUP_SET.write().unwrap() = HashMap::new();
+    *PLAYLIST_COVER_AVAILABILITY.write().unwrap() = HashSet::new();
+
     todo!()
 }
 
+/// The ID of a track cover.
+///
+/// Tracks may share cover IDs when they have the same cover image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CoverId(u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FetchSource {
     Track(TrackId),
     Playlist(String),
 }
 
-fn cover_path_for_track(id: TrackId) -> NewCover {
-    todo!()
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CoverHandleValue {
+    Track(CoverId),
+    Playlist(String),
 }
 
-fn cover_paths_for_playlist(name: String) -> Option<NewCover> {
+/// Handle to a cover image.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CoverHandle(CoverHandleValue);
+
+impl CoverHandle {
+    /// Returns the path to the high resolution cover image.
+    ///
+    /// Might return `None` if there has been an issue initializing the cover cache.
+    pub fn cover(&self) -> Option<PathBuf> {
+        match &self.0 {
+            CoverHandleValue::Track(id) => track_cover_path(*id),
+            CoverHandleValue::Playlist(name) => playlist_cover_path(name),
+        }
+    }
+
+    /// Returns the path to the low resolution thumbnail image.
+    ///
+    /// Might return `None` if there has been an issue initializing the thumbnail cache.
+    pub fn thumbnail(&self) -> Option<PathBuf> {
+        match &self.0 {
+            CoverHandleValue::Track(id) => track_thumbnail_path(*id),
+            CoverHandleValue::Playlist(name) => playlist_thumbnail_path(name),
+        }
+    }
+}
+
+fn playlist_cover_path(name: &String) -> Option<PathBuf> {
     let mut hasher = DefaultHasher::new();
     name.hash(&mut hasher);
     let hash = hasher.finish();
 
-    let extension = config.covers.format.extension();
+    let format = config::cover_format();
+    let extension = format.extension();
     let mut cover_path = PLAYLIST_COVER_CACHE_DIR.clone().ok()?;
     cover_path.push(format!("{hash}.{extension}"));
-    let mut thumbnail_path = PLAYLIST_THUMBNAIL_CACHE_DIR.clone().ok()?;
-    thumbnail_path.push(format!("{hash}.{extension}"));
-    Some(NewCover {
-        thumbnail: thumbnail_path,
-        cover: cover_path,
-    })
+    Some(cover_path)
 }
 
-fn fetch_cover(source: FetchSource) -> Option<NewCover> {
-    todo!()
+fn playlist_thumbnail_path(name: &String) -> Option<PathBuf> {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    let hash = hasher.finish();
+
+    let format = config::cover_format();
+    let extension = format.extension();
+    let mut thumbnail_path = PLAYLIST_THUMBNAIL_CACHE_DIR.clone().ok()?;
+    thumbnail_path.push(format!("{hash}.{extension}"));
+    Some(thumbnail_path)
+}
+
+fn track_cover_path(id: CoverId) -> Option<PathBuf> {
+    let cover_cache = TRACK_COVER_CACHE_DIR.clone().ok()?;
+    let format = config::cover_format();
+    let extension = format.extension();
+    let mut cover_path = cover_cache.clone();
+    cover_path.push(format!("{}.{extension}", id.0));
+    Some(cover_path)
+}
+
+fn track_thumbnail_path(id: CoverId) -> Option<PathBuf> {
+    let thumbnail_cache = TRACK_THUMBNAIL_CACHE_DIR.clone().ok()?;
+    let format = config::cover_format();
+    let extension = format.extension();
+    let mut thumbnail_path = thumbnail_cache.clone();
+    thumbnail_path.push(format!("{}.{extension}", id.0));
+    Some(thumbnail_path)
+}
+
+fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
+    match source {
+        FetchSource::Track(id) => {
+            if let Some(cover_id) = TRACK_COVER_LOOKUP_SET.read().unwrap().get(&id) {
+                Some(CoverHandle(CoverHandleValue::Track(*cover_id)))
+            } else {
+                let track = match find_track_by_id(id) {
+                    Ok(result) => {
+                        if let Some(track) = result {
+                            track
+                        } else {
+                            error!(
+                                "The requested track with ID {id:?} is not registered in the music library"
+                            );
+                            return None;
+                        }
+                    }
+                    Err(e) => {
+                        error!("Could not get the requested track with ID {id:?}: {e}");
+                        return None;
+                    }
+                };
+
+                query_extraction(ExtractionTask::Track(track));
+
+                None
+            }
+        }
+        FetchSource::Playlist(name) => {
+            if PLAYLIST_COVER_AVAILABILITY.read().unwrap().contains(&name) {
+                Some(CoverHandle(CoverHandleValue::Playlist(name)))
+            } else {
+                let playlist = match find_playlist_by_name(&name) {
+                    Ok(result) => {
+                        if let Some(playlist) = result {
+                            playlist
+                        } else {
+                            error!(
+                                "The requested playlist \"{name}\" is not registered in the music library"
+                            );
+                            return None;
+                        }
+                    }
+                    Err(e) => {
+                        error!("Could not get the requested playlist \"{name}\": {e}");
+                        return None;
+                    }
+                };
+
+                query_extraction(ExtractionTask::Playlist(playlist));
+
+                None
+            }
+        }
+    }
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -322,25 +360,6 @@ impl Cover {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Config {
-    pub format: ImageFormat,
-    pub filter: CoverFilter,
-    pub thumbnail_resolution: u32,
-    pub resolution: CoverResolution,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            format: ImageFormat::Png,
-            filter: CoverFilter::Triangle,
-            thumbnail_resolution: 40,
-            resolution: CoverResolution::default(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CoverError {
     NoPictures,
@@ -382,7 +401,6 @@ impl std::fmt::Display for CoverError {
     }
 }
 
-#[cfg(not(test))]
 const FRONT_COVER_PRIORITY: [PictureType; 21] = [
     PictureType::CoverFront,
     PictureType::CoverBack,
@@ -442,7 +460,6 @@ pub(crate) static PLAYLIST_COVER_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>
 pub(crate) static PLAYLIST_THUMBNAIL_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>> =
     LazyLock::new(|| cache_dir(&["covers", "playlists", "thumbnails"]));
 
-#[cfg(not(test))]
 fn pick_front_cover_or_replacement(pictures: &[Picture]) -> Result<&Picture, CoverError> {
     if pictures.is_empty() {
         return Err(CoverError::NoPictures);
