@@ -18,6 +18,7 @@ use crate::music_lib::indexer::{CacheMode, covers::get_playlist_cover};
 use crate::{
     COLLATOR, Error, Event,
     music_lib::{
+        PlaylistId,
         indexer::covers::Cover,
         sorting::{
             sort_albums, sort_albums_chronologically, sort_artists, sort_genres, sort_playlists,
@@ -121,7 +122,7 @@ pub struct MusicLibrary {
     /// [`MusicLibrary::favorites`].
     unavailable_favorites: HashSet<LibraryItemStored>,
     playlists_by_name: HashMap<Box<str>, Arc<Playlist>>,
-    playlists_by_id: HashMap<u64, Arc<Playlist>>,
+    playlists_by_id: HashMap<PlaylistId, Arc<Playlist>>,
     artists_by_name: HashMap<Box<str>, Arc<Artist>>,
     albums_by_title: HashMap<Box<str>, Arc<Album>>,
     genres_by_name: HashMap<Box<str>, Arc<Genre>>,
@@ -493,9 +494,9 @@ impl MusicLibrary {
         Self::new(tracks)
     }
 
-    pub(super) fn get_playlist_id(&mut self) -> u64 {
+    pub(super) fn get_playlist_id(&mut self) -> PlaylistId {
         self.playlist_id_counter += 1;
-        self.playlist_id_counter
+        PlaylistId(self.playlist_id_counter)
     }
 
     fn check_name(&self, name: &str) -> Result<(), Error> {
@@ -542,7 +543,7 @@ impl MusicLibrary {
     }
 
     /// Looks up a playlist by its session-scoped [`Playlist::id`].
-    pub fn find_playlist_by_id(&self, id: u64) -> Option<&Arc<Playlist>> {
+    pub fn find_playlist_by_id(&self, id: PlaylistId) -> Option<&Arc<Playlist>> {
         self.playlists_by_id.get(&id)
     }
 

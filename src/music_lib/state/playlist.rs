@@ -13,21 +13,27 @@ use crate::{
     },
 };
 
+/// Unique ID for identifying the playlist in the library.
+///
+/// This ID is **valid within the current session only**. It's not dependent on the content of the
+/// playlist or its name, and once a playlist with a specific ID has been created, no new playlist
+/// in the same session can reclaim it.
+///
+/// It's most useful for tracking playlist renames, as the ID remains the same after a playlist
+/// rename. Names should otherwise be treated as the only stable identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlaylistId(pub(crate) u64);
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Playlist {
     pub name: Box<str>,
     pub tracks: Box<[Arc<Track>]>,
     pub duration: Duration,
     pub cover: Cover,
-    /// Unique ID for identifying the playlist in the library, **valid within the current
-    /// session only**.
-    ///
-    /// This ID is not dependent on the contents of the playlist or its name, and once a playlist
-    /// with a specific ID has been created, no new playlist in the same session can reclaim it.
-    /// However, the ID is re-derived on every `load()`/`reindex()`: the same playlist gets a
-    /// *different* ID after a reload. Consumer persistence of playlist IDs across reloads
-    /// must therefore use name - or contents-based identity.
-    pub id: u64,
+    /// Unique ID for identifying the playlist in the library, **valid within the current session
+    /// only**.
+    pub id: PlaylistId,
     pub(crate) unmatched: Box<[TrackId]>,
 }
 

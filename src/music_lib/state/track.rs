@@ -49,23 +49,6 @@ impl Lyrics {
     }
 }
 
-// impl Hash for Lyrics {
-//     /// Excludes the parse `reason`: it is a parse artifact, not a file property, and hashing it
-//     /// would re-identify tracks when the parser or the lyrics cache warms up (T1.7).
-//     fn hash<H: Hasher>(&self, state: &mut H) {
-//         match self {
-//             Self::Synced(synced) => {
-//                 0u8.hash(state);
-//                 synced.hash(state);
-//             }
-//             Self::Unsynced { lyrics, .. } => {
-//                 1u8.hash(state);
-//                 lyrics.hash(state);
-//             }
-//         }
-//     }
-// }
-
 /// The identity of a track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -255,7 +238,6 @@ impl Track {
             .collect()
     }
 
-    // TODO: Am I doing this right???
     #[cfg(feature = "mpris")]
     pub fn dbus_track_id(&self, position: usize) -> mpris_server::TrackId {
         use std::hash::DefaultHasher;

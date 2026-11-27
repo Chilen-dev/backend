@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 use crate::{
     Error,
     music_lib::{
-        Track,
+        PlaylistId, Track,
         indexer::covers::Cover,
         state::{MusicLibrary, Playlist},
     },
@@ -22,7 +22,7 @@ fn unique_playlists(count: usize) -> Vec<Playlist> {
             tracks: Box::new([]),
             duration: Duration::ZERO,
             unmatched: Box::new([]),
-            id: i as u64,
+            id: PlaylistId(i as u64),
             cover: Cover::none(),
         });
     }
@@ -37,7 +37,7 @@ fn playlist_track_removal() {
         tracks: tracks.clone(),
         duration: Duration::ZERO,
         unmatched: Box::new([]),
-        id: 0,
+        id: PlaylistId(0),
         cover: Cover::none(),
     };
     playlist.remove_tracks(vec![3, 5, 8]).unwrap();
@@ -62,7 +62,10 @@ fn playlist_removal() {
     playlists.sort_by(|a, b| a.name.cmp(&b.name));
 
     for playlist in &playlists {
-        eprintln!("original playlist: {}, id: {}", playlist.name, playlist.id);
+        eprintln!(
+            "original playlist: {}, id: {:?}",
+            playlist.name, playlist.id
+        );
     }
     lib.remove_playlists(vec!["Test1", "Test5", "Test8"])
         .unwrap();
@@ -70,7 +73,10 @@ fn playlist_removal() {
     modified_playlists.sort_by_key(|p| p.name.clone());
 
     for playlist in &modified_playlists {
-        eprintln!("modified playlist: {}, id: {}", playlist.name, playlist.id);
+        eprintln!(
+            "modified playlist: {}, id: {:?}",
+            playlist.name, playlist.id
+        );
     }
 
     assert_eq!(modified_playlists[0], playlists[0]);
