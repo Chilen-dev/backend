@@ -1,15 +1,14 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 #[cfg(not(test))]
 use std::hash::{Hash, Hasher};
 #[cfg(not(test))]
 use std::io::Read;
+use std::num::NonZero;
+use std::sync::{Arc, RwLock, mpsc};
+use std::thread::available_parallelism;
 #[cfg(not(test))]
-use std::{
-    collections::HashSet,
-    fs::File,
-    hash::DefaultHasher,
-    io::Cursor,
-    sync::{Arc, RwLock},
-};
+use std::{fs::File, hash::DefaultHasher, io::Cursor};
 use std::{fs::create_dir_all, path::PathBuf, sync::LazyLock};
 
 #[cfg(not(test))]
@@ -19,19 +18,14 @@ use lofty::{
     picture::{Picture, PictureType},
     tag::Tag,
 };
-use log::error;
-#[cfg(not(test))]
-use log::warn;
+use log::{error, trace, warn};
 use serde::{Deserialize, Serialize};
 
 pub use image::imageops::FilterType as CoverFilter;
 
-use crate::music_lib::CACHE_DIR;
 #[cfg(not(test))]
-use crate::music_lib::{
-    Track,
-    indexer::{self, CacheMode},
-};
+use crate::music_lib::indexer::{self, CacheMode};
+use crate::music_lib::{CACHE_DIR, Playlist, Track, TrackId};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ImageFormat {
@@ -84,6 +78,166 @@ impl CoverResolution {
             CoverResolution::Custom(pixels) => Some(pixels),
         }
     }
+}
+
+/// Data on a cover extracted by the backend for a specific library item.
+pub struct NewCover {
+    thumbnail: PathBuf,
+    cover: PathBuf,
+}
+
+impl NewCover {
+    /// Returns the path to the low resolution thumbnail image.
+    pub fn thumbnail(&self) -> &PathBuf {
+        &self.thumbnail
+    }
+
+    /// Returns the path to the high resolution cover image.
+    pub fn cover(&self) -> &PathBuf {
+        &self.cover
+    }
+}
+
+/// Accessor trait for library items that can display cover images.
+pub trait CoverAccessor {
+    /// Fetches the cover from the backend.
+    ///
+    /// If the cover isn't registered in the lookup table yet, a new thread is spawned to cache it
+    /// for the given item. Once the thread exits, a [`Event::CoverCached`] is emitted, letting the
+    /// frontend re-render.
+    ///
+    /// Consequtive fetches return the [`Cover`] instantly, without the caching step.
+    fn fetch_cover(&self) -> Option<NewCover>;
+}
+
+/// The item for which the cover has to be extracted.
+enum ExtractionTask {
+    /// Track covers are also used for [albums](Album), [artists](Artist), and [genres](Genre).
+    Track(Arc<Track>),
+    /// Playlists can have different, tiled covers, so they're separate.
+    Playlist(Arc<Playlist>),
+}
+
+impl ExtractionTask {
+    fn key(&self) -> TaskKey {
+        match self {
+            ExtractionTask::Track(track) => TaskKey::Track(track.track_id()),
+            ExtractionTask::Playlist(playlist) => TaskKey::Playlist(playlist.name.to_string()),
+        }
+    }
+}
+
+enum ExtractionEvent {
+    /// A new task to perform.
+    Task(ExtractionTask),
+    /// An extraction thread has finished.
+    Finished(TaskKey),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TaskKey {
+    Track(TrackId),
+    Playlist(String),
+}
+
+fn run_extraction_thread(task: ExtractionTask) {
+    todo!()
+}
+
+static TRACK_COVER_AVAILABILITY: LazyLock<RwLock<HashSet<TrackId>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+static PLAYLIST_COVER_AVAILABILITY: LazyLock<RwLock<HashSet<TrackId>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// The maximum number of cover extraction threads that can be running concurrently.
+static MAX_EXTRACTION_THREADS: RwLock<Option<NonZero<usize>>> = RwLock::new(None);
+
+pub(crate) fn set_max_extraction_thread_count(count: NonZero<usize>) {
+    trace!("Setting the maximum number of cover extraction threads to {count}");
+    let one = NonZero::new(1).unwrap();
+    let cap = available_parallelism().unwrap_or(one);
+    *MAX_EXTRACTION_THREADS.write().unwrap() = Some(count.clamp(one, cap));
+}
+
+static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
+    use std::thread;
+
+    let (sender, receiver) = mpsc::channel::<ExtractionEvent>();
+
+    let _ = thread::Builder::new()
+        .name("cover_extractor".to_string())
+        .spawn(move || {
+            let mut tasks: VecDeque<ExtractionTask> = VecDeque::new();
+            let mut active: HashSet<TaskKey> = HashSet::new();
+            let thread_cap = available_parallelism().unwrap_or(NonZero::new(1).unwrap());
+            let mut running_task_count = 0;
+
+            while let Ok(event) = receiver.recv() {
+                match event {
+                    ExtractionEvent::Task(task) => {
+                        if active.insert(task.key()) {
+                            tasks.push_back(task);
+                        }
+                    }
+                    ExtractionEvent::Finished(key) => {
+                        active.remove(&key);
+                        running_task_count -= 1;
+                    }
+                }
+
+                let max_tasks = MAX_EXTRACTION_THREADS
+                    .read()
+                    .unwrap()
+                    .map(|v| v.clamp(NonZero::new(1).unwrap(), thread_cap))
+                    .unwrap_or(thread_cap);
+
+                while running_task_count < max_tasks.get()
+                    && let Some(task) = tasks.pop_front()
+                {
+                    run_extraction_thread(task);
+                    running_task_count += 1;
+                }
+            }
+        });
+
+    sender
+});
+
+/// Clears all of the cached covers and resets the lookup tables in the background.
+///
+/// Once the cache has been cleared, a [`Event::CoverCacheCleared`] is sent.
+pub fn purge_cache() {
+    todo!()
+}
+
+enum FetchSource {
+    Track(TrackId),
+    Playlist(String),
+}
+
+fn cover_path_for_track(id: TrackId) -> NewCover {
+    todo!()
+}
+
+fn cover_paths_for_playlist(name: String) -> Option<NewCover> {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    let hash = hasher.finish();
+
+    let extension = config.covers.format.extension();
+    let mut cover_path = PLAYLIST_COVER_CACHE_DIR.clone().ok()?;
+    cover_path.push(format!("{hash}.{extension}"));
+    let mut thumbnail_path = PLAYLIST_THUMBNAIL_CACHE_DIR.clone().ok()?;
+    thumbnail_path.push(format!("{hash}.{extension}"));
+    Some(NewCover {
+        thumbnail: thumbnail_path,
+        cover: cover_path,
+    })
+}
+
+fn fetch_cover(source: FetchSource) -> Option<NewCover> {
+    todo!()
 }
 
 #[cfg_attr(test, derive(Default))]
