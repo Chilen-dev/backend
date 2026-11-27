@@ -17,7 +17,7 @@ use icu::{
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 
-use crate::music_lib::{MusicLibrary, set_dirs, sorting::COLLATOR};
+use crate::music_lib::{MusicLibrary, TrackId, set_dirs, sorting::COLLATOR};
 
 #[cfg(not(test))]
 use crate::music_lib::indexer::CacheMode;
@@ -165,7 +165,7 @@ pub enum Error {
     PlaylistExportFailed,
     /// Track with the given id does not exist in the library
     UnknownTrack {
-        hash: u64,
+        id: TrackId,
     },
     /// The filesystem path to the music library is not set.
     ///
@@ -234,8 +234,8 @@ impl std::fmt::Display for Error {
                 write!(f, "Could not create a directory at {path_buf:?}: {e}")
             }
             Error::EmptyName => write!(f, "The name is empty"),
-            Self::UnknownTrack { hash } => {
-                write!(f, "Track with id {hash} does not exist in the library")
+            Self::UnknownTrack { id } => {
+                write!(f, "Track with id {id:?} does not exist in the library")
             }
             Self::LibraryPathUnset => write!(f, "The path to the music library is not set"),
             Self::ConfigNotInitialized => {

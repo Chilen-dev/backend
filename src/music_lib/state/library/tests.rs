@@ -4,7 +4,7 @@ use icu::collator::{Collator, options::CollatorOptions};
 
 use crate::{
     music_lib::{
-        MusicLibrary,
+        MusicLibrary, TrackId,
         sorting::{COLLATOR, sort_tracks_in_album},
         state::{LibraryItemStored, MusicLibraryStored, Track},
     },
@@ -21,9 +21,9 @@ fn favorites_are_parked_on_narrowing_and_remapped_on_widening() {
     let narrowed = MusicLibraryStored {
         playlists: Vec::new(),
         favorites: vec![
-            LibraryItemStored::Track(999_999),
-            LibraryItemStored::Track(kept.hash_self()),
-            LibraryItemStored::Track(dropped.hash_self()),
+            LibraryItemStored::Track(TrackId(999_999)),
+            LibraryItemStored::Track(kept.track_id()),
+            LibraryItemStored::Track(dropped.track_id()),
         ],
     };
     let lib = MusicLibrary::load(narrowed, vec![kept.clone()]);
@@ -34,9 +34,9 @@ fn favorites_are_parked_on_narrowing_and_remapped_on_widening() {
     let widened = MusicLibraryStored {
         playlists: Vec::new(),
         favorites: vec![
-            LibraryItemStored::Track(999_999),
-            LibraryItemStored::Track(kept.hash_self()),
-            LibraryItemStored::Track(dropped.hash_self()),
+            LibraryItemStored::Track(TrackId(999_999)),
+            LibraryItemStored::Track(kept.track_id()),
+            LibraryItemStored::Track(dropped.track_id()),
         ],
     };
     let mut lib = MusicLibrary::load(widened, vec![kept, dropped]);

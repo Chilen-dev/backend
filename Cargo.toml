@@ -13,6 +13,7 @@ log = "0.4.35"
 # There's a regression after this commit causing audio popping for some files
 rodio = { git = "https://github.com/RustAudio/rodio", rev = "d9a6366ea9ff118acb89a3a1cc25d4bae7d5181e", default-features = false, features = ["64bit", "playback", "recording", "dither"] }
 serde = { version = "1.0.229", features = ["derive"] }
+siphasher = "1.0"
 walkdir = "2.5.0"
 m3u8_rs = { git = "https://github.com/tpaau/m3u8_rs" }
 lrc_rs = { version = "1.0.1", default-features = false, features = [ "parser", "sanitizer" ] }

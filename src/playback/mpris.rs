@@ -140,7 +140,7 @@ pub(crate) fn get_meta(track: &Track, position: usize) -> mpris_server::Metadata
             }
             None => String::new(),
         }))
-        .trackid(track.track_id(position));
+        .trackid(track.dbus_track_id(position));
 
     let builder = match &track.cover.cover() {
         Ok(cover) => builder.art_url(cover.to_string_lossy().to_string()),

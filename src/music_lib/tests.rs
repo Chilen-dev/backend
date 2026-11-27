@@ -2,7 +2,6 @@
 use std::time::Duration;
 use std::{path::PathBuf, sync::Arc};
 
-use crate::testing_init_config;
 #[cfg(test)]
 use crate::{
     Error,
@@ -12,6 +11,7 @@ use crate::{
         state::{MusicLibrary, Playlist},
     },
 };
+use crate::{music_lib::TrackId, testing_init_config};
 
 #[cfg(test)]
 fn unique_playlists(count: usize) -> Vec<Playlist> {
@@ -176,16 +176,16 @@ fn track_append() {
     let mut lib = MusicLibrary::new_testing(tracks.clone());
 
     lib.create_playlist("Test1", &None).unwrap();
-    lib.add_tracks("Test1", &[tracks[0].hash_self()]).unwrap();
+    lib.add_tracks("Test1", &[tracks[0].track_id()]).unwrap();
     assert_eq!(
-        lib.add_tracks("Test2", &[tracks[0].hash_self()])
+        lib.add_tracks("Test2", &[tracks[0].track_id()])
             .unwrap_err(),
         Error::UnknownPlaylist("Test2".to_string())
     );
 
     assert_eq!(
-        lib.add_tracks("Test1", &[4]).unwrap_err(),
-        Error::UnknownTrack { hash: 4 }
+        lib.add_tracks("Test1", &[TrackId(4)]).unwrap_err(),
+        Error::UnknownTrack { id: TrackId(4) }
     );
 }
 

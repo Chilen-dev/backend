@@ -23,7 +23,7 @@ use crate::{
             sort_albums, sort_albums_chronologically, sort_artists, sort_genres, sort_playlists,
             sort_tracks, sort_tracks_chronologically, sort_tracks_in_album,
         },
-        state::{Playlist, PlaylistStored, Progress, Track},
+        state::{Playlist, PlaylistStored, Progress, Track, TrackId},
         tracks_from_m3u8,
     },
 };
@@ -31,9 +31,9 @@ use crate::{
 const DEFAULT_PLAYLIST_NAME: &str = "New Playlist";
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct HashMatchingResult {
+pub struct IdMatchingResult {
     pub matched: Vec<Arc<Track>>,
-    pub unmatched: Vec<u64>,
+    pub unmatched: Vec<TrackId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -113,7 +113,7 @@ pub struct MusicLibrary {
     pub total_duration: Duration,
     playlist_id_counter: u64,
     tracks_by_path: HashMap<Box<str>, Arc<Track>>,
-    tracks_by_hash: HashMap<u64, Arc<Track>>,
+    tracks_by_id: HashMap<TrackId, Arc<Track>>,
     /// Favorited items whose backing files/items are unavailable in the current source scope.
     ///
     /// Persisted whenever the library saves, so narrowing a source set never loses favorites;
@@ -367,9 +367,9 @@ impl MusicLibrary {
             track_path_map.insert(t.path.to_string_lossy().to_string().into(), t.clone());
         }
 
-        let mut track_hash_map: HashMap<_, _> = HashMap::with_capacity(tracks.len());
+        let mut track_id_map: HashMap<_, _> = HashMap::with_capacity(tracks.len());
         for t in tracks.iter() {
-            track_hash_map.insert(t.hash_self(), t.clone());
+            track_id_map.insert(t.track_id(), t.clone());
         }
 
         let artists_by_name: HashMap<Box<str>, Arc<Artist>> = artists
@@ -388,7 +388,7 @@ impl MusicLibrary {
             genres,
             playlist_id_counter: 0,
             tracks_by_path: track_path_map,
-            tracks_by_hash: track_hash_map,
+            tracks_by_id: track_id_map,
             unavailable_favorites: HashSet::new(),
             playlists_by_name: HashMap::new(),
             playlists_by_id: HashMap::new(),
@@ -463,10 +463,10 @@ impl MusicLibrary {
                         unavailable_favorites.insert(LibraryItemStored::Genre(name.to_string()));
                     }
                 },
-                LibraryItemStored::Track(hash) => {
-                    match lib.find_track_by_hash(*hash) {
+                LibraryItemStored::Track(id) => {
+                    match lib.find_track_by_id(*id) {
                         Some(track) => favorites.insert(track.clone().into()),
-                        None => unavailable_favorites.insert(LibraryItemStored::Track(*hash)),
+                        None => unavailable_favorites.insert(LibraryItemStored::Track(*id)),
                     };
                 }
             }
@@ -577,28 +577,25 @@ impl MusicLibrary {
         playlist_name
     }
 
-    /// Retrieves a track corresponding to the provided hash.
-    pub fn find_track_by_hash(&self, hash: u64) -> Option<&Arc<Track>> {
-        self.tracks_by_hash.get(&hash)
+    /// Retrieves a track corresponding to the provided ID.
+    pub fn find_track_by_id(&self, id: TrackId) -> Option<&Arc<Track>> {
+        self.tracks_by_id.get(&id)
     }
 
-    /// Retrieves tracks corresponding to a list of provided hashes.
-    pub fn find_tracks_by_hashes(&self, hashes: &[u64]) -> HashMatchingResult {
+    /// Retrieves tracks corresponding to a list of provided IDs.
+    pub fn find_tracks_by_ids(&self, tracks: &[TrackId]) -> IdMatchingResult {
         // In most cases all tracks will match
-        let mut tracks = Vec::with_capacity(hashes.len());
+        let mut matched = Vec::with_capacity(tracks.len());
         let mut unmatched = Vec::new();
-        for hash in hashes {
-            if let Some(track) = self.tracks_by_hash.get(hash) {
-                tracks.push(track.clone());
+        for id in tracks {
+            if let Some(track) = self.tracks_by_id.get(id) {
+                matched.push(track.clone());
             } else {
-                unmatched.push(*hash);
+                unmatched.push(*id);
             }
         }
-        tracks.shrink_to_fit();
-        HashMatchingResult {
-            matched: tracks,
-            unmatched,
-        }
+        matched.shrink_to_fit();
+        IdMatchingResult { matched, unmatched }
     }
 
     pub fn remove_playlists(&mut self, mut playlists: Vec<&str>) -> Result<(), Error> {
@@ -693,15 +690,15 @@ impl MusicLibrary {
         Ok(())
     }
 
-    pub fn add_tracks(&mut self, name: &str, tracks: &[u64]) -> Result<(), Error> {
+    pub fn add_tracks(&mut self, name: &str, tracks: &[TrackId]) -> Result<(), Error> {
         let name = name.trim();
         trace!("Adding tracks to playlist \"{name}\"");
 
         let playlist_index = self.playlist_index(name)?;
 
-        let mut result = self.find_tracks_by_hashes(tracks);
+        let mut result = self.find_tracks_by_ids(tracks);
         if let Some(unmatched) = result.unmatched.first() {
-            return Err(Error::UnknownTrack { hash: *unmatched });
+            return Err(Error::UnknownTrack { id: *unmatched });
         }
 
         let mut playlist = self.playlists[playlist_index].as_ref().clone();
@@ -794,9 +791,9 @@ impl MusicLibrary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) enum LibraryItemStored {
-    Track(u64),
+    Track(TrackId),
     Playlist(String),
     Album(String),
     Artist(String),
@@ -806,7 +803,7 @@ pub(super) enum LibraryItemStored {
 impl From<LibraryItem> for LibraryItemStored {
     fn from(value: LibraryItem) -> Self {
         match value {
-            LibraryItem::Track(track) => Self::Track(track.hash_self()),
+            LibraryItem::Track(track) => Self::Track(track.track_id()),
             LibraryItem::Playlist(playlist) => Self::Playlist(playlist.name.clone().into_string()),
             LibraryItem::Album(album) => Self::Album(album.title.clone().into_string()),
             LibraryItem::Artist(artist) => Self::Artist(artist.name.clone().into_string()),

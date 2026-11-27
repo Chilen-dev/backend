@@ -9,7 +9,7 @@ use crate::{
     Error,
     music_lib::{
         indexer::covers::Cover,
-        state::{MusicLibrary, Track},
+        state::{MusicLibrary, Track, TrackId},
     },
 };
 
@@ -28,7 +28,7 @@ pub struct Playlist {
     /// *different* ID after a reload. Consumer persistence of playlist IDs across reloads
     /// must therefore use name - or contents-based identity.
     pub id: u64,
-    pub(crate) unmatched: Box<[u64]>,
+    pub(crate) unmatched: Box<[TrackId]>,
 }
 
 impl Playlist {
@@ -38,7 +38,7 @@ impl Playlist {
         #[cfg(not(test))] config: indexer::Config,
         #[cfg(not(test))] cache_mode: indexer::CacheMode,
     ) -> Self {
-        let result = lib.find_tracks_by_hashes(&loaded.track_hashes);
+        let result = lib.find_tracks_by_ids(&loaded.track_ids);
         if !result.unmatched.is_empty() {
             warn!(
                 "{} missing tracks in playlist {}",
@@ -102,16 +102,16 @@ impl Playlist {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PlaylistStored {
     name: String,
-    track_hashes: Vec<u64>,
+    track_ids: Vec<TrackId>,
 }
 
 impl From<Playlist> for PlaylistStored {
     fn from(value: Playlist) -> Self {
-        let mut track_hashes: Vec<_> = value.tracks.iter().map(|t| t.hash_self()).collect();
-        track_hashes.extend(value.unmatched);
+        let mut track_ids: Vec<_> = value.tracks.iter().map(|t| t.track_id()).collect();
+        track_ids.extend(value.unmatched);
         Self {
             name: value.name.to_string(),
-            track_hashes,
+            track_ids,
         }
     }
 }

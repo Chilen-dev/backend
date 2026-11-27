@@ -95,7 +95,7 @@ impl ShuffleState {
 ///
 /// This is just a bare bones type that shouldn't be used as a [`Duration`] replacement in most
 /// cases.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SignedDuration {
     Positive(Duration),
     Negative(Duration),

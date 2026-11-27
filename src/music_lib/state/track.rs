@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::{Hash, Hasher},
     io::BufReader,
     ops::Deref,
     path::PathBuf,
@@ -13,9 +13,9 @@ use lofty::{
 };
 pub use lrc_rs::Error as LyricsError;
 pub use lrc_rs::{LRCTool, LineTag, LyricsAccess, SyncedLyrics};
-#[cfg(feature = "mpris")]
-use mpris_server::TrackId;
 use rodio::Decoder;
+use serde::{Deserialize, Serialize};
+use siphasher::sip::SipHasher13;
 
 #[cfg(not(test))]
 use crate::music_lib::indexer::CacheMode;
@@ -28,6 +28,52 @@ pub enum Lyrics {
     Synced(Box<SyncedLyrics>),
     /// Unsynced lyrics as a string.
     Unsynced { reason: LyricsError, lyrics: String },
+}
+
+impl Lyrics {
+    /// Hashes the lyrics content + whether it's synced or unsynced.
+    ///
+    /// This is different from the [`Hash`] implmentation for [`Lyrics`] so that equal [`Lyrics`]
+    /// values always produce equal hashes.
+    pub(crate) fn hash_content<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Synced(synced) => {
+                0u8.hash(state);
+                synced.hash(state);
+            }
+            Self::Unsynced { lyrics, .. } => {
+                1u8.hash(state);
+                lyrics.hash(state);
+            }
+        }
+    }
+}
+
+// impl Hash for Lyrics {
+//     /// Excludes the parse `reason`: it is a parse artifact, not a file property, and hashing it
+//     /// would re-identify tracks when the parser or the lyrics cache warms up (T1.7).
+//     fn hash<H: Hasher>(&self, state: &mut H) {
+//         match self {
+//             Self::Synced(synced) => {
+//                 0u8.hash(state);
+//                 synced.hash(state);
+//             }
+//             Self::Unsynced { lyrics, .. } => {
+//                 1u8.hash(state);
+//                 lyrics.hash(state);
+//             }
+//         }
+//     }
+// }
+
+/// The identity of a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TrackId(pub(crate) u64);
+
+/// Hashes [`Track`]-identity inputs with explicit keys, stable across toolchain releases.
+fn track_hasher() -> SipHasher13 {
+    SipHasher13::new_with_keys(0x0b2e_b8c3_46fd_3946, 0x9b3f_9dc0_9c30_5517)
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -179,37 +225,47 @@ impl Track {
         Ok(track)
     }
 
-    pub fn hash_self(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
-        hasher.finish()
+    pub fn track_id(&self) -> TrackId {
+        let mut hasher = track_hasher();
+        self.duration.hash(&mut hasher);
+        self.title.hash(&mut hasher);
+        self.artists.hash(&mut hasher);
+        self.genres.hash(&mut hasher);
+        self.album.hash(&mut hasher);
+        if let Some(l) = self.lyrics.as_ref() {
+            l.hash_content(&mut hasher)
+        }
+        self.comment.hash(&mut hasher);
+        self.track.hash(&mut hasher);
+        self.track_total.hash(&mut hasher);
+        self.disc.hash(&mut hasher);
+        self.disc_total.hash(&mut hasher);
+        self.date.hash(&mut hasher);
+        TrackId(hasher.finish())
     }
 
-    pub fn hash_track(track: &Track) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        track.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    pub fn hash_tracks<I, T>(tracks: I) -> Vec<u64>
+    pub fn get_track_ids<I, T>(tracks: I) -> Vec<TrackId>
     where
         I: IntoIterator<Item = T>,
         T: Deref<Target = Track>,
     {
         tracks
             .into_iter()
-            .map(|track| Self::hash_track(track.deref()))
+            .map(|track| track.deref().track_id())
             .collect()
     }
 
     // TODO: Am I doing this right???
     #[cfg(feature = "mpris")]
-    pub fn track_id(&self, position: usize) -> TrackId {
+    pub fn dbus_track_id(&self, position: usize) -> mpris_server::TrackId {
+        use std::hash::DefaultHasher;
+
         let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
+        self.track_id().hash(&mut hasher);
         position.hash(&mut hasher);
         let hash = hasher.finish();
-        TrackId::try_from(format!("/org/mpris/MediaPlayer2/TrackList/queue/{hash}")).unwrap()
+        mpris_server::TrackId::try_from(format!("/org/mpris/MediaPlayer2/TrackList/queue/{hash}"))
+            .unwrap()
     }
 
     pub fn open_file(&self) -> std::io::Result<File> {

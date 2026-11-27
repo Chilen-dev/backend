@@ -6,7 +6,7 @@ use serde_json::{Deserializer, Serializer};
 
 use crate::{
     Error,
-    music_lib::{CACHE_DIR, Track, find_tracks_by_hashes},
+    music_lib::{CACHE_DIR, Track, TrackId, find_tracks_by_ids},
     playback::{LoopState, PlaybackState, PlayerState, PlayerVolume, QueueSource, ShuffleState},
 };
 
@@ -21,7 +21,7 @@ struct PlayerStateStored {
     position: usize,
     player_position: Duration,
     player_volume: PlayerVolume,
-    track_hashes: Vec<u64>,
+    track_ids: Vec<TrackId>,
     shuffled_track_indices: Vec<usize>,
     queue_source: QueueSource,
     shuffle_state: ShuffleState,
@@ -30,12 +30,12 @@ struct PlayerStateStored {
 
 impl From<PlayerState> for PlayerStateStored {
     fn from(value: PlayerState) -> Self {
-        let track_hashes = Track::hash_tracks(value.tracks);
+        let track_ids = Track::get_track_ids(value.tracks);
         Self {
             position: value.position,
             player_position: value.player_position,
             player_volume: value.player_volume,
-            track_hashes,
+            track_ids,
             shuffled_track_indices: value.shuffled_track_indices,
             queue_source: value.queue_source,
             shuffle_state: value.shuffle_state,
@@ -59,7 +59,7 @@ impl TryFrom<PlayerStateStored> for PlayerState {
     type Error = Error;
     fn try_from(value: PlayerStateStored) -> Result<Self, Self::Error> {
         let (tracks, shuffled_track_indices) = {
-            let result = find_tracks_by_hashes(value.track_hashes)?;
+            let result = find_tracks_by_ids(&value.track_ids)?;
             if !result.unmatched.is_empty() {
                 warn!("{} missing tracks in the queue", result.unmatched.len());
                 let indices = result.matched.iter().enumerate().map(|(i, _)| i).collect();
