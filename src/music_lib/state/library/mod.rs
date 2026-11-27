@@ -396,6 +396,7 @@ impl MusicLibrary {
         loaded: MusicLibraryStored,
         tracks: Vec<Track>,
         #[cfg(not(test))] config: crate::music_lib::indexer::Config,
+        #[cfg(not(test))] cache_mode: crate::music_lib::indexer::CacheMode,
     ) -> Self {
         crate::send_event(Event::LoadProgressChanged(Progress::RestoringState));
 
@@ -410,6 +411,8 @@ impl MusicLibrary {
                 p,
                 #[cfg(not(test))]
                 config,
+                #[cfg(not(test))]
+                cache_mode,
             ));
             playlists.push(playlist.clone());
             lib.playlists_by_name

@@ -210,6 +210,8 @@ pub(crate) fn load(
                 tracks.clone().into_iter().collect(),
                 #[cfg(not(test))]
                 config.indexer,
+                #[cfg(not(test))]
+                cache_mode,
             ),
             Err(e) => {
                 // The contents are corrupt. Quarantine the file next to the original instead of

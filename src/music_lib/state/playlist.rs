@@ -36,6 +36,7 @@ impl Playlist {
         lib: &mut MusicLibrary,
         loaded: PlaylistStored,
         #[cfg(not(test))] config: indexer::Config,
+        #[cfg(not(test))] cache_mode: indexer::CacheMode,
     ) -> Self {
         let result = lib.find_tracks_by_hashes(&loaded.track_hashes);
         if !result.unmatched.is_empty() {
@@ -50,9 +51,9 @@ impl Playlist {
         let cover = {
             #[cfg(not(test))]
             {
-                use crate::music_lib::indexer::{CacheMode, covers::get_playlist_cover};
+                use crate::music_lib::indexer::covers::get_playlist_cover;
 
-                get_playlist_cover(&loaded.name, config, CacheMode::UseCache, &result.matched)
+                get_playlist_cover(&loaded.name, config, cache_mode, &result.matched)
                     .unwrap_or(Cover::none())
             }
             #[cfg(test)]
