@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::{
-    Error,
+    Error, event_pipeline,
     music_lib::{Track, tracks_from_m3u8, tracks_from_paths},
     playback::state::{
         PLAYER_STATE,
@@ -849,7 +849,7 @@ pub(crate) fn init(
     *PLAYER_STATE.write().unwrap() = Some(state.clone());
     *PLAYER_HANDLE.write().unwrap() = Some(Arc::new(player));
 
-    crate::send_event(crate::Event::Playback(Event::Initialized(state)));
+    event_pipeline::emit(crate::Event::Playback(Event::Initialized(state)));
 
     let mut state_guard = PLAYER_STATE.write().unwrap();
     let state = state_guard.as_mut().unwrap();

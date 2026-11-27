@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Serializer};
 
 use crate::{
-    Error, Event,
+    Error, Event, event_pipeline,
     music_lib::{
         self, DATA_DIR,
         indexer::{self},
@@ -159,7 +159,7 @@ pub(crate) fn load(
     ) {
         Ok(tracks) => tracks,
         Err(e) => {
-            crate::send_event(Event::LibraryLoadFailed(e.to_string()));
+            event_pipeline::emit(Event::LibraryLoadFailed(e.to_string()));
             return Err(e);
         }
     };
@@ -179,7 +179,7 @@ pub(crate) fn load(
         Ok(exists) => exists,
         Err(e) => {
             error!("Could not check if the library exists: {e}");
-            crate::send_event(Event::LibraryLoadFailed(e.to_string()));
+            event_pipeline::emit(Event::LibraryLoadFailed(e.to_string()));
             return Err(Error::StateNotReadable);
         }
     };
@@ -189,7 +189,7 @@ pub(crate) fn load(
 
         if !library_state.is_file() {
             error!("The item at {library_state:?} must be a file!");
-            crate::send_event(Event::LibraryLoadFailed(format!(
+            event_pipeline::emit(Event::LibraryLoadFailed(format!(
                 "The item at {library_state:?} must be a file!"
             )));
             return Err(Error::StateNotAFile);
@@ -199,7 +199,7 @@ pub(crate) fn load(
             Ok(data) => data,
             Err(e) => {
                 error!("Could not read the library: {e}");
-                crate::send_event(Event::LibraryLoadFailed(e.to_string()));
+                event_pipeline::emit(Event::LibraryLoadFailed(e.to_string()));
                 return Err(Error::StateNotReadable);
             }
         };
@@ -234,7 +234,7 @@ pub(crate) fn load(
         trace!("The library file does not exist, creating a new library");
         *MUSIC_LIBRARY.write().unwrap() = Some(MusicLibrary::new(tracks));
     }
-    crate::send_event(Event::LibraryChanged(Box::new(
+    event_pipeline::emit(Event::LibraryChanged(Box::new(
         MUSIC_LIBRARY.read().unwrap().as_ref().unwrap().clone(),
     )));
     save_library()?;
@@ -245,7 +245,7 @@ pub(crate) fn load(
         time_elapsed.as_secs_f64()
     );
 
-    crate::send_event(Event::LoadProgressChanged(Progress::Done));
+    event_pipeline::emit(Event::LoadProgressChanged(Progress::Done));
 
     Ok(())
 }

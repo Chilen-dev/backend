@@ -20,8 +20,8 @@ const TEST_ITER_COUNT: u32 = 100;
 
 #[test]
 fn removing_current_track_while_paused_stays_paused() {
-    // Regression for T1.10: removing the current track force-marked the state
-    // `Playing` without a `player.play()` — silent sink, desynced state/MPRIS.
+    // Regression: removing the current track force-marked the state `Playing` without a
+    // `player.play()` - silent sink, desynced state/MPRIS.
     setup_test_env();
     let lib = get_library();
 
@@ -47,8 +47,8 @@ fn removing_current_track_while_paused_stays_paused() {
 
 #[test]
 fn remove_tracks_non_adjacent_duplicates() {
-    // Regression for T1.11: non-adjacent duplicates double-counted `position_shift`,
-    // landing the queue on the wrong track.
+    // Regression: non-adjacent duplicates double-counted `position_shift`, landing the queue on
+    // the wrong track.
     let tracks: Vec<_> = Track::unique_tracks(5).into_iter().map(Arc::new).collect();
     let mut state = PlayerState {
         tracks: tracks.clone(),

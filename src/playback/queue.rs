@@ -10,7 +10,7 @@ pub enum Queue {
     Album(Arc<Album>),
     Artist(Arc<Artist>),
     Genre(Arc<Genre>),
-    AllTracks(Vec<Arc<Track>>),
+    Library(Vec<Arc<Track>>),
     Custom {
         label: String,
         tracks: Vec<Arc<Track>>,
@@ -56,7 +56,7 @@ impl Queue {
             Self::Genre(genre) => QueueSource::Genre {
                 name: genre.name.clone().into_string(),
             },
-            Self::AllTracks(_) => QueueSource::AllTracks,
+            Self::Library(_) => QueueSource::Library,
             Self::Custom { label, tracks: _ } => QueueSource::Custom {
                 label: label.clone(),
             },
@@ -69,39 +69,39 @@ impl Queue {
             Self::Album(album) => album.tracks.to_vec(),
             Self::Artist(artist) => artist.tracks.to_vec(),
             Self::Genre(genre) => genre.tracks.to_vec(),
-            Self::AllTracks(tracks) => tracks,
+            Self::Library(tracks) => tracks,
             Self::Custom { label: _, tracks } => tracks,
         }
     }
 }
 
+/// Describes the source of a queue.
+///
+/// This can be used by the frontend to display additional info about the queue.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum QueueSource {
+    /// Undetermined queue source.
     #[default]
     None,
-    AllTracks,
-    Custom {
-        label: String,
-    },
-    Playlist {
-        name: String,
-    },
-    Album {
-        title: String,
-    },
-    Artist {
-        name: String,
-    },
-    Genre {
-        name: String,
-    },
+    /// All tracks in the library were played.
+    Library,
+    /// A custom queue with a label thad describes it.
+    Custom { label: String },
+    /// A specific playlist was played.
+    Playlist { name: String },
+    /// A specific album was played.
+    Album { title: String },
+    /// The tracks of a specific artists were played.
+    Artist { name: String },
+    /// The tracks of a specific genre were played.
+    Genre { name: String },
 }
 
 impl QueueSource {
     pub fn identity(&self) -> Option<&str> {
         match self {
             Self::None => None,
-            Self::AllTracks => Some("All tracks"),
+            Self::Library => Some("Full library"),
             Self::Custom { label } => Some(label),
             Self::Playlist { name } => Some(name),
             Self::Album { title } => Some(title),

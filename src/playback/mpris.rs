@@ -14,7 +14,7 @@ use log::{error, info, trace};
 use mpris_server::{PlayerInterface, Property, RootInterface, Server, Time};
 
 use crate::{
-    Event,
+    Event, event_pipeline,
     music_lib::{Lyrics, Track},
     playback::{
         self, Error, LoopState, PlaybackState, PlayerVolume, SUPPORTED_MIME_TYPES, ShuffleState,
@@ -152,12 +152,12 @@ pub(crate) fn get_meta(track: &Track, position: usize) -> mpris_server::Metadata
 
 impl RootInterface for MprisInterface {
     async fn raise(&self) -> MprisResult<()> {
-        crate::send_event(Event::Raise);
+        event_pipeline::emit(Event::Raise);
         Ok(())
     }
 
     async fn quit(&self) -> MprisResult<()> {
-        crate::send_event(Event::Quit);
+        event_pipeline::emit(Event::Quit);
         Ok(())
     }
 
@@ -177,7 +177,7 @@ impl RootInterface for MprisInterface {
     }
 
     async fn set_fullscreen(&self, fullscreen: bool) -> mpris_server::zbus::Result<()> {
-        crate::send_event(Event::SetFullscreen(fullscreen));
+        event_pipeline::emit(Event::SetFullscreen(fullscreen));
         Ok(())
     }
 

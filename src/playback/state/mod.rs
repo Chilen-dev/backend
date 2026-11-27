@@ -16,7 +16,7 @@ use rand::seq::SliceRandom;
 use std::ops::{Deref, DerefMut};
 
 use crate::{
-    Error,
+    Error, event_pipeline,
     music_lib::Track,
     playback::{LoopState, PlaybackState, PlayerVolume, Queue, QueueSource, ShuffleState},
 };
@@ -44,8 +44,8 @@ pub enum Event {
 }
 
 impl Event {
-    fn send(self) {
-        crate::send_event(crate::Event::Playback(self));
+    fn emit(self) {
+        event_pipeline::emit(crate::Event::Playback(self));
     }
 }
 
@@ -182,7 +182,7 @@ impl PlayerState {
     pub(crate) fn on_playback_state_changed(&self) {
         trace!("Playback state changed: {:?}", self.playback_state);
 
-        Event::PlaybackStateChanged(self.playback_state).send();
+        Event::PlaybackStateChanged(self.playback_state).emit();
 
         #[cfg(feature = "mpris")]
         {
@@ -204,13 +204,13 @@ impl PlayerState {
         if self.shuffle_enabled() {
             self.shuffle();
         }
-        Event::QueueSourceChanged(self.queue_source.clone()).send();
+        Event::QueueSourceChanged(self.queue_source.clone()).emit();
         Event::TracksChanged {
             position: self.position,
             tracks: self.tracks.clone(),
             shuffled_indices: self.shuffled_track_indices.clone(),
         }
-        .send();
+        .emit();
         self.on_track_changed();
     }
 
@@ -231,13 +231,13 @@ impl PlayerState {
             }
         }
 
-        Event::QueueSourceChanged(self.queue_source.clone()).send();
+        Event::QueueSourceChanged(self.queue_source.clone()).emit();
         Event::TracksChanged {
             position: self.position,
             tracks: self.tracks.clone(),
             shuffled_indices: self.shuffled_track_indices.clone(),
         }
-        .send();
+        .emit();
         self.on_track_changed();
         self.set_player_position(Duration::ZERO);
     }
@@ -253,7 +253,7 @@ impl PlayerState {
             tracks: self.tracks.clone(),
             shuffled_indices: self.shuffled_track_indices.clone(),
         }
-        .send();
+        .emit();
         #[cfg(feature = "mpris")]
         {
             use mpris_server::{Metadata, Property};
@@ -332,7 +332,7 @@ impl PlayerState {
             tracks: self.tracks.clone(),
             shuffled_indices: self.shuffled_track_indices.clone(),
         }
-        .send();
+        .emit();
         Ok(())
     }
 
@@ -348,7 +348,7 @@ impl PlayerState {
         let mut rng = rand::rng();
         self.shuffled_track_indices.shuffle(&mut rng);
 
-        Event::ShuffledTrackIndicesChanged(self.shuffled_track_indices.clone()).send();
+        Event::ShuffledTrackIndicesChanged(self.shuffled_track_indices.clone()).emit();
     }
 
     /// Shuffle the queue.
@@ -372,8 +372,8 @@ impl PlayerState {
         self.shuffled_track_indices[1..len].shuffle(&mut rng);
         self.position = 0;
 
-        Event::PositionChanged(self.position).send();
-        Event::ShuffledTrackIndicesChanged(self.shuffled_track_indices.clone()).send();
+        Event::PositionChanged(self.position).emit();
+        Event::ShuffledTrackIndicesChanged(self.shuffled_track_indices.clone()).emit();
     }
 
     pub(crate) fn set_shuffle_state(&mut self, shuffle_state: ShuffleState) {
@@ -383,7 +383,7 @@ impl PlayerState {
             match self.tracks.iter().position(|t| t == track) {
                 Some(pos) => {
                     self.position = pos;
-                    Event::PositionChanged(self.position).send();
+                    Event::PositionChanged(self.position).emit();
                 }
                 None => {
                     log::warn!(
@@ -396,7 +396,7 @@ impl PlayerState {
             self.shuffle();
         }
         self.shuffle_state = shuffle_state;
-        Event::ShuffleStateChanged(self.shuffle_state).send();
+        Event::ShuffleStateChanged(self.shuffle_state).emit();
         #[cfg(feature = "mpris")]
         {
             use mpris_server::Property;
@@ -412,7 +412,7 @@ impl PlayerState {
 
     pub(crate) fn increment_player_position(&mut self, duration: Duration) {
         self.player_position += duration;
-        Event::PlayerPositionChanged(self.player_position).send();
+        Event::PlayerPositionChanged(self.player_position).emit();
         #[cfg(feature = "mpris")]
         {
             use mpris_server::{Metadata, Property};
@@ -428,7 +428,7 @@ impl PlayerState {
 
     pub(crate) fn set_player_position(&mut self, player_position: Duration) {
         self.player_position = player_position;
-        Event::PlayerPositionChanged(self.player_position).send();
+        Event::PlayerPositionChanged(self.player_position).emit();
         #[cfg(feature = "mpris")]
         {
             use mpris_server::{Metadata, Property};
@@ -444,7 +444,7 @@ impl PlayerState {
 
     pub(crate) fn set_player_volume(&mut self, player_volume: PlayerVolume) {
         self.player_volume = player_volume;
-        Event::PlayerVolumeChanged(self.player_volume).send();
+        Event::PlayerVolumeChanged(self.player_volume).emit();
         #[cfg(feature = "mpris")]
         {
             use mpris_server::Property;
@@ -456,7 +456,7 @@ impl PlayerState {
 
     pub(crate) fn set_loop_state(&mut self, loop_state: LoopState) {
         self.loop_state = loop_state;
-        Event::LoopStateChanged(self.loop_state).send();
+        Event::LoopStateChanged(self.loop_state).emit();
         #[cfg(feature = "mpris")]
         {
             use mpris_server::Property;
@@ -553,7 +553,7 @@ impl PlayerState {
     }
 
     fn on_track_changed(&self) {
-        Event::PositionChanged(self.position).send();
+        Event::PositionChanged(self.position).emit();
 
         #[cfg(feature = "mpris")]
         {

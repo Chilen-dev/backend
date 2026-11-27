@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(test))]
 use crate::music_lib::indexer::{CacheMode, covers::get_playlist_cover};
 use crate::{
-    COLLATOR, Error, Event,
+    COLLATOR, Error, Event, event_pipeline,
     music_lib::{
         PlaylistId,
         indexer::covers::Cover,
@@ -143,7 +143,7 @@ fn commonest_cover(tracks: &[Arc<Track>]) -> Cover {
 
 impl MusicLibrary {
     pub(super) fn new(tracks: Vec<Track>) -> Self {
-        crate::send_event(Event::LoadProgressChanged(Progress::RebuildingLibrary));
+        event_pipeline::emit(Event::LoadProgressChanged(Progress::RebuildingLibrary));
 
         let mut tracks: Vec<_> = tracks.into_iter().map(Arc::new).collect();
 
@@ -406,7 +406,7 @@ impl MusicLibrary {
         #[cfg(not(test))] config: crate::music_lib::indexer::Config,
         #[cfg(not(test))] cache_mode: crate::music_lib::indexer::CacheMode,
     ) -> Self {
-        crate::send_event(Event::LoadProgressChanged(Progress::RestoringState));
+        event_pipeline::emit(Event::LoadProgressChanged(Progress::RestoringState));
 
         let mut lib = Self::new(tracks);
 
@@ -615,7 +615,7 @@ impl MusicLibrary {
             self.playlists_by_id.remove(&id);
         }
 
-        crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
+        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
     }
 
@@ -672,7 +672,7 @@ impl MusicLibrary {
         self.playlists_by_name.insert(name.into(), playlist.clone());
         self.playlists_by_id.insert(playlist.id, playlist);
         sort_playlists(&mut self.playlists);
-        crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
+        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
     }
 
@@ -687,7 +687,7 @@ impl MusicLibrary {
         playlist.name = target.to_string().into();
         self.replace_playlist(src_playlist_index, playlist);
 
-        crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
+        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
     }
 
@@ -710,7 +710,7 @@ impl MusicLibrary {
 
         self.replace_playlist(playlist_index, playlist);
 
-        crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
+        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
     }
 
@@ -725,7 +725,7 @@ impl MusicLibrary {
         playlist.remove_tracks(tracks)?;
         self.replace_playlist(playlist_index, playlist);
 
-        crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
+        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
     }
 
@@ -760,7 +760,7 @@ impl MusicLibrary {
     /// Returns whether the item was already marked as a favorite.
     pub fn add_favorite(&mut self, favorite: LibraryItem) -> Result<(), Error> {
         self.favorites.insert(favorite);
-        crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
+        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
     }
 
@@ -769,7 +769,7 @@ impl MusicLibrary {
     /// Returns whether the item was marked as a favorite.
     pub fn remove_favorite(&mut self, favorite: &LibraryItem) -> Result<(), Error> {
         self.favorites.remove(favorite);
-        crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
+        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
     }
 
@@ -786,7 +786,7 @@ impl MusicLibrary {
     pub fn purge_unavailable_favorites(&mut self) -> usize {
         let purged = std::mem::take(&mut self.unavailable_favorites).len();
         if purged > 0 {
-            crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
+            event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
         }
         purged
     }

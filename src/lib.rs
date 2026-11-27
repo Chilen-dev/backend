@@ -1,3 +1,4 @@
+pub(crate) mod event_pipeline;
 pub mod music_lib;
 pub(crate) mod persistence;
 pub mod playback;
@@ -6,7 +7,7 @@ mod tests;
 
 use std::{
     path::PathBuf,
-    sync::{Arc, LazyLock, RwLock, mpsc},
+    sync::{Arc, RwLock, mpsc},
     thread,
 };
 
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::music_lib::{MusicLibrary, TrackId, set_dirs, sorting::COLLATOR};
 
+use crate::event_pipeline::EVENT_SENDER;
 #[cfg(not(test))]
 use crate::music_lib::indexer::CacheMode;
 
@@ -245,21 +247,6 @@ impl std::fmt::Display for Error {
     }
 }
 
-fn send_event(event: Event) {
-    if let Some(sender) = EVENT_SENDER.read().unwrap().as_ref() {
-        if let Err(e) = sender.send(event) {
-            error!("Could not send the event: {e}");
-        }
-    } else {
-        warn!(
-            "The event sender is not initialized - this is expected during testing, in production this would be a serious bug though"
-        )
-    }
-}
-
-pub(crate) static EVENT_SENDER: LazyLock<Arc<RwLock<Option<mpsc::Sender<Event>>>>> =
-    LazyLock::new(|| Arc::new(RwLock::new(None)));
-
 static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
 
 pub(crate) fn get_config() -> Arc<Config> {
@@ -285,7 +272,7 @@ pub fn init(config: Config) -> Result<mpsc::Receiver<Event>, Error> {
 
         if let Err(e) = set_dirs(config.data_dir, config.cache_dir, config.music_dir) {
             error!("Could not set the initial directories: {e}");
-            send_event(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
+            event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
             return;
         }
         if let Err(e) = music_lib::load(
@@ -294,7 +281,7 @@ pub fn init(config: Config) -> Result<mpsc::Receiver<Event>, Error> {
             CacheMode::UseCache,
         ) {
             error!("Could not load the music library: {e}");
-            send_event(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
+            event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
             return;
         }
         playback::init(

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::{
-    Error,
+    Error, event_pipeline,
     music_lib::{self, MUSIC_DIR, Track},
 };
 
@@ -85,7 +85,7 @@ fn index_files(
     #[cfg(not(test))]
     let covers_lookup_set: RwLock<HashSet<PathBuf>> = RwLock::new(HashSet::new());
 
-    crate::send_event(crate::Event::LoadProgressChanged(
+    event_pipeline::emit(crate::Event::LoadProgressChanged(
         music_lib::state::Progress::Indexing { progress: 0.0 },
     ));
 
@@ -143,7 +143,7 @@ fn index_files(
                     if should_send {
                         let progress = done as f32 / total as f32;
 
-                        crate::send_event(crate::Event::LoadProgressChanged(
+                        event_pipeline::emit(crate::Event::LoadProgressChanged(
                             music_lib::state::Progress::Indexing { progress },
                         ));
                     }
@@ -184,7 +184,7 @@ pub(crate) fn index(
         }
     }
 
-    crate::send_event(crate::Event::LoadProgressChanged(
+    event_pipeline::emit(crate::Event::LoadProgressChanged(
         music_lib::state::Progress::FindingTracks,
     ));
 
