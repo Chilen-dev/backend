@@ -10,7 +10,7 @@ use std::{
 };
 
 pub use lofty::tag::items::Timestamp;
-use log::{error, trace};
+use log::{error, trace, warn};
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(test))]
@@ -114,6 +114,12 @@ pub struct MusicLibrary {
     playlist_id_counter: u64,
     tracks_by_path: HashMap<Box<str>, Arc<Track>>,
     tracks_by_hash: HashMap<u64, Arc<Track>>,
+    /// Favorited items whose backing files/items are unavailable in the current source scope.
+    ///
+    /// Persisted whenever the library saves, so narrowing a source set never loses favorites;
+    /// every `load()` retries them, and items that match again are remapped back into
+    /// [`MusicLibrary::favorites`].
+    unavailable_favorites: HashSet<LibraryItemStored>,
     playlists_by_name: HashMap<Box<str>, Arc<Playlist>>,
     playlists_by_id: HashMap<u64, Arc<Playlist>>,
     artists_by_name: HashMap<Box<str>, Arc<Artist>>,
@@ -383,6 +389,7 @@ impl MusicLibrary {
             playlist_id_counter: 0,
             tracks_by_path: track_path_map,
             tracks_by_hash: track_hash_map,
+            unavailable_favorites: HashSet::new(),
             playlists_by_name: HashMap::new(),
             playlists_by_id: HashMap::new(),
             artists_by_name,
@@ -420,27 +427,60 @@ impl MusicLibrary {
             lib.playlists_by_id.insert(playlist.id, playlist);
         }
 
-        let favorites = loaded
-            .favorites
-            .into_iter()
-            .flat_map(|favorite| match favorite {
+        let mut favorites = HashSet::with_capacity(loaded.favorites.len());
+        let mut unavailable_favorites = HashSet::new();
+        for favorite in &loaded.favorites {
+            match favorite {
+                LibraryItemStored::Playlist(name) => match lib.find_playlist_by_name(name) {
+                    Some(playlist) => {
+                        favorites.insert(playlist.clone().into());
+                    }
+                    None => {
+                        unavailable_favorites.insert(LibraryItemStored::Playlist(name.to_string()));
+                    }
+                },
+                LibraryItemStored::Album(title) => match lib.find_album(title) {
+                    Some(album) => {
+                        favorites.insert(album.clone().into());
+                    }
+                    None => {
+                        unavailable_favorites.insert(LibraryItemStored::Album(title.to_string()));
+                    }
+                },
+                LibraryItemStored::Artist(name) => match lib.find_artist(name) {
+                    Some(artist) => {
+                        favorites.insert(artist.clone().into());
+                    }
+                    None => {
+                        unavailable_favorites.insert(LibraryItemStored::Artist(name.to_string()));
+                    }
+                },
+                LibraryItemStored::Genre(name) => match lib.find_genre(name) {
+                    Some(genre) => {
+                        favorites.insert(genre.clone().into());
+                    }
+                    None => {
+                        unavailable_favorites.insert(LibraryItemStored::Genre(name.to_string()));
+                    }
+                },
                 LibraryItemStored::Track(hash) => {
-                    lib.find_track_by_hash(hash).cloned().map(|t| t.into())
+                    match lib.find_track_by_hash(*hash) {
+                        Some(track) => favorites.insert(track.clone().into()),
+                        None => unavailable_favorites.insert(LibraryItemStored::Track(*hash)),
+                    };
                 }
-                LibraryItemStored::Playlist(name) => {
-                    lib.find_playlist_by_name(&name).cloned().map(|p| p.into())
-                }
-                LibraryItemStored::Album(title) => {
-                    lib.find_album(&title).cloned().map(|a| a.into())
-                }
-                LibraryItemStored::Artist(name) => {
-                    lib.find_artist(&name).cloned().map(|a| a.into())
-                }
-                LibraryItemStored::Genre(name) => lib.find_genre(&name).cloned().map(|g| g.into()),
-            })
-            .collect();
+            }
+        }
+
+        if !unavailable_favorites.is_empty() {
+            warn!(
+                "{} favorited items are unavailable in the current source scope and are parked until the next load",
+                unavailable_favorites.len()
+            );
+        }
 
         lib.favorites = favorites;
+        lib.unavailable_favorites = unavailable_favorites;
         lib.playlists = playlists;
 
         sort_playlists(&mut lib.playlists);
@@ -734,6 +774,24 @@ impl MusicLibrary {
         crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
         Ok(())
     }
+
+    /// Number of favorited items that are currently unavailable in the source scope.
+    ///
+    /// These favorites are retained internally and retried on every `load()`/`reindex()`, but
+    /// they are not accessible through the normal favorites API while parked.
+    pub fn unavailable_favorite_count(&self) -> usize {
+        self.unavailable_favorites.len()
+    }
+
+    /// Drops every favorited item whose backing files/items are unavailable in the current
+    /// source scope, returning how many were dropped.
+    pub fn purge_unavailable_favorites(&mut self) -> usize {
+        let purged = std::mem::take(&mut self.unavailable_favorites).len();
+        if purged > 0 {
+            crate::send_event(Event::LibraryChanged(Box::new(self.clone())));
+        }
+        purged
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -771,7 +829,14 @@ impl From<MusicLibrary> for MusicLibraryStored {
                 .into_iter()
                 .map(|t| t.as_ref().clone().into())
                 .collect(),
-            favorites: value.favorites.into_iter().map(|i| i.into()).collect(),
+            // Parked favorites serialize alongside resolved ones, so the persisted favorites
+            // list is format-compatible and narrowing never drops anything from the file.
+            favorites: value
+                .favorites
+                .into_iter()
+                .map(|i| i.into())
+                .chain(value.unavailable_favorites)
+                .collect(),
         }
     }
 }

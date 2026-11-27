@@ -6,10 +6,48 @@ use crate::{
     music_lib::{
         MusicLibrary,
         sorting::{COLLATOR, sort_tracks_in_album},
-        state::Track,
+        state::{LibraryItemStored, MusicLibraryStored, Track},
     },
     testing_init_config,
 };
+
+#[test]
+fn favorites_are_parked_on_narrowing_and_remapped_on_widening() {
+    // Regression: unresolved favorites were dropped silently by `load()`.
+    let tracks = Track::unique_tracks(2);
+    let (kept, dropped) = (tracks[0].clone(), tracks[1].clone());
+
+    // Narrowed scope: only `kept` exists as a track. Two of the three favorites park.
+    let narrowed = MusicLibraryStored {
+        playlists: Vec::new(),
+        favorites: vec![
+            LibraryItemStored::Track(999_999),
+            LibraryItemStored::Track(kept.hash_self()),
+            LibraryItemStored::Track(dropped.hash_self()),
+        ],
+    };
+    let lib = MusicLibrary::load(narrowed, vec![kept.clone()]);
+    assert_eq!(lib.favorites.len(), 1);
+    assert_eq!(lib.unavailable_favorite_count(), 2);
+
+    // Widened scope: `dropped` is back in the index, so its parked favorite remaps.
+    let widened = MusicLibraryStored {
+        playlists: Vec::new(),
+        favorites: vec![
+            LibraryItemStored::Track(999_999),
+            LibraryItemStored::Track(kept.hash_self()),
+            LibraryItemStored::Track(dropped.hash_self()),
+        ],
+    };
+    let mut lib = MusicLibrary::load(widened, vec![kept, dropped]);
+    assert_eq!(lib.favorites.len(), 2);
+    assert_eq!(lib.unavailable_favorite_count(), 1);
+
+    // Purging removes the parked favorites and leaves the resolved ones untouched.
+    assert_eq!(lib.purge_unavailable_favorites(), 1);
+    assert_eq!(lib.unavailable_favorite_count(), 0);
+    assert_eq!(lib.favorites.len(), 2);
+}
 
 #[test]
 fn album_track_sorting() {
