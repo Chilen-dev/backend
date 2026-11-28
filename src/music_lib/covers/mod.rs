@@ -7,6 +7,7 @@ use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Cursor, Read};
 use std::sync::{Arc, RwLock, mpsc};
+use std::time::{Duration, Instant};
 use std::{
     fs::create_dir_all,
     path::{Path, PathBuf},
@@ -79,6 +80,11 @@ enum ExtractionEvent {
     Task(ExtractionTask),
     /// An extraction thread has finished.
     Finished(TaskKey),
+    /// The task resulted in a transient error that can be retried at a later time.
+    TransientError { key: TaskKey, timestamp: Instant },
+    /// The task resulted in a permanent error and should not be retried until the cache has been
+    /// purged.
+    PermanentError(TaskKey),
 }
 
 /// Used to track running tasks by the manager thread.
@@ -93,28 +99,43 @@ enum TaskKey {
 /// Releases the task's key in the extraction dispatcher and notifies the frontend through the
 /// event pipeline. Every extraction thread exit path must call this, or the dispatcher's
 /// in-flight accounting starves.
-fn finalize_task(key: TaskKey) {
+fn task_completed(key: TaskKey) {
     let _ = TASK_QUEUE.send(ExtractionEvent::Finished(key));
     event_pipeline::emit(crate::Event::Covers(Event::CoverExtracted));
 }
 
+fn task_failed_transient(key: TaskKey) {
+    let _ = TASK_QUEUE.send(ExtractionEvent::TransientError {
+        key,
+        timestamp: Instant::now(),
+    });
+}
+
+fn task_failed_permanent(key: TaskKey) {
+    let _ = TASK_QUEUE.send(ExtractionEvent::PermanentError(key));
+}
+
 fn run_track_cover_extraction_thread(track: Arc<Track>) {
     let track_id = track.track_id();
+    let task_key = TaskKey::Track(track_id);
+
     if TRACK_COVER_LOOKUP_TABLE
         .read()
         .unwrap()
         .contains_key(&track_id)
     {
-        trace!("Cover already cached for track {track_id:?} - skipping");
+        trace!("Cover already cached for {track_id:?} - skipping");
+        task_completed(task_key);
         return;
     }
 
-    trace!("Caching cover image for track {:?}", track_id);
+    trace!("Caching cover image for {:?}", track_id);
 
     let tagged_file = match read_track_tag(&track.path) {
         Ok(file) => file,
         Err(e) => {
             error!("Couldn't cache the track cover: {e}");
+            task_failed_transient(task_key);
             return;
         }
     };
@@ -123,6 +144,7 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
         Ok(tag) => tag,
         Err(e) => {
             error!("Couldn't cache the track cover: {e}");
+            task_failed_permanent(task_key);
             return;
         }
     };
@@ -131,6 +153,7 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
         Some(pic) => pic,
         None => {
             info!("The track {track_id:?} doesn't contain any images");
+            task_failed_permanent(task_key);
             return;
         }
     };
@@ -154,13 +177,13 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
 
     if !thumbnail_needs_caching && !cover_needs_caching {
         trace!(
-            "Both thumbnail and cover images cached for track {track_id:?}, adding them to the lookup table"
+            "Both thumbnail and cover images cached for {track_id:?}, adding them to the lookup table"
         );
         TRACK_COVER_LOOKUP_TABLE
             .write()
             .unwrap()
             .insert(track_id, cover_id);
-        finalize_task(TaskKey::Track(track_id));
+        task_completed(task_key);
         return;
     }
 
@@ -248,17 +271,22 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
     };
 
     if cover_available && thumbnail_available {
-        trace!("Cached images for track {track_id:?}, adding them to the lookup table");
+        trace!("Cached images for {track_id:?}, adding them to the lookup table");
         TRACK_COVER_LOOKUP_TABLE
             .write()
             .unwrap()
             .insert(track_id, cover_id);
+        task_completed(task_key);
+    } else if image.as_ref().is_none() {
+        task_failed_permanent(task_key);
+    } else {
+        task_failed_transient(task_key);
     }
-    finalize_task(TaskKey::Track(track_id));
 }
 
 fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
     trace!("Caching cover image for playlist \"{}\"", playlist.name);
+    let task_key = TaskKey::Playlist(playlist.name.clone().into_string());
 
     let cover_path = playlist_cover_path(&playlist.name);
     let thumbnail_path = playlist_thumbnail_path(&playlist.name);
@@ -276,30 +304,29 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
             .write()
             .unwrap()
             .insert(playlist.name.clone().into_string());
-        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+        task_completed(task_key);
         return;
     }
 
     let (unique_covers, unextracted) = classify_playlist_tracks(&playlist.tracks);
 
     // We need 4 covers to tile
-    // NOTE: We will have to batch those tasks into one once stale task filtering is implemented.
     if unique_covers.len() < 4 {
         let remaining = 4usize.saturating_sub(unique_covers.len());
         let candidates = select_distinct_candidates(&unextracted, remaining);
         if candidates.len() < remaining {
             trace!("Not enough candidates to build a tile, aborting");
-            finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+            task_failed_transient(task_key);
             return;
         }
 
         for track in candidates {
-            query_extraction(ExtractionTask::Track(track.clone()));
+            schedule_task(ExtractionTask::Track(track.clone()));
         }
         // Finalize before re-enqueueing this playlist: the dispatcher dedupes a `Task` whose key
         // is still `active`, so the key must be released first for the re-trigger to survive.
-        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
-        query_extraction(ExtractionTask::Playlist(playlist.clone()));
+        task_completed(task_key);
+        schedule_task(ExtractionTask::Playlist(playlist.clone()));
         return;
     }
 
@@ -352,7 +379,7 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
         [&a.to_rgb8(), &b.to_rgb8(), &c.to_rgb8(), &d.to_rgb8()]
     } else {
         info!("Couldn't load 4 unique cover images, aborting");
-        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+        task_failed_transient(task_key.clone());
         return;
     };
 
@@ -387,12 +414,12 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
 
     let Some(cover_path) = &cover_path else {
         error!("The cover cache dir is unavailable, aborting the playlist cover");
-        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+        task_failed_transient(task_key.clone());
         return;
     };
     let Some(thumbnail_path) = &thumbnail_path else {
         error!("The thumbnail cache dir is unavailable, aborting the playlist cover");
-        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+        task_failed_transient(task_key.clone());
         return;
     };
 
@@ -417,9 +444,10 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
             .write()
             .unwrap()
             .insert(playlist.name.clone().into_string());
+        task_completed(task_key);
+    } else {
+        task_failed_transient(task_key);
     }
-
-    finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
 }
 
 /// Reads the availability table once, splitting a playlist's tracks into the distinct covers
@@ -487,9 +515,25 @@ fn is_unselected(selected: &[&Arc<Track>], candidate: &Arc<Track>) -> bool {
 fn run_extraction_thread(task: ExtractionTask) {
     trace!("Starting extraction thread for task {task:?}");
 
-    match task {
+    let key = task.key();
+    if TRANSIENT_ERRORS.read().unwrap().contains_key(&key) {
+        trace!("Updating the timestamp for transient error entry for task {key:?}");
+        TRANSIENT_ERRORS
+            .write()
+            .unwrap()
+            .insert(key.clone(), Instant::now());
+    }
+
+    // A panicking worker would never send its accounting event: its key would ghost in `active`
+    // and a pool slot would leak permanently. Convert the panic into a permanent-error event.
+    let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task {
         ExtractionTask::Track(track) => run_track_cover_extraction_thread(track),
         ExtractionTask::Playlist(playlist) => run_playlist_cover_extraction_thread(playlist),
+    }));
+
+    if completed.is_err() {
+        error!("The extraction thread for task {key:?} panicked");
+        task_failed_permanent(key);
     }
 }
 
@@ -501,6 +545,23 @@ static TRACK_COVER_LOOKUP_TABLE: LazyLock<RwLock<HashMap<TrackId, CoverId>>> =
 
 /// Playlists key their covers by **name** - the playlist cover path is name-hash derived.
 static PLAYLIST_COVER_AVAILABILITY: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// The time that has to be waited before a transient error is retried.
+const TRANSIENT_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Errors that have a chance at resolving when re-running the task at a later time.
+///
+/// Stored with an [`Instant`] of when the task was last retried. When the queue thread receives a
+/// task that has resulted in a transient error before, it first checks whether it was last ran
+/// before the [`TRANSIENT_ERROR_COOLDOWN`]. Tasks that have a more recent timestamp are filtered
+/// out.
+static TRANSIENT_ERRORS: LazyLock<RwLock<HashMap<TaskKey, Instant>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// List of tasks that error out with permanent errors, that are extremely unlikely resolved by
+/// retrying the task. Those are to be filtered out from the task queue until the cache is purged.
+static PERMANENT_ERRORS: LazyLock<RwLock<HashSet<TaskKey>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
 /// The maximum number of queued extraction tasks.
@@ -524,6 +585,20 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
             while let Ok(event) = receiver.recv() {
                 match event {
                     ExtractionEvent::Task(task) => {
+                        let key = task.key();
+                        if PERMANENT_ERRORS.read().unwrap().contains(&key) {
+                            trace!("Rejecting task {key:?} - it has resulted in a permanent error before");
+                            continue;
+                        }
+
+                        if let Some(instant) = TRANSIENT_ERRORS.read().unwrap().get(&key) {
+                            let now = Instant::now();
+                            if now.duration_since(*instant) < TRANSIENT_ERROR_COOLDOWN {
+                                trace!("Rejecting task {key:?} - it has resulted in a transient error, can be re-run later");
+                                continue;
+                            }
+                        }
+
                         if active.insert(task.key()) {
                             tasks.push_back(task);
                         }
@@ -536,11 +611,29 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
                     ExtractionEvent::Finished(key) => {
                         active.remove(&key);
                         running_task_count -= 1;
+
+                        if TRANSIENT_ERRORS.read().unwrap().contains_key(&key) {
+                            trace!("Removing task {key:?} from the transient error table - the task has succeeded");
+                            TRANSIENT_ERRORS.write().unwrap().remove(&key);
+                        }
+                    }
+                    ExtractionEvent::TransientError{key, timestamp} => {
+                        trace!("Task {key:?} resulted in a transient error, can be retried in {TRANSIENT_ERROR_COOLDOWN:?}");
+                        active.remove(&key);
+                        running_task_count -= 1;
+                        TRANSIENT_ERRORS.write().unwrap().insert(key, timestamp);
+                    }
+                    ExtractionEvent::PermanentError(key) => {
+                        trace!("Task {key:?} resulted in a permanent error, will not be retried until the cache is purged");
+                        active.remove(&key);
+                        running_task_count -= 1;
+                        PERMANENT_ERRORS.write().unwrap().insert(key);
                     }
                 }
 
                 let max_tasks = config::max_extraction_threads();
-                // Newest-first drain: under load
+                // Newest-first drain: under load, the freshest queued task starts as soon as a
+                // slot frees; eviction drops the stale front end. The ends never collide.
                 while running_task_count < max_tasks.get()
                     && let Some(task) = tasks.pop_back()
                 {
@@ -564,7 +657,7 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
 
 /// Reads the availability table once, splitting a playlist's tracks into the distinct covers
 /// among the extracted ones and the tracks still awaiting extraction.
-fn query_extraction(task: ExtractionTask) {
+fn schedule_task(task: ExtractionTask) {
     let _ = TASK_QUEUE.send(ExtractionEvent::Task(task));
 }
 
@@ -702,7 +795,7 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
                     }
                 };
 
-                query_extraction(ExtractionTask::Track(track));
+                schedule_task(ExtractionTask::Track(track));
 
                 None
             }
@@ -728,7 +821,7 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
                     }
                 };
 
-                query_extraction(ExtractionTask::Playlist(playlist));
+                schedule_task(ExtractionTask::Playlist(playlist));
 
                 None
             }

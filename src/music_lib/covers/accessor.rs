@@ -12,10 +12,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use super::{
-    CoverHandle, ExtractionTask, FetchSource, query_extraction, select_distinct_candidates,
-    track_cover_handle,
+    CoverHandle, ExtractionTask, FetchSource, select_distinct_candidates, track_cover_handle,
 };
-use crate::music_lib::covers::{CoverId, lookup_track_cover};
+use crate::music_lib::covers::{CoverId, lookup_track_cover, schedule_task};
 use crate::music_lib::{Album, Artist, Genre, LibraryItem, Playlist, Track};
 
 /// Accessor trait for library items that can display cover images.
@@ -114,7 +113,7 @@ fn fetch_derived_cover(key: DerivedCoverKey, member_tracks: &[Arc<Track>]) -> Op
         .max_by_key(|(cover_id, count)| (*count, Reverse(*cover_id)))
     else {
         for track in select_distinct_candidates(&unextracted, DERIVED_SEED_BATCH) {
-            query_extraction(ExtractionTask::Track(track.clone()));
+            schedule_task(ExtractionTask::Track(track.clone()));
         }
         return None;
     };
