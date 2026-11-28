@@ -48,23 +48,6 @@ pub enum IndexingIntensity {
     Lightweight,
 }
 
-/// Track cover art caching mode used when indexing the music library.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CacheMode {
-    /// Don't attempt to obtain cover art images for indexed tracks.
-    ///
-    /// This should only be used for testing.
-    ///
-    #[cfg_attr(test, default)]
-    #[cfg(test)]
-    Disabled,
-    #[cfg_attr(not(test), default)]
-    /// Use cached cover art images when possible.
-    UseCache,
-    /// Discard cached cover art images and extract them when indexing.
-    RebuildCache,
-}
-
 impl IndexingIntensity {
     /// Returns the percentage of available CPU cores the indexer should use.
     fn multiplier(&self) -> f32 {
@@ -99,17 +82,11 @@ pub(crate) fn read_track_tag(path: &Path) -> Result<TaggedFile, Error> {
 pub(crate) fn get_primary_tag(tagged_file: TaggedFile) -> Result<Tag, Error> {
     match tagged_file.primary_tag() {
         Some(tag) => Ok(tag.clone()),
-        None => {
-            return Err(Error::NoPrimaryTag);
-        }
+        None => Err(Error::NoPrimaryTag),
     }
 }
 
-fn index_files(
-    files: Vec<PathBuf>,
-    config: music_lib::Config,
-    #[cfg(not(test))] cache_mode: CacheMode,
-) -> Vec<Track> {
+fn index_files(files: Vec<PathBuf>, config: music_lib::Config) -> Vec<Track> {
     let total = files.len();
     let mut tracks = Mutex::new(Vec::with_capacity(files.len()));
     let next_index = AtomicUsize::new(0);
@@ -117,11 +94,6 @@ fn index_files(
     let last_sent = AtomicUsize::new(0);
 
     let report_every = (total / 100).max(1);
-
-    #[cfg(not(test))]
-    use std::{collections::HashSet, sync::RwLock};
-    #[cfg(not(test))]
-    let covers_lookup_set: RwLock<HashSet<PathBuf>> = RwLock::new(HashSet::new());
 
     event_pipeline::emit(crate::Event::LoadProgressChanged(
         music_lib::state::Progress::Indexing { progress: 0.0 },
@@ -146,15 +118,7 @@ fn index_files(
                         }
                     };
 
-                    let track = match Track::new(
-                        file.clone(),
-                        &tagged_file,
-                        &config,
-                        #[cfg(not(test))]
-                        cache_mode,
-                        #[cfg(not(test))]
-                        &covers_lookup_set,
-                    ) {
+                    let track = match Track::new(file.clone(), &tagged_file, &config) {
                         Ok(track) => track,
                         Err(e) => {
                             warn!("Could not create a track struct: {e}");
@@ -191,10 +155,7 @@ fn index_files(
     tracks.into_inner().unwrap()
 }
 
-pub(crate) fn index(
-    config: music_lib::Config,
-    #[cfg(not(test))] cache_mode: CacheMode,
-) -> Result<Vec<Track>, crate::Error> {
+pub(crate) fn index(config: music_lib::Config) -> Result<Vec<Track>, crate::Error> {
     #[cfg(debug_assertions)]
     {
         warn!(
@@ -248,10 +209,5 @@ pub(crate) fn index(
         })
         .collect();
 
-    Ok(index_files(
-        files,
-        config,
-        #[cfg(not(test))]
-        cache_mode,
-    ))
+    Ok(index_files(files, config))
 }

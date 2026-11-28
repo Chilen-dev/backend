@@ -1,3 +1,4 @@
+mod accessor;
 pub(crate) mod config;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -13,6 +14,7 @@ use lofty::picture::{Picture, PictureType};
 use log::{error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 
+pub use accessor::CoverAccessor;
 pub use config::*;
 
 use crate::event_pipeline;
@@ -25,18 +27,6 @@ use crate::music_lib::{
 pub enum Event {
     CoverExtracted,
     CoverCacheCleared,
-}
-
-/// Accessor trait for library items that can display cover images.
-pub trait CoverAccessor {
-    /// Fetches the cover from the backend.
-    ///
-    /// If the cover isn't registered in the lookup table yet, a new thread is spawned to cache it
-    /// for the given item. Once the thread exits, a [`Event::CoverCached`] is emitted, letting the
-    /// frontend re-render.
-    ///
-    /// Consequtive fetches return the [`Cover`] instantly, without the caching step.
-    fn fetch_cover(&self) -> Option<CoverHandle>;
 }
 
 /// The item for which the cover has to be extracted.
@@ -77,7 +67,7 @@ enum TaskKey {
 /// event pipeline. Every extraction thread exit path must call this, or the dispatcher's
 /// in-flight accounting starves.
 fn finalize_task(key: TaskKey) {
-    TASK_QUEUE.send(ExtractionEvent::Finished(key));
+    let _ = TASK_QUEUE.send(ExtractionEvent::Finished(key));
     event_pipeline::emit(crate::Event::Covers(Event::CoverExtracted));
 }
 
@@ -165,15 +155,14 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
         );
 
     let (cover_resolution, thumbnail_resolution, image_filter, image_format) =
-        LazyLock::new(|| {
+        *LazyLock::new(|| {
             (
                 config::cover_resolution(),
                 config::thumbnail_resolution(),
                 config::cover_filter(),
                 config::cover_format(),
             )
-        })
-        .clone();
+        });
 
     let thumbnail_available = if thumbnail_needs_caching {
         let thumbnail_path = thumbnail_path.as_ref().unwrap();
@@ -187,12 +176,12 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
                 )
                 .into();
 
-                match File::create(&thumbnail_path) {
+                match File::create(thumbnail_path) {
                     Ok(mut file) => match encode_cover(&thumbnail, &mut file, image_format) {
                         Ok(_) => true,
                         Err(e) => {
                             warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
-                            let _ = std::fs::remove_file(&thumbnail_path);
+                            let _ = std::fs::remove_file(thumbnail_path);
                             false
                         }
                     },
@@ -231,7 +220,7 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
                             warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
                             // Leave no truncated file behind: it poisons the cache and the
                             // playlist tiler reads these files back.
-                            let _ = std::fs::remove_file(&cover_path);
+                            let _ = std::fs::remove_file(cover_path);
                             false
                         }
                     },
@@ -258,7 +247,7 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
 }
 
 fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
-    trace!("Caching cover image for playlist \"{}\"", &playlist.name);
+    trace!("Caching cover image for playlist \"{}\"", playlist.name);
 
     let cover_path = playlist_cover_path(&playlist.name);
     let thumbnail_path = playlist_thumbnail_path(&playlist.name);
@@ -270,7 +259,7 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
     {
         trace!(
             "The cover images for playlist \"{}\" are already present in the cache",
-            &playlist.name
+            playlist.name
         );
         PLAYLIST_COVER_AVAILABILITY
             .write()
@@ -362,15 +351,14 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
     let tile = DynamicImage::from(tile);
 
     let (cover_resolution, thumbnail_resolution, image_filter, image_format) =
-        LazyLock::new(|| {
+        *LazyLock::new(|| {
             (
                 config::cover_resolution(),
                 config::thumbnail_resolution(),
                 config::cover_filter(),
                 config::cover_format(),
             )
-        })
-        .clone();
+        });
 
     let cover = if let Some(res) = cover_resolution.maximum_resolution()
         && needs_resize(&tile, res)
@@ -559,6 +547,8 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
     sender
 });
 
+/// Reads the availability table once, splitting a playlist's tracks into the distinct covers
+/// among the extracted ones and the tracks still awaiting extraction.
 fn query_extraction(task: ExtractionTask) {
     let _ = TASK_QUEUE.send(ExtractionEvent::Task(task));
 }
@@ -569,6 +559,7 @@ fn query_extraction(task: ExtractionTask) {
 pub fn purge_cache() {
     *TRACK_COVER_LOOKUP_TABLE.write().unwrap() = HashMap::new();
     *PLAYLIST_COVER_AVAILABILITY.write().unwrap() = HashSet::new();
+    accessor::clear_derived_cover_choices();
 
     // TODO: Emit the event to the frontend
 
@@ -578,11 +569,11 @@ pub fn purge_cache() {
 /// The ID of a track cover.
 ///
 /// Tracks may share cover IDs when they have the same cover image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CoverId(u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum FetchSource {
+pub(crate) enum FetchSource {
     Track(TrackId),
     Playlist(String),
 }
@@ -643,6 +634,18 @@ fn playlist_thumbnail_path(name: &str) -> Option<PathBuf> {
     Some(thumbnail_path)
 }
 
+fn lookup_track_cover(track_id: &TrackId) -> Option<CoverId> {
+    TRACK_COVER_LOOKUP_TABLE
+        .read()
+        .unwrap()
+        .get(track_id)
+        .copied()
+}
+
+fn track_cover_handle(cover_id: CoverId) -> CoverHandle {
+    CoverHandle(CoverHandleValue::Track(cover_id))
+}
+
 fn track_cover_path(id: CoverId) -> Option<PathBuf> {
     let cover_cache = TRACK_COVER_CACHE_DIR.clone().ok()?;
     let format = config::cover_format();
@@ -661,11 +664,11 @@ fn track_thumbnail_path(id: CoverId) -> Option<PathBuf> {
     Some(thumbnail_path)
 }
 
-fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
+pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
     match source {
         FetchSource::Track(id) => {
             if let Some(cover_id) = TRACK_COVER_LOOKUP_TABLE.read().unwrap().get(&id) {
-                Some(CoverHandle(CoverHandleValue::Track(*cover_id)))
+                Some(track_cover_handle(*cover_id))
             } else {
                 let track = match find_track_by_id(id) {
                     Ok(result) => {

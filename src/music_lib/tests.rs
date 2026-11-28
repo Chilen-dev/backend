@@ -7,7 +7,6 @@ use crate::{
     Error,
     music_lib::{
         PlaylistId, Track,
-        indexer::covers::Cover,
         state::{MusicLibrary, Playlist},
     },
 };
@@ -23,7 +22,6 @@ fn unique_playlists(count: usize) -> Vec<Playlist> {
             duration: Duration::ZERO,
             unmatched: Box::new([]),
             id: PlaylistId(i as u64),
-            cover: Cover::none(),
         });
     }
     playlists
@@ -38,7 +36,6 @@ fn playlist_track_removal() {
         duration: Duration::ZERO,
         unmatched: Box::new([]),
         id: PlaylistId(0),
-        cover: Cover::none(),
     };
     playlist.remove_tracks(vec![3, 5, 8]).unwrap();
     assert_eq!(playlist.tracks[0], tracks[0]);

@@ -21,8 +21,6 @@ use serde::{Deserialize, Serialize};
 use crate::music_lib::{MusicLibrary, TrackId, covers, set_dirs, sorting::COLLATOR};
 
 use crate::event_pipeline::EVENT_SENDER;
-#[cfg(not(test))]
-use crate::music_lib::indexer::CacheMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
@@ -262,6 +260,7 @@ impl std::fmt::Display for Error {
 
 static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
 
+#[cfg(test)]
 pub(crate) fn get_config() -> Arc<Config> {
     let guard = CONFIG.read().unwrap();
     guard.as_ref().unwrap().clone()
@@ -290,11 +289,7 @@ pub fn init(config: Config) -> Result<mpsc::Receiver<Event>, Error> {
             event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
             return;
         }
-        if let Err(e) = music_lib::load(
-            config.library,
-            #[cfg(not(test))]
-            CacheMode::UseCache,
-        ) {
+        if let Err(e) = music_lib::load(config.library) {
             error!("Could not load the music library: {e}");
             event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
             return;

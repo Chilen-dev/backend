@@ -21,9 +21,6 @@ use crate::{
     },
 };
 
-#[cfg(not(test))]
-use crate::CacheMode;
-
 pub use library::*;
 pub use playlist::*;
 pub use track::*;
@@ -144,19 +141,12 @@ pub(crate) fn save_library() -> Result<(), Error> {
 
 // FIX: This function hangs if if the `MusicLibrary` struct changes (and can't be deserialized)
 /// Load the music library from the playlists file.
-pub(crate) fn load(
-    config: music_lib::Config,
-    #[cfg(not(test))] cache_mode: CacheMode,
-) -> Result<(), Error> {
+pub(crate) fn load(config: music_lib::Config) -> Result<(), Error> {
     trace!("Loading the music library");
 
     let time_start = SystemTime::now();
 
-    let tracks = match indexer::index(
-        config.clone(),
-        #[cfg(not(test))]
-        cache_mode,
-    ) {
+    let tracks = match indexer::index(config.clone()) {
         Ok(tracks) => tracks,
         Err(e) => {
             event_pipeline::emit(Event::LibraryLoadFailed(e.to_string()));
@@ -205,14 +195,7 @@ pub(crate) fn load(
         };
 
         let lib = match MusicLibraryStored::deserialize(&mut Deserializer::from_slice(&data)) {
-            Ok(lib) => MusicLibrary::load(
-                lib,
-                tracks.clone().into_iter().collect(),
-                #[cfg(not(test))]
-                config.indexer,
-                #[cfg(not(test))]
-                cache_mode,
-            ),
+            Ok(lib) => MusicLibrary::load(lib, tracks.clone().into_iter().collect()),
             Err(e) => {
                 // The contents are corrupt. Quarantine the file next to the original instead of
                 // silently dropping user data, then start fresh.

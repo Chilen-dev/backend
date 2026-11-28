@@ -15,7 +15,7 @@ use mpris_server::{PlayerInterface, Property, RootInterface, Server, Time};
 
 use crate::{
     Event, event_pipeline,
-    music_lib::{Lyrics, Track},
+    music_lib::{Lyrics, Track, covers::CoverAccessor},
     playback::{
         self, Error, LoopState, PlaybackState, PlayerVolume, SUPPORTED_MIME_TYPES, ShuffleState,
         SignedDuration, open_uri,
@@ -142,9 +142,12 @@ pub(crate) fn get_meta(track: &Track, position: usize) -> mpris_server::Metadata
         }))
         .trackid(track.dbus_track_id(position));
 
-    let builder = match &track.cover.cover() {
-        Ok(cover) => builder.art_url(cover.to_string_lossy().to_string()),
-        Err(_) => builder,
+    let builder = if let Some(handle) = track.fetch_cover()
+        && let Some(path) = handle.cover()
+    {
+        builder.art_url(path.to_string_lossy().to_string())
+    } else {
+        builder
     };
 
     builder.build()

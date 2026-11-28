@@ -17,9 +17,7 @@ use rodio::Decoder;
 use serde::{Deserialize, Serialize};
 use siphasher::sip::SipHasher13;
 
-#[cfg(not(test))]
-use crate::music_lib::indexer::CacheMode;
-use crate::music_lib::{self, indexer::covers::Cover};
+use crate::music_lib;
 
 /// Lyrics data, can be either synced or unsynced.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -64,8 +62,6 @@ fn track_hasher() -> SipHasher13 {
 pub struct Track {
     /// Path to the audio file.
     pub path: PathBuf,
-    /// Cover art for the track.
-    pub cover: Cover,
     pub duration: Duration,
     pub title: Option<Box<str>>,
     pub artists: Option<Box<[Box<str>]>>,
@@ -83,15 +79,11 @@ pub struct Track {
     pub date: Option<Timestamp>,
 }
 
-#[cfg(not(test))]
-use std::{collections::HashSet, sync::RwLock};
 impl Track {
     pub(crate) fn new(
         path: PathBuf,
         tagged_file: &TaggedFile,
         config: &music_lib::Config,
-        #[cfg(not(test))] cache_mode: CacheMode,
-        #[cfg(not(test))] covers_lookup_set: &RwLock<HashSet<PathBuf>>,
     ) -> Result<Self, String> {
         let tag = match tagged_file.primary_tag() {
             Some(tag) => tag,
@@ -169,28 +161,8 @@ impl Track {
                 .collect()
         });
 
-        let cover = {
-            #[cfg(not(test))]
-            {
-                use log::warn;
-
-                use crate::music_lib::indexer::covers::get_track_cover;
-
-                match get_track_cover(tag, config.indexer, cache_mode, covers_lookup_set) {
-                    Ok(cover) => cover,
-                    Err(e) => {
-                        warn!("Could not get the cover image: {e}");
-                        Cover::none()
-                    }
-                }
-            }
-            #[cfg(test)]
-            Cover::none()
-        };
-
         let track = Track {
             path,
-            cover,
             duration: tagged_file.properties().duration(),
             artists,
             title: tag.title().map(|title| title.into()),

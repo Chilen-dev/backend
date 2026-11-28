@@ -13,13 +13,10 @@ pub use lofty::tag::items::Timestamp;
 use log::{error, trace, warn};
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(test))]
-use crate::music_lib::indexer::{CacheMode, covers::get_playlist_cover};
 use crate::{
     COLLATOR, Error, Event, event_pipeline,
     music_lib::{
         PlaylistId,
-        indexer::covers::Cover,
         sorting::{
             sort_albums, sort_albums_chronologically, sort_artists, sort_genres, sort_playlists,
             sort_tracks, sort_tracks_chronologically, sort_tracks_in_album,
@@ -40,7 +37,6 @@ pub struct IdMatchingResult {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Album {
     pub title: Box<str>,
-    pub cover: Cover,
     pub artists: Box<[Box<str>]>,
     pub tracks: Box<[Arc<Track>]>,
     pub date: Option<Timestamp>,
@@ -50,7 +46,6 @@ pub struct Album {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Artist {
     pub name: Box<str>,
-    pub cover: Cover,
     pub tracks: Box<[Arc<Track>]>,
     pub albums: Box<[Arc<Album>]>,
 }
@@ -58,7 +53,6 @@ pub struct Artist {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Genre {
     pub name: Box<str>,
-    pub cover: Cover,
     pub artists: Box<[Arc<Artist>]>,
     pub albums: Box<[Arc<Album>]>,
     pub tracks: Box<[Arc<Track>]>,
@@ -126,19 +120,6 @@ pub struct MusicLibrary {
     artists_by_name: HashMap<Box<str>, Arc<Artist>>,
     albums_by_title: HashMap<Box<str>, Arc<Album>>,
     genres_by_name: HashMap<Box<str>, Arc<Genre>>,
-}
-
-/// Returns the most common cover in the given tracks, falling back to the first track's cover.
-fn commonest_cover(tracks: &[Arc<Track>]) -> Cover {
-    let mut counts: HashMap<Cover, usize> = HashMap::with_capacity(tracks.len());
-    for track in tracks {
-        *counts.entry(track.cover.clone()).or_insert(0) += 1;
-    }
-    counts
-        .into_iter()
-        .max_by_key(|(_, c)| *c)
-        .map(|(k, _)| k)
-        .unwrap_or(tracks[0].cover.clone())
 }
 
 impl MusicLibrary {
@@ -218,14 +199,11 @@ impl MusicLibrary {
                     }
                 }
 
-                let cover = commonest_cover(&tracks);
-
                 let date = tracks.iter().filter_map(|t| t.date).max();
                 let duration = tracks.iter().map(|t| t.duration).sum();
 
                 Arc::new(Album {
                     title: title.to_string().into(),
-                    cover,
                     tracks: tracks.into(),
                     artists: artists.into(),
                     date,
@@ -265,14 +243,8 @@ impl MusicLibrary {
                 };
                 sort_albums_chronologically(&mut albums);
 
-                let cover = tracks
-                    .first()
-                    .map(|t| t.cover.clone())
-                    .unwrap_or(Cover::none());
-
                 Arc::new(Artist {
                     name: name.to_string().into(),
-                    cover,
                     tracks: tracks.into(),
                     albums: albums.into(),
                 })
@@ -330,8 +302,6 @@ impl MusicLibrary {
                 let mut tracks: Vec<_> = tracks_by_genre[name].clone().into_iter().collect();
                 sort_tracks(&mut tracks);
 
-                let cover = commonest_cover(&tracks);
-
                 let mut artists: Vec<_> = artists_by_genre
                     .get(name)
                     .cloned()
@@ -350,7 +320,6 @@ impl MusicLibrary {
 
                 Arc::new(Genre {
                     name: name.to_string().into(),
-                    cover,
                     tracks: tracks.into(),
                     albums: albums.into(),
                     artists: artists.into(),
@@ -400,12 +369,7 @@ impl MusicLibrary {
         }
     }
 
-    pub(super) fn load(
-        loaded: MusicLibraryStored,
-        tracks: Vec<Track>,
-        #[cfg(not(test))] config: crate::music_lib::indexer::Config,
-        #[cfg(not(test))] cache_mode: crate::music_lib::indexer::CacheMode,
-    ) -> Self {
+    pub(super) fn load(loaded: MusicLibraryStored, tracks: Vec<Track>) -> Self {
         event_pipeline::emit(Event::LoadProgressChanged(Progress::RestoringState));
 
         let mut lib = Self::new(tracks);
@@ -414,14 +378,7 @@ impl MusicLibrary {
         lib.playlists_by_name = HashMap::with_capacity(loaded.playlists.len());
         lib.playlists_by_id = HashMap::with_capacity(loaded.playlists.len());
         for p in loaded.playlists {
-            let playlist = Arc::new(Playlist::load(
-                &mut lib,
-                p,
-                #[cfg(not(test))]
-                config,
-                #[cfg(not(test))]
-                cache_mode,
-            ));
+            let playlist = Arc::new(Playlist::load(&mut lib, p));
             playlists.push(playlist.clone());
             lib.playlists_by_name
                 .insert(playlist.name.clone(), playlist.clone());
@@ -646,27 +603,12 @@ impl MusicLibrary {
 
         let duration = tracks.iter().map(|t| t.duration).sum();
 
-        let cover = {
-            #[cfg(not(test))]
-            {
-                use crate::get_config;
-
-                let config = get_config();
-
-                get_playlist_cover(name, config.library.indexer, CacheMode::UseCache, &tracks)
-                    .unwrap_or(Cover::none())
-            }
-            #[cfg(test)]
-            Cover::none()
-        };
-
         let playlist = Arc::new(Playlist {
             name: name.to_string().into_boxed_str(),
             tracks: tracks.into(),
             duration,
             unmatched: Box::new([]),
             id: self.get_playlist_id(),
-            cover,
         });
         self.playlists.push(playlist.clone());
         self.playlists_by_name.insert(name.into(), playlist.clone());

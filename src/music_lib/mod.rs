@@ -19,9 +19,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CONFIG, Error};
 
-#[cfg(not(test))]
-use crate::CacheMode;
-
 pub use state::*;
 
 pub(crate) static DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -467,15 +464,11 @@ pub fn is_favorite(item: &LibraryItem) -> Result<bool, Error> {
     Ok(lib.favorites.contains(item))
 }
 
-pub fn reindex(#[cfg(not(test))] mode: CacheMode) -> Result<(), Error> {
+pub fn reindex() -> Result<(), Error> {
     let config = match CONFIG.read().unwrap().clone() {
         Some(config) => config.library.clone(),
         None => return Err(Error::ConfigNotInitialized),
     };
 
-    state::load(
-        config,
-        #[cfg(not(test))]
-        mode,
-    )
+    state::load(config)
 }

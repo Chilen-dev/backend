@@ -95,7 +95,7 @@ impl Default for Config {
 /// Validation failures for the setters that have one; callers map these onto the public
 /// error surface when the config API becomes consumer-facing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConfigValidationError {
+pub enum ConfigValidationError {
     InvalidThumbnailResolution(u32),
     InvalidResolution(u32),
 }
@@ -136,7 +136,7 @@ pub(crate) fn max_extraction_threads() -> NonZero<usize> {
 
 /// Sets the maximum number of cover extraction threads, clamped into `[1, host cap]`.
 /// A `NonZero` input cannot be zero; anything above the host cap is clamped down.
-pub(crate) fn set_max_extraction_threads(count: NonZero<usize>) {
+pub fn set_max_extraction_threads(count: NonZero<usize>) {
     let one = NonZero::new(1).unwrap();
     let clamped = count.clamp(one, available_parallelism().unwrap_or(one));
     trace!("Setting the maximum number of cover extraction threads to {clamped}");
@@ -149,7 +149,7 @@ pub(crate) fn cover_format() -> ImageFormat {
 
 /// Publishes a new output format. Already-extracted files stay on disk untouched; only new
 /// extractions use the format (extraction happens under the config of its own moment).
-pub(crate) fn set_cover_format(format: ImageFormat) {
+pub fn set_cover_format(format: ImageFormat) {
     trace!("Setting the output cover format to {format:?}");
     *COVER_FORMAT.write().unwrap() = Some(format);
 }
@@ -162,7 +162,7 @@ pub(crate) fn cover_filter() -> CoverFilter {
 }
 
 /// Publishes a new resize filter; only future extraction/resizes use it.
-pub(crate) fn set_cover_filter(filter: CoverFilter) {
+pub fn set_cover_filter(filter: CoverFilter) {
     trace!("Setting the cover filter to {filter:?}");
     *COVER_FILTER.write().unwrap() = Some(filter);
 }
@@ -174,7 +174,7 @@ pub(crate) fn thumbnail_resolution() -> u32 {
         .unwrap_or(Config::default().thumbnail_resolution)
 }
 
-pub(crate) fn set_thumbnail_resolution(resolution: u32) -> Result<(), ConfigValidationError> {
+pub fn set_thumbnail_resolution(resolution: u32) -> Result<(), ConfigValidationError> {
     validate_thumbnail_resolution(resolution)?;
     trace!("Setting the thumbnail resolution to {resolution}px");
     *THUMBNAIL_RESOLUTION.write().unwrap() = Some(resolution);
@@ -185,9 +185,7 @@ pub(crate) fn cover_resolution() -> CoverResolution {
     COVER_RESOLUTION.read().unwrap().unwrap_or_default()
 }
 
-pub(crate) fn set_cover_resolution(
-    resolution: CoverResolution,
-) -> Result<(), ConfigValidationError> {
+pub fn set_cover_resolution(resolution: CoverResolution) -> Result<(), ConfigValidationError> {
     validate_resolution(resolution)?;
     trace!("Setting the cover resolution to {resolution:?}");
     *COVER_RESOLUTION.write().unwrap() = Some(resolution);
@@ -230,7 +228,7 @@ pub(crate) fn apply_config(config: Config) {
 }
 
 /// Assembles the live properties back into a [`Config`] for snapshotting/persistence.
-pub(crate) fn snapshot() -> Config {
+pub fn snapshot() -> Config {
     Config {
         format: cover_format(),
         filter: cover_filter(),

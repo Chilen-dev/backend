@@ -3,14 +3,9 @@ use std::{hash::Hash, sync::Arc, time::Duration};
 use log::warn;
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(test))]
-use crate::music_lib::indexer;
 use crate::{
     Error,
-    music_lib::{
-        indexer::covers::Cover,
-        state::{MusicLibrary, Track, TrackId},
-    },
+    music_lib::state::{MusicLibrary, Track, TrackId},
 };
 
 /// Unique ID for identifying the playlist in the library.
@@ -30,7 +25,6 @@ pub struct Playlist {
     pub name: Box<str>,
     pub tracks: Box<[Arc<Track>]>,
     pub duration: Duration,
-    pub cover: Cover,
     /// Unique ID for identifying the playlist in the library, **valid within the current session
     /// only**.
     pub id: PlaylistId,
@@ -38,12 +32,7 @@ pub struct Playlist {
 }
 
 impl Playlist {
-    pub(super) fn load(
-        lib: &mut MusicLibrary,
-        loaded: PlaylistStored,
-        #[cfg(not(test))] config: indexer::Config,
-        #[cfg(not(test))] cache_mode: indexer::CacheMode,
-    ) -> Self {
+    pub(super) fn load(lib: &mut MusicLibrary, loaded: PlaylistStored) -> Self {
         let result = lib.find_tracks_by_ids(&loaded.track_ids);
         if !result.unmatched.is_empty() {
             warn!(
@@ -54,25 +43,12 @@ impl Playlist {
         }
         let duration = result.matched.iter().map(|t| t.duration).sum();
 
-        let cover = {
-            #[cfg(not(test))]
-            {
-                use crate::music_lib::indexer::covers::get_playlist_cover;
-
-                get_playlist_cover(&loaded.name, config, cache_mode, &result.matched)
-                    .unwrap_or(Cover::none())
-            }
-            #[cfg(test)]
-            Cover::none()
-        };
-
         Self {
             name: loaded.name.into(),
             tracks: result.matched.into(),
             duration,
             unmatched: result.unmatched.into(),
             id: lib.get_playlist_id(),
-            cover,
         }
     }
 
