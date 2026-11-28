@@ -18,7 +18,7 @@ use icu::{
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 
-use crate::music_lib::{MusicLibrary, TrackId, set_dirs, sorting::COLLATOR};
+use crate::music_lib::{MusicLibrary, TrackId, covers, set_dirs, sorting::COLLATOR};
 
 use crate::event_pipeline::EVENT_SENDER;
 #[cfg(not(test))]
@@ -47,10 +47,15 @@ pub struct Config {
     pub locale: Locale,
     pub playback: playback::Config,
     pub library: music_lib::Config,
+    /// Runtime-editable cover configuration. See [`covers::Config`].
+    #[serde(default)]
+    pub covers: covers::Config,
 }
 
 #[cfg(test)]
 pub(crate) fn testing_init_config() {
+    use std::num::NonZero;
+
     use crate::music_lib::ValueSeparators;
 
     *crate::CONFIG.write().unwrap() = Some(Arc::new(Config {
@@ -68,6 +73,13 @@ pub(crate) fn testing_init_config() {
             value_separators: ValueSeparators::default(),
             indexer: crate::music_lib::indexer::Config::default(),
         },
+        covers: covers::Config {
+            format: covers::ImageFormat::Png,
+            filter: image::imageops::FilterType::Nearest,
+            thumbnail_resolution: 20,
+            resolution: covers::CoverResolution::Low,
+            max_extraction_threads: NonZero::new(1).unwrap(),
+        },
     }))
 }
 
@@ -80,6 +92,7 @@ pub enum Event {
     LoadProgressChanged(music_lib::Progress),
     LibraryLoadFailed(String),
     LibraryChanged(Box<MusicLibrary>),
+    Covers(covers::Event),
 }
 
 // TODO: Sort this mess of a type
@@ -269,6 +282,8 @@ pub fn init(config: Config) -> Result<mpsc::Receiver<Event>, Error> {
                     None
                 }
             };
+
+        covers::config::seed(config.covers);
 
         if let Err(e) = set_dirs(config.data_dir, config.cache_dir, config.music_dir) {
             error!("Could not set the initial directories: {e}");

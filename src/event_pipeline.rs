@@ -159,7 +159,7 @@ fn same_kind(a: &Event, b: &Event) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        music_lib::MusicLibrary,
+        music_lib::{MusicLibrary, covers},
         playback::{PlayerState, QueueSource},
     };
     use std::time::Duration;
@@ -340,6 +340,8 @@ mod tests {
             Event::LoadProgressChanged(_) => "LoadProgressChanged",
             Event::LibraryLoadFailed(_) => "LibraryLoadFailed",
             Event::LibraryChanged(_) => "LibraryChanged",
+            Event::Covers(covers::Event::CoverExtracted) => "CoverExtracted",
+            Event::Covers(covers::Event::CoverCacheCleared) => "CoverCacheCleared",
         }
     }
 }

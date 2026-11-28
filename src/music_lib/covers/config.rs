@@ -60,7 +60,6 @@ pub enum CoverResolution {
 }
 
 impl CoverResolution {
-    #[cfg(not(test))]
     pub(crate) fn maximum_resolution(self) -> Option<u32> {
         match self {
             CoverResolution::Low => Some(256),
@@ -117,12 +116,10 @@ impl std::fmt::Display for ConfigValidationError {
     }
 }
 
-/// Seeds every property from the config handed to `init`. Later edits override these.
+/// Seeds every property from the config handed to `init`. Individual editable properties may
+/// be changed at runtime afterwards.
 pub(crate) fn seed(config: Config) {
-    *COVER_FORMAT.write().unwrap() = Some(config.format);
-    *COVER_FILTER.write().unwrap() = Some(config.filter);
-    *THUMBNAIL_RESOLUTION.write().unwrap() = Some(config.thumbnail_resolution);
-    *COVER_RESOLUTION.write().unwrap() = Some(config.resolution);
+    apply_config(config);
     trace!("Seeded the cover config properties");
 }
 

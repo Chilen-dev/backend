@@ -1,20 +1,38 @@
 use std::{
     num::NonZero,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
+use lofty::{
+    file::{TaggedFile, TaggedFileExt},
+    tag::Tag,
+};
 use log::{error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::{
-    Error, event_pipeline,
+    event_pipeline,
     music_lib::{self, MUSIC_DIR, Track},
 };
+
+pub enum Error {
+    NoTagForFile(PathBuf),
+    NoPrimaryTag,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NoTagForFile(path) => write!(f, "Couldn't get the tag for file {path:?}"),
+            Error::NoPrimaryTag => write!(f, "The file did not contain any tags"),
+        }
+    }
+}
 
 /// Defines the intensity level for resource allocation during indexing.
 ///
@@ -62,7 +80,29 @@ impl IndexingIntensity {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
     pub indexing_intensity: IndexingIntensity,
-    pub covers: covers::Config,
+}
+
+pub(crate) fn read_track_tag(path: &Path) -> Result<TaggedFile, Error> {
+    match lofty::read_from_path(path) {
+        Ok(tagged_file) => Ok(tagged_file),
+        Err(e) => {
+            if e.is_unknown_format() {
+                info!("Likely not an audio file: {path:?}");
+            } else {
+                warn!("Could not get tags from file {path:?}: {e}");
+            }
+            Err(Error::NoTagForFile(path.to_path_buf()))
+        }
+    }
+}
+
+pub(crate) fn get_primary_tag(tagged_file: TaggedFile) -> Result<Tag, Error> {
+    match tagged_file.primary_tag() {
+        Some(tag) => Ok(tag.clone()),
+        None => {
+            return Err(Error::NoPrimaryTag);
+        }
+    }
 }
 
 fn index_files(
@@ -99,14 +139,9 @@ fn index_files(
         for _ in 0..available_threads {
             s.spawn(|| {
                 while let Some(file) = files.get(next_index.fetch_add(1, Ordering::Relaxed)) {
-                    let tagged_file = match lofty::read_from_path(file) {
-                        Ok(tagged_file) => tagged_file,
-                        Err(e) => {
-                            if e.is_unknown_format() {
-                                info!("Likely not an audio file: {file:?}");
-                            } else {
-                                warn!("Could not get tags from file {file:?}: {e}");
-                            }
+                    let tagged_file = match read_track_tag(file) {
+                        Ok(file) => file,
+                        Err(_) => {
                             continue;
                         }
                     };
@@ -159,7 +194,7 @@ fn index_files(
 pub(crate) fn index(
     config: music_lib::Config,
     #[cfg(not(test))] cache_mode: CacheMode,
-) -> Result<Vec<Track>, Error> {
+) -> Result<Vec<Track>, crate::Error> {
     #[cfg(debug_assertions)]
     {
         warn!(
@@ -169,7 +204,7 @@ pub(crate) fn index(
 
     let music_dir = match MUSIC_DIR.read().unwrap().clone() {
         Some(dir) => dir,
-        None => return Err(Error::LibraryPathUnset),
+        None => return Err(crate::Error::LibraryPathUnset),
     };
 
     match music_dir.is_dir() {
@@ -178,7 +213,7 @@ pub(crate) fn index(
         }
         false => {
             error!("Music library path is not a directory!");
-            return Err(Error::NotADirectory(music_dir));
+            return Err(crate::Error::NotADirectory(music_dir));
         }
     }
 
@@ -192,7 +227,7 @@ pub(crate) fn index(
             let entry = match result {
                 Ok(entry) => entry,
                 Err(e) => {
-                    warn!("Error while trying to access the file: {e}");
+                    warn!("crate::Error while trying to access the file: {e}");
                     return None;
                 }
             };

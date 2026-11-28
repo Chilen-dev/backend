@@ -1,31 +1,31 @@
-mod config;
+pub(crate) mod config;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
-#[cfg(not(test))]
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::sync::{Arc, RwLock, mpsc};
-#[cfg(not(test))]
-use std::{fs::File, io::Cursor};
 use std::{fs::create_dir_all, path::PathBuf, sync::LazyLock};
 
-#[cfg(not(test))]
-use image::{DynamicImage, ImageBuffer, ImageReader, Rgb, imageops::resize};
+use image::imageops::resize;
+use image::{DynamicImage, ImageBuffer, ImageReader, Rgb};
 use lofty::picture::{Picture, PictureType};
-#[cfg(not(test))]
-use lofty::tag::Tag;
-use log::error;
-#[cfg(not(test))]
-use log::warn;
+use log::{error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 
 pub use config::*;
 
-#[cfg(not(test))]
-use crate::music_lib::indexer::{self, CacheMode};
+use crate::event_pipeline;
+use crate::music_lib::indexer::{get_primary_tag, read_track_tag};
 use crate::music_lib::{
     CACHE_DIR, Playlist, Track, TrackId, find_playlist_by_name, find_track_by_id,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Event {
+    CoverExtracted,
+    CoverCacheCleared,
+}
 
 /// Accessor trait for library items that can display cover images.
 pub trait CoverAccessor {
@@ -40,6 +40,7 @@ pub trait CoverAccessor {
 }
 
 /// The item for which the cover has to be extracted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ExtractionTask {
     /// Track covers are also used for [albums](Album), [artists](Artist), and [genres](Genre).
     Track(Arc<Track>),
@@ -56,6 +57,7 @@ impl ExtractionTask {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ExtractionEvent {
     /// Query a new task to perform.
     Task(ExtractionTask),
@@ -63,20 +65,456 @@ enum ExtractionEvent {
     Finished(TaskKey),
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TaskKey {
     Track(TrackId),
     Playlist(String),
 }
 
+/// Performs common actions after a cover image has been cached.
+///
+/// Releases the task's key in the extraction dispatcher and notifies the front-end through the
+/// event pipeline. Every extraction thread exit path must call this, or the dispatcher's
+/// in-flight accounting starves.
+fn finalize_task(key: TaskKey) {
+    TASK_QUEUE.send(ExtractionEvent::Finished(key));
+    event_pipeline::emit(crate::Event::Covers(Event::CoverExtracted));
+}
+
+fn run_track_cover_extraction_thread(track: Arc<Track>) {
+    let track_id = track.track_id();
+    if TRACK_COVER_LOOKUP_TABLE
+        .read()
+        .unwrap()
+        .contains_key(&track_id)
+    {
+        trace!("Cover already cached for track {track_id:?} - skipping");
+        return;
+    }
+
+    trace!("Caching cover image for track {:?}", track_id);
+
+    let tagged_file = match read_track_tag(&track.path) {
+        Ok(file) => file,
+        Err(e) => {
+            error!("Couldn't cache the track cover: {e}");
+            return;
+        }
+    };
+
+    let tag = match get_primary_tag(tagged_file) {
+        Ok(tag) => tag,
+        Err(e) => {
+            error!("Couldn't cache the track cover: {e}");
+            return;
+        }
+    };
+
+    let image = match pick_front_cover_or_replacement(tag.pictures()) {
+        Some(pic) => pic,
+        None => {
+            info!("The track {track_id:?} doesn't contain any images");
+            return;
+        }
+    };
+
+    let image_data = image.data();
+    let mut hasher = DefaultHasher::new();
+    image_data.hash(&mut hasher);
+    let cover_id = CoverId(hasher.finish());
+
+    let thumbnail_path = track_thumbnail_path(cover_id);
+    let cover_path = track_cover_path(cover_id);
+
+    let thumbnail_needs_caching = thumbnail_path
+        .as_ref()
+        .map(|p| !p.is_file())
+        .unwrap_or_default();
+    let cover_needs_caching = cover_path
+        .as_ref()
+        .map(|p| !p.is_file())
+        .unwrap_or_default();
+
+    if !thumbnail_needs_caching && !cover_needs_caching {
+        trace!(
+            "Both thumbnail and cover images cached for track {track_id:?}, adding them to the lookup table"
+        );
+        TRACK_COVER_LOOKUP_TABLE
+            .write()
+            .unwrap()
+            .insert(track_id, cover_id);
+        finalize_task(TaskKey::Track(track_id));
+        return;
+    }
+
+    let image =
+        LazyLock::new(
+            || match ImageReader::new(Cursor::new(image_data)).with_guessed_format() {
+                Ok(image) => match image.decode() {
+                    Ok(i) => Some(i),
+                    Err(e) => {
+                        warn!("Couldn't decode image data: {e}");
+                        None
+                    }
+                },
+                Err(e) => {
+                    warn!("Couldn't guess the image format: {e}");
+                    None
+                }
+            },
+        );
+
+    let (cover_resolution, thumbnail_resolution, image_filter, image_format) =
+        LazyLock::new(|| {
+            (
+                config::cover_resolution(),
+                config::thumbnail_resolution(),
+                config::cover_filter(),
+                config::cover_format(),
+            )
+        })
+        .clone();
+
+    let thumbnail_available = if thumbnail_needs_caching {
+        let thumbnail_path = thumbnail_path.as_ref().unwrap();
+        match image.as_ref() {
+            Some(image) => {
+                let thumbnail: DynamicImage = resize(
+                    image,
+                    thumbnail_resolution,
+                    thumbnail_resolution,
+                    image_filter,
+                )
+                .into();
+
+                match File::create(&thumbnail_path) {
+                    Ok(mut file) => match encode_cover(&thumbnail, &mut file, image_format) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
+                            let _ = std::fs::remove_file(&thumbnail_path);
+                            false
+                        }
+                    },
+                    Err(e) => {
+                        warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
+                        false
+                    }
+                }
+            }
+            None => false,
+        }
+    } else {
+        true
+    };
+
+    let cover_available = if cover_needs_caching {
+        let cover_path = cover_path.as_ref().unwrap();
+        match image.as_ref() {
+            Some(image) => {
+                let cover: DynamicImage = match cover_resolution.maximum_resolution() {
+                    Some(maximum) => {
+                        if needs_resize(image, maximum) {
+                            resize(image, maximum, maximum, image_filter).into()
+                        } else {
+                            image.clone()
+                        }
+                    }
+
+                    None => image.clone(),
+                };
+
+                match File::create(cover_path) {
+                    Ok(mut file) => match encode_cover(&cover, &mut file, image_format) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
+                            // Leave no truncated file behind: it poisons the cache and the
+                            // playlist tiler reads these files back.
+                            let _ = std::fs::remove_file(&cover_path);
+                            false
+                        }
+                    },
+                    Err(e) => {
+                        warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
+                        false
+                    }
+                }
+            }
+            None => false,
+        }
+    } else {
+        true
+    };
+
+    if cover_available && thumbnail_available {
+        trace!("Cached images for track {track_id:?}, adding them to the lookup table");
+        TRACK_COVER_LOOKUP_TABLE
+            .write()
+            .unwrap()
+            .insert(track_id, cover_id);
+    }
+    finalize_task(TaskKey::Track(track_id));
+}
+
+fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
+    trace!("Caching cover image for playlist \"{}\"", &playlist.name);
+
+    let cover_path = playlist_cover_path(&playlist.name);
+    let thumbnail_path = playlist_thumbnail_path(&playlist.name);
+
+    if let Some(path) = &cover_path
+        && path.is_file()
+        && let Some(path) = &thumbnail_path
+        && path.is_file()
+    {
+        trace!(
+            "The cover images for playlist \"{}\" are already present in the cache",
+            &playlist.name
+        );
+        PLAYLIST_COVER_AVAILABILITY
+            .write()
+            .unwrap()
+            .insert(playlist.name.clone().into_string());
+        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+        return;
+    }
+
+    let (unique_covers, unextracted) = classify_playlist_tracks(&playlist.tracks);
+
+    // We need 4 covers to tile
+    // NOTE: We will have to batch those tasks into one once stale task filtering is implemented.
+    if unique_covers.len() < 4 {
+        let remaining = 4usize.saturating_sub(unique_covers.len());
+        let candidates = select_distinct_candidates(&unextracted, remaining);
+        if candidates.len() < remaining {
+            trace!("Not enough candidates to build a tile, aborting");
+            finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+            return;
+        }
+
+        for track in candidates {
+            query_extraction(ExtractionTask::Track(track.clone()));
+        }
+        // Finalize before re-enqueueing this playlist: the dispatcher dedupes a `Task` whose key
+        // is still `active`, so the key must be released first for the re-trigger to survive.
+        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+        query_extraction(ExtractionTask::Playlist(playlist.clone()));
+        return;
+    }
+
+    let mut image_buffers = Vec::with_capacity(4);
+    for cover_id in unique_covers {
+        let path = match track_cover_path(cover_id) {
+            Some(path) => path,
+            None => continue,
+        };
+
+        let mut read_handle = match File::open(path) {
+            Ok(handle) => handle,
+            Err(e) => {
+                warn!("Couldn't open the cached cover image for read: {e}");
+                continue;
+            }
+        };
+
+        let mut data = Vec::new();
+        if let Err(e) = read_handle.read(&mut data) {
+            warn!("Couldn't read the cached cover image: {e}");
+        }
+
+        match ImageReader::new(Cursor::new(data)).with_guessed_format() {
+            Ok(image) => match image.decode() {
+                Ok(i) => image_buffers.push(i),
+                Err(e) => {
+                    warn!("Couldn't decode image data: {e}");
+                    continue;
+                }
+            },
+            Err(e) => {
+                warn!("Couldn't guess the image format: {e}");
+                continue;
+            }
+        };
+
+        if image_buffers.len() == 4 {
+            break;
+        }
+    }
+
+    let buffers = if let (Some(a), Some(b), Some(c), Some(d)) = (
+        image_buffers.first(),
+        image_buffers.get(1),
+        image_buffers.get(2),
+        image_buffers.get(3),
+    ) {
+        Some([&a.to_rgb8(), &b.to_rgb8(), &c.to_rgb8(), &d.to_rgb8()])
+    } else {
+        info!("Couldn't load 4 unique cover images, aborting");
+        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+        return;
+    };
+
+    let tile = buffers.map(tile_2x2);
+    let Some(tile) = tile else {
+        unreachable!("the fewer-than-4-decoded-images arm returned already");
+    };
+    let tile = DynamicImage::from(tile);
+
+    let (cover_resolution, thumbnail_resolution, image_filter, image_format) =
+        LazyLock::new(|| {
+            (
+                config::cover_resolution(),
+                config::thumbnail_resolution(),
+                config::cover_filter(),
+                config::cover_format(),
+            )
+        })
+        .clone();
+
+    let cover = if let Some(res) = cover_resolution.maximum_resolution()
+        && needs_resize(&tile, res)
+    {
+        resize(&tile, res, res, image_filter).into()
+    } else {
+        tile.clone()
+    };
+
+    let thumbnail: DynamicImage = resize(
+        &tile,
+        thumbnail_resolution,
+        thumbnail_resolution,
+        image_filter,
+    )
+    .into();
+
+    let Some(cover_path) = &cover_path else {
+        error!("The cover cache dir is unavailable, aborting the playlist cover");
+        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+        return;
+    };
+    let Some(thumbnail_path) = &thumbnail_path else {
+        error!("The thumbnail cache dir is unavailable, aborting the playlist cover");
+        finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+        return;
+    };
+
+    let cover_written = match File::create(cover_path) {
+        Ok(mut file) => match encode_cover(&cover, &mut file, image_format) {
+            Ok(_) => true,
+            Err(e) => {
+                warn!("Couldn't write the cover to {cover_path:?}: {e}");
+                // Leave no truncated file behind: the playlist serves from the cache.
+                let _ = std::fs::remove_file(cover_path);
+                false
+            }
+        },
+        Err(e) => {
+            warn!("Couldn't create {cover_path:?}: {e}");
+            false
+        }
+    };
+
+    let thumbnail_written = match File::create(thumbnail_path) {
+        Ok(mut file) => match encode_cover(&thumbnail, &mut file, image_format) {
+            Ok(_) => true,
+            Err(e) => {
+                warn!("Couldn't write the thumbnail to {thumbnail_path:?}: {e}");
+                let _ = std::fs::remove_file(thumbnail_path);
+                false
+            }
+        },
+        Err(e) => {
+            warn!("Couldn't create {thumbnail_path:?}: {e}");
+            false
+        }
+    };
+
+    if cover_written && thumbnail_written {
+        PLAYLIST_COVER_AVAILABILITY
+            .write()
+            .unwrap()
+            .insert(playlist.name.clone().into_string());
+    }
+
+    finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
+}
+
+/// Reads the availability table once, splitting a playlist's tracks into the distinct covers
+/// among the extracted ones and the tracks still awaiting extraction.
+fn classify_playlist_tracks<'a>(
+    tracks: &'a [Arc<Track>],
+) -> (HashSet<CoverId>, Vec<&'a Arc<Track>>) {
+    let lookup_table = TRACK_COVER_LOOKUP_TABLE.read().unwrap();
+    let mut unique_covers: HashSet<CoverId> = HashSet::new();
+    let mut unextracted: Vec<&'a Arc<Track>> = Vec::new();
+    for track in tracks {
+        match lookup_table.get(&track.track_id()) {
+            Some(cover_id) => {
+                unique_covers.insert(*cover_id);
+            }
+            None => unextracted.push(track),
+        }
+    }
+    (unique_covers, unextracted)
+}
+
+/// Picks at most `count` tracks from the unextracted candidates most likely to yield distinct
+/// covers: one per unseen album first (cover repeats are most likely within one album), then
+/// unseen titles, then anything left in playlist order. Pure in-memory ranking - no tag I/O.
+fn select_distinct_candidates<'a>(
+    candidates: &[&'a Arc<Track>],
+    count: usize,
+) -> Vec<&'a Arc<Track>> {
+    let mut selected: Vec<&'a Arc<Track>> = Vec::with_capacity(count);
+    let mut picked_albums: HashSet<Option<Box<str>>> = HashSet::new();
+    for track in candidates {
+        if selected.len() == count {
+            break;
+        }
+        if picked_albums.insert(track.album.clone()) {
+            selected.push(track);
+        }
+    }
+    let mut picked_titles: HashSet<Option<Box<str>>> = HashSet::new();
+    for track in candidates {
+        if selected.len() == count {
+            break;
+        }
+        if is_unselected(&selected, track) && picked_titles.insert(track.title.clone()) {
+            selected.push(track);
+        }
+    }
+    for track in candidates {
+        if selected.len() == count {
+            break;
+        }
+        if is_unselected(&selected, track) {
+            selected.push(track);
+        }
+    }
+    selected
+}
+
+fn is_unselected(selected: &[&Arc<Track>], candidate: &Arc<Track>) -> bool {
+    !selected
+        .iter()
+        .any(|picked| picked.track_id() == candidate.track_id())
+}
+
 fn run_extraction_thread(task: ExtractionTask) {
-    todo!()
+    trace!("Starting extraction thread for task {task:?}");
+
+    match task {
+        ExtractionTask::Track(track) => run_track_cover_extraction_thread(track),
+        ExtractionTask::Playlist(playlist) => run_playlist_cover_extraction_thread(playlist),
+    }
 }
 
 /// This isn't like the [`PLAYLIST_COVER_AVAILABILITY`] value, where we just store playlist names
 /// that have available covers, because tracks can have the same cover images. Those are saved based
 /// on the **image hash**, not the [`TrackId`] to avoid duplication.
-static TRACK_COVER_LOOKUP_SET: LazyLock<RwLock<HashMap<TrackId, CoverId>>> =
+static TRACK_COVER_LOOKUP_TABLE: LazyLock<RwLock<HashMap<TrackId, CoverId>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Playlists key their covers by **name** - the playlist cover path is name-hash derived.
@@ -129,8 +567,10 @@ fn query_extraction(task: ExtractionTask) {
 ///
 /// Once the cache has been cleared, a [`Event::CoverCacheCleared`] is sent.
 pub fn purge_cache() {
-    *TRACK_COVER_LOOKUP_SET.write().unwrap() = HashMap::new();
+    *TRACK_COVER_LOOKUP_TABLE.write().unwrap() = HashMap::new();
     *PLAYLIST_COVER_AVAILABILITY.write().unwrap() = HashSet::new();
+
+    // TODO: Emit the event to the frontend
 
     todo!()
 }
@@ -179,7 +619,7 @@ impl CoverHandle {
     }
 }
 
-fn playlist_cover_path(name: &String) -> Option<PathBuf> {
+fn playlist_cover_path(name: &str) -> Option<PathBuf> {
     let mut hasher = DefaultHasher::new();
     name.hash(&mut hasher);
     let hash = hasher.finish();
@@ -191,7 +631,7 @@ fn playlist_cover_path(name: &String) -> Option<PathBuf> {
     Some(cover_path)
 }
 
-fn playlist_thumbnail_path(name: &String) -> Option<PathBuf> {
+fn playlist_thumbnail_path(name: &str) -> Option<PathBuf> {
     let mut hasher = DefaultHasher::new();
     name.hash(&mut hasher);
     let hash = hasher.finish();
@@ -224,7 +664,7 @@ fn track_thumbnail_path(id: CoverId) -> Option<PathBuf> {
 fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
     match source {
         FetchSource::Track(id) => {
-            if let Some(cover_id) = TRACK_COVER_LOOKUP_SET.read().unwrap().get(&id) {
+            if let Some(cover_id) = TRACK_COVER_LOOKUP_TABLE.read().unwrap().get(&id) {
                 Some(CoverHandle(CoverHandleValue::Track(*cover_id)))
             } else {
                 let track = match find_track_by_id(id) {
@@ -233,13 +673,13 @@ fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
                             track
                         } else {
                             error!(
-                                "The requested track with ID {id:?} is not registered in the music library"
+                                "The requested track {id:?} is not registered in the music library"
                             );
                             return None;
                         }
                     }
                     Err(e) => {
-                        error!("Could not get the requested track with ID {id:?}: {e}");
+                        error!("Could not get the requested track {id:?}: {e}");
                         return None;
                     }
                 };
@@ -278,90 +718,8 @@ fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
     }
 }
 
-#[cfg_attr(test, derive(Default))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Cover {
-    hash: u64,
-    cover_available: bool,
-    thumbnail_available: bool,
-    is_playlist: bool,
-}
-
-impl Cover {
-    pub(crate) fn none() -> Self {
-        Self {
-            hash: 0,
-            cover_available: false,
-            thumbnail_available: false,
-            is_playlist: false,
-        }
-    }
-
-    /// Returns the path to the high resolution cover image of the element.
-    ///
-    /// This method might fail if the cache directory is not accessible, the image file is not
-    /// available.
-    ///
-    /// # Panics
-    /// Panics if the backend config isn't initialized.
-    pub fn cover(&self) -> Result<PathBuf, CoverError> {
-        let mut path = match self.is_playlist {
-            true => PLAYLIST_COVER_CACHE_DIR.clone()?,
-            false => TRACK_COVER_CACHE_DIR.clone()?,
-        };
-        let guard = crate::CONFIG.read().unwrap();
-        let extension = guard
-            .as_ref()
-            .unwrap()
-            .library
-            .indexer
-            .covers
-            .format
-            .extension();
-
-        match self.cover_available {
-            true => {
-                path.push(format!("{}.{extension}", self.hash));
-                Ok(path)
-            }
-            false => Err(CoverError::ImageUnavailable),
-        }
-    }
-
-    /// Returns the path to the low resolution thumbnail image of the element.
-    ///
-    /// This method might fail if the cache directory is not accessible, the image file is not
-    /// available.
-    ///
-    /// # Panics
-    /// Panics if the backend config isn't initialized.
-    pub fn thumbnail(&self) -> Result<PathBuf, CoverError> {
-        let mut path = match self.is_playlist {
-            true => PLAYLIST_THUMBNAIL_CACHE_DIR.clone()?,
-            false => TRACK_THUMBNAIL_CACHE_DIR.clone()?,
-        };
-        let guard = crate::CONFIG.read().unwrap();
-        let extension = guard
-            .as_ref()
-            .unwrap()
-            .library
-            .indexer
-            .covers
-            .format
-            .extension();
-
-        match self.thumbnail_available {
-            true => {
-                path.push(format!("{}.{extension}", self.hash));
-                Ok(path)
-            }
-            false => Err(CoverError::ImageUnavailable),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CoverError {
+pub enum Error {
     NoPictures,
     NoSuitablePictures,
     CoverWriteError { path: PathBuf, error: String },
@@ -372,7 +730,7 @@ pub enum CoverError {
     ImageUnavailable,
 }
 
-impl std::fmt::Display for CoverError {
+impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoPictures => write!(f, "Could not find any pictures in the tag"),
@@ -401,6 +759,41 @@ impl std::fmt::Display for CoverError {
     }
 }
 
+/// Resolves and creates a cover cache dir below the configured cache dir.
+fn cache_dir(segments: &[&str]) -> Result<PathBuf, Error> {
+    let Some(mut cache) = CACHE_DIR.read().unwrap().clone() else {
+        return Err(Error::CacheDirError {
+            path: PathBuf::new(),
+            error: "The cache directory is not configured".to_string(),
+        });
+    };
+    for segment in segments {
+        cache.push(segment);
+    }
+    if !cache.is_dir()
+        && let Err(e) = create_dir_all(&cache)
+    {
+        error!("Could not create directory at {cache:?}!");
+        return Err(Error::CoverWriteError {
+            path: cache,
+            error: e.to_string(),
+        });
+    }
+    Ok(cache)
+}
+
+pub(crate) static TRACK_COVER_CACHE_DIR: LazyLock<Result<PathBuf, Error>> =
+    LazyLock::new(|| cache_dir(&["covers", "tracks", "hires"]));
+
+pub(crate) static TRACK_THUMBNAIL_CACHE_DIR: LazyLock<Result<PathBuf, Error>> =
+    LazyLock::new(|| cache_dir(&["covers", "tracks", "thumbnails"]));
+
+pub(crate) static PLAYLIST_COVER_CACHE_DIR: LazyLock<Result<PathBuf, Error>> =
+    LazyLock::new(|| cache_dir(&["covers", "playlists", "hires"]));
+
+pub(crate) static PLAYLIST_THUMBNAIL_CACHE_DIR: LazyLock<Result<PathBuf, Error>> =
+    LazyLock::new(|| cache_dir(&["covers", "playlists", "thumbnails"]));
+
 const FRONT_COVER_PRIORITY: [PictureType; 21] = [
     PictureType::CoverFront,
     PictureType::CoverBack,
@@ -425,232 +818,37 @@ const FRONT_COVER_PRIORITY: [PictureType; 21] = [
     PictureType::OtherIcon,
 ];
 
-/// Resolves and creates a cover cache dir below the configured cache dir.
-fn cache_dir(segments: &[&str]) -> Result<PathBuf, CoverError> {
-    let Some(mut cache) = CACHE_DIR.read().unwrap().clone() else {
-        return Err(CoverError::CacheDirError {
-            path: PathBuf::new(),
-            error: "The cache directory is not configured".to_string(),
-        });
-    };
-    for segment in segments {
-        cache.push(segment);
-    }
-    if !cache.is_dir()
-        && let Err(e) = create_dir_all(&cache)
-    {
-        error!("Could not create directory at {cache:?}!");
-        return Err(CoverError::CoverWriteError {
-            path: cache,
-            error: e.to_string(),
-        });
-    }
-    Ok(cache)
-}
-
-pub(crate) static TRACK_COVER_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>> =
-    LazyLock::new(|| cache_dir(&["covers", "tracks", "hires"]));
-
-pub(crate) static TRACK_THUMBNAIL_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>> =
-    LazyLock::new(|| cache_dir(&["covers", "tracks", "thumbnails"]));
-
-pub(crate) static PLAYLIST_COVER_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>> =
-    LazyLock::new(|| cache_dir(&["covers", "playlists", "hires"]));
-
-pub(crate) static PLAYLIST_THUMBNAIL_CACHE_DIR: LazyLock<Result<PathBuf, CoverError>> =
-    LazyLock::new(|| cache_dir(&["covers", "playlists", "thumbnails"]));
-
-fn pick_front_cover_or_replacement(pictures: &[Picture]) -> Result<&Picture, CoverError> {
+fn pick_front_cover_or_replacement(pictures: &[Picture]) -> Option<&Picture> {
     if pictures.is_empty() {
-        return Err(CoverError::NoPictures);
+        return None;
     }
 
     for pic_type in FRONT_COVER_PRIORITY {
         for pic in pictures {
             if pic.pic_type() == pic_type {
-                return Ok(pic);
+                return Some(pic);
             }
         }
     }
 
-    Err(CoverError::NoSuitablePictures)
+    None
 }
 
-#[cfg(not(test))]
 fn needs_resize<I: image::GenericImageView>(image: &I, max_resolution: u32) -> bool {
     image.width() > max_resolution || image.height() > max_resolution
 }
 
-#[cfg(not(test))]
 fn encode_cover<W: std::io::Write + std::io::Seek>(
     image: &DynamicImage,
     w: &mut W,
     format: ImageFormat,
 ) -> Result<(), image::ImageError> {
     match format {
-        // `write_to` refuses color types carrying alpha (Rgba8) for Jpeg; flatten to RGB8
         ImageFormat::Jpeg => image.to_rgb8().write_to(w, image::ImageFormat::Jpeg),
         _ => image.write_to(w, format.into()),
     }
 }
 
-#[cfg(not(test))]
-pub(crate) fn get_track_cover(
-    tag: &Tag,
-    config: indexer::Config,
-    cache_mode: CacheMode,
-    covers_lookup_set: &RwLock<HashSet<PathBuf>>,
-) -> Result<Cover, CoverError> {
-    let cover_cache = TRACK_COVER_CACHE_DIR.clone()?;
-    let thumbnail_cache = TRACK_THUMBNAIL_CACHE_DIR.clone()?;
-
-    let image_buf = pick_front_cover_or_replacement(tag.pictures())?.data();
-    let mut hasher = DefaultHasher::new();
-    image_buf.hash(&mut hasher);
-    let hash = hasher.finish();
-
-    let extension = config.covers.format.extension();
-    let mut cover_path = cover_cache.clone();
-    cover_path.push(format!("{hash}.{extension}"));
-    let mut thumbnail_path = thumbnail_cache.clone();
-    thumbnail_path.push(format!("{hash}.{extension}"));
-
-    let image =
-        LazyLock::new(
-            || match ImageReader::new(Cursor::new(image_buf)).with_guessed_format() {
-                Ok(image) => match image.decode() {
-                    Ok(i) => Ok(i),
-                    Err(e) => {
-                        warn!("Couldn't decode image data: {e}");
-                        Err(CoverError::DecodingError)
-                    }
-                },
-                Err(e) => {
-                    warn!("{e}");
-                    Err(CoverError::UnknownFileFormat)
-                }
-            },
-        );
-
-    let cover_available = if cache_mode == CacheMode::UseCache
-        && covers_lookup_set.read().unwrap().contains(&cover_path)
-    {
-        true
-    } else if cache_mode == CacheMode::UseCache && cover_path.is_file() {
-        covers_lookup_set
-            .write()
-            .unwrap()
-            .insert(cover_path.clone());
-        true
-    } else {
-        let image = match image.as_ref() {
-            Ok(image) => image,
-            Err(e) => {
-                return Err(e.clone());
-            }
-        };
-
-        let cover: DynamicImage = match config.covers.resolution.maximum_resolution() {
-            Some(res) => {
-                if needs_resize(image, res) {
-                    resize(image, res, res, config.covers.filter).into()
-                } else {
-                    image.clone()
-                }
-            }
-            None => image.clone(),
-        };
-
-        match File::create(&cover_path) {
-            Ok(mut file) => match encode_cover(&cover, &mut file, config.covers.format) {
-                Ok(_) => {
-                    covers_lookup_set
-                        .write()
-                        .unwrap()
-                        .insert(cover_path.clone());
-                    true
-                }
-                Err(e) => {
-                    warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
-                    // Leave no truncated file behind: it poisons the cache and the
-                    // playlist tiler reads these files back.
-                    let _ = std::fs::remove_file(&cover_path);
-                    false
-                }
-            },
-            Err(e) => {
-                warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
-                false
-            }
-        }
-    };
-
-    let thumbnail_available = if cache_mode == CacheMode::UseCache
-        && covers_lookup_set.read().unwrap().contains(&thumbnail_path)
-    {
-        true
-    } else if cache_mode == CacheMode::UseCache && thumbnail_path.is_file() {
-        covers_lookup_set
-            .write()
-            .unwrap()
-            .insert(thumbnail_path.clone());
-        true
-    } else {
-        let image = match &*image {
-            Ok(image) => image,
-            Err(e) => {
-                return Err(e.clone());
-            }
-        };
-
-        let thumbnail: DynamicImage = resize(
-            image,
-            config.covers.thumbnail_resolution,
-            config.covers.thumbnail_resolution,
-            config.covers.filter,
-        )
-        .into();
-
-        match File::create(&thumbnail_path) {
-            Ok(mut file) => match encode_cover(&thumbnail, &mut file, config.covers.format) {
-                Ok(_) => {
-                    covers_lookup_set
-                        .write()
-                        .unwrap()
-                        .insert(thumbnail_path.clone());
-                    true
-                }
-                Err(e) => {
-                    warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
-                    let _ = std::fs::remove_file(&thumbnail_path);
-                    false
-                }
-            },
-            Err(e) => {
-                warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
-                false
-            }
-        }
-    };
-
-    Ok(Cover {
-        hash,
-        cover_available,
-        thumbnail_available,
-        is_playlist: false,
-    })
-}
-
-#[cfg(not(test))]
-fn get_unique_covers(tracks: &[Arc<Track>]) -> Vec<&Cover> {
-    let mut covers: HashSet<&Cover> = HashSet::new();
-    for track in tracks {
-        covers.insert(&track.cover);
-    }
-    covers.into_iter().collect()
-}
-
-#[cfg(not(test))]
 fn tile_2x2(images: [&ImageBuffer<Rgb<u8>, Vec<u8>>; 4]) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
     let w = images.iter().map(|img| img.width()).max().unwrap();
     let h = images.iter().map(|img| img.height()).max().unwrap();
@@ -669,166 +867,4 @@ fn tile_2x2(images: [&ImageBuffer<Rgb<u8>, Vec<u8>>; 4]) -> ImageBuffer<Rgb<u8>,
     }
 
     canvas
-}
-
-#[cfg(not(test))]
-pub(crate) fn get_playlist_cover(
-    name: &str,
-    config: indexer::Config,
-    cache_mode: CacheMode,
-    tracks: &[Arc<Track>],
-) -> Result<Cover, CoverError> {
-    if tracks.is_empty() {
-        Ok(Cover::none()) // No covers for empty playlists
-    } else if tracks.len() >= 4 {
-        let unique_covers = get_unique_covers(tracks);
-        if unique_covers.len() >= 4 {
-            // And then for playlists with tracks with 4 or more unique covers, a custom cover is used
-
-            let mut hasher = DefaultHasher::new();
-            name.hash(&mut hasher);
-            let hash = hasher.finish();
-
-            let extension = config.covers.format.extension();
-            let mut cover_path = PLAYLIST_COVER_CACHE_DIR.clone()?;
-            cover_path.push(format!("{hash}.{extension}"));
-            let mut thumbnail_path = PLAYLIST_THUMBNAIL_CACHE_DIR.clone()?;
-            thumbnail_path.push(format!("{hash}.{extension}"));
-
-            let image = LazyLock::new(|| {
-                let mut image_buffers = Vec::new();
-                for cover in &unique_covers {
-                    let image_buf = match cover.cover() {
-                        Ok(path) => match File::open(&path) {
-                            Ok(mut handle) => {
-                                let mut buf = Vec::new();
-                                if let Err(e) = handle.read_to_end(&mut buf) {
-                                    warn!("Couldn't read from file {path:?}: {e}")
-                                }
-                                buf
-                            }
-                            Err(e) => {
-                                warn!("Couldn't open cover {path:?}: {e}");
-                                continue;
-                            }
-                        },
-                        Err(_) => continue,
-                    };
-
-                    match ImageReader::new(Cursor::new(image_buf)).with_guessed_format() {
-                        Ok(image) => match image.decode() {
-                            Ok(i) => image_buffers.push(i),
-                            Err(e) => {
-                                warn!("Couldn't decode image data: {e}");
-                                continue;
-                            }
-                        },
-                        Err(e) => {
-                            warn!("{e}");
-                            continue;
-                        }
-                    }
-
-                    if image_buffers.len() == 4 {
-                        break;
-                    }
-                }
-
-                let buffers = if let (Some(a), Some(b), Some(c), Some(d)) = (
-                    image_buffers.first(),
-                    image_buffers.get(1),
-                    image_buffers.get(2),
-                    image_buffers.get(3),
-                ) {
-                    Some([&a.to_rgb8(), &b.to_rgb8(), &c.to_rgb8(), &d.to_rgb8()])
-                } else {
-                    None
-                };
-
-                buffers.map(tile_2x2)
-            });
-
-            let cover_available = if cache_mode == CacheMode::UseCache && cover_path.is_file() {
-                true
-            } else {
-                let image = match image.as_ref() {
-                    Some(image) => image,
-                    None => {
-                        return Err(CoverError::Playlist);
-                    }
-                };
-
-                let cover = match config.covers.resolution.maximum_resolution() {
-                    Some(res) => {
-                        if needs_resize(image, res) {
-                            resize(image, res, res, config.covers.filter)
-                        } else {
-                            image.clone()
-                        }
-                    }
-                    None => image.clone(),
-                };
-
-                match File::create(&cover_path) {
-                    Ok(mut file) => match cover.write_to(&mut file, config.covers.format.into()) {
-                        Ok(_) => true,
-                        Err(e) => {
-                            warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
-                            false
-                        }
-                    },
-                    Err(e) => {
-                        warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
-                        false
-                    }
-                }
-            };
-
-            let thumbnail_available =
-                if cache_mode == CacheMode::UseCache && thumbnail_path.is_file() {
-                    true
-                } else {
-                    let image = match image.as_ref() {
-                        Some(image) => image,
-                        None => {
-                            return Err(CoverError::Playlist);
-                        }
-                    };
-
-                    let thumbnail = resize(
-                        image,
-                        config.covers.thumbnail_resolution,
-                        config.covers.thumbnail_resolution,
-                        config.covers.filter,
-                    );
-
-                    match File::create(&thumbnail_path) {
-                        Ok(mut file) => {
-                            match thumbnail.write_to(&mut file, config.covers.format.into()) {
-                                Ok(_) => true,
-                                Err(e) => {
-                                    warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
-                                    false
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
-                            false
-                        }
-                    }
-                };
-
-            Ok(Cover {
-                hash,
-                cover_available,
-                thumbnail_available,
-                is_playlist: true,
-            })
-        } else {
-            Ok(tracks[0].cover.clone())
-        }
-    } else {
-        Ok(tracks[0].cover.clone())
-    }
 }
