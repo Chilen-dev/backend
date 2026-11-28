@@ -326,7 +326,12 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
     let cover_path = playlist_cover_path(&playlist.name);
     let thumbnail_path = playlist_thumbnail_path(&playlist.name);
 
-    if let Some(path) = &cover_path
+    let (unique_covers, unextracted) = classify_playlist_tracks(&playlist.tracks);
+
+    // The files from a previous tile are only "already present" if the playlist still warrants one:
+    // a since-modified playlist must not re-validate its old cover state.
+    if unique_covers.len() >= 4
+        && let Some(path) = &cover_path
         && path.is_file()
         && let Some(path) = &thumbnail_path
         && path.is_file()
@@ -343,8 +348,6 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
         return;
     }
 
-    let (unique_covers, unextracted) = classify_playlist_tracks(&playlist.tracks);
-
     // We need 4 distinct covers to tile. Otherwise:
     // - still-unextracted members are seeded (however few remain) and the task yields its slot
     //   silently; the next frontend refetch re-runs it with a fresh playlist snapshot;
@@ -354,6 +357,12 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
     //   refetch of its modified form converges later. Going permanent would pin today's member
     //   set until a purge.
     if unique_covers.len() < 4 {
+        // A tile entry left over from a larger previous member set is stale now.
+        PLAYLIST_COVER_AVAILABILITY
+            .write()
+            .unwrap()
+            .remove(&*playlist.name);
+
         let remaining = 4usize - unique_covers.len();
         let candidates = select_distinct_candidates(&unextracted, remaining);
 
@@ -364,6 +373,10 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
                         "Playlist \"{}\" has < 4 distinct covers - mirroring cover {lowest_cover:?}",
                         playlist.name
                     );
+                    PLAYLIST_COVER_AVAILABILITY
+                        .write()
+                        .unwrap()
+                        .remove(&*playlist.name);
                     PLAYLIST_COVER_MIRROR
                         .write()
                         .unwrap()
@@ -875,32 +888,91 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
             }
         }
         FetchSource::Playlist(name) => {
-            if PLAYLIST_COVER_AVAILABILITY.read().unwrap().contains(&name) {
-                Some(CoverHandle(CoverHandleValue::Playlist(name)))
-            } else if let Some(cover_id) = PLAYLIST_COVER_MIRROR.read().unwrap().get(&name).copied()
-            {
-                Some(CoverHandle(CoverHandleValue::TrackMirror(cover_id)))
-            } else {
-                let playlist = match find_playlist_by_name(&name) {
-                    Ok(result) => {
-                        if let Some(playlist) = result {
-                            playlist
-                        } else {
-                            error!(
-                                "The requested playlist \"{name}\" is not registered in the music library"
-                            );
-                            return None;
-                        }
-                    }
-                    Err(e) => {
-                        error!("Could not get the requested playlist \"{name}\": {e}");
+            let playlist = match find_playlist_by_name(&name) {
+                Ok(result) => {
+                    if let Some(playlist) = result {
+                        playlist
+                    } else {
+                        error!(
+                            "The requested playlist \"{name}\" is not registered in the music library"
+                        );
                         return None;
                     }
-                };
+                }
+                Err(e) => {
+                    error!("Could not get the requested playlist \"{name}\": {e}");
+                    return None;
+                }
+            };
+
+            // Both tables are name-keyed caches over a mutable object: validate them against the
+            // live playlist on every fetch, so edits (tracks added, removed, emptied out)
+            // re-derive the cover state instead of serving stale entries.
+            let (distinct_covers, has_pending_members) = {
+                let lookup_table = TRACK_COVER_LOOKUP_TABLE.read().unwrap();
+
+                let mut distinct: HashSet<CoverId> = HashSet::new();
+                let mut pending = false;
+                for track in &playlist.tracks {
+                    match lookup_table.get(&track.track_id()) {
+                        Some(cover_id) => {
+                            distinct.insert(*cover_id);
+                        }
+                        None => pending = true,
+                    }
+                }
+                (distinct, pending)
+            };
+
+            if distinct_covers.len() >= 4 {
+                // A tile is the correct state; a mirrored entry is superseded by it.
+                PLAYLIST_COVER_MIRROR.write().unwrap().remove(&name);
+
+                if PLAYLIST_COVER_AVAILABILITY.read().unwrap().contains(&name)
+                    && let Some(path) = playlist_cover_path(&name)
+                    && path.is_file()
+                    && let Some(path) = playlist_thumbnail_path(&name)
+                    && path.is_file()
+                {
+                    return Some(CoverHandle(CoverHandleValue::Playlist(name)));
+                }
 
                 schedule_task(ExtractionTask::Playlist(playlist));
+                return None;
+            }
 
-                None
+            match distinct_covers.iter().min() {
+                Some(lowest_cover) => {
+                    // Retire a tile left over from a larger previous member set in any case.
+                    PLAYLIST_COVER_AVAILABILITY.write().unwrap().remove(&name);
+
+                    if has_pending_members {
+                        // Keep the item pending until every member is processed: serving the
+                        // mirror now would resolve it on the frontend side, and its refetches
+                        // would stop - no tile would ever form once the remaining covers land.
+                        // The scheduled task seeds the pending members and yields silently.
+                        schedule_task(ExtractionTask::Playlist(playlist));
+                        return None;
+                    }
+
+                    // All members are processed but fewer than 4 distinct covers exist: mirror
+                    // the deterministic lowest cover. This is the terminal mirror state - it
+                    // upgrades only through the revalidation when members change.
+                    PLAYLIST_COVER_MIRROR
+                        .write()
+                        .unwrap()
+                        .insert(name.clone(), *lowest_cover);
+                    Some(CoverHandle(CoverHandleValue::TrackMirror(*lowest_cover)))
+                }
+                None => {
+                    // The playlist cannot produce a cover right now: clear the stale state.
+                    PLAYLIST_COVER_AVAILABILITY.write().unwrap().remove(&name);
+                    PLAYLIST_COVER_MIRROR.write().unwrap().remove(&name);
+                    if has_pending_members {
+                        schedule_task(ExtractionTask::Playlist(playlist));
+                    }
+                    None
+                }
             }
         }
     }
