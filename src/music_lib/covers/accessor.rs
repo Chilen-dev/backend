@@ -11,7 +11,8 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
-use super::{CoverHandle, FetchSource, Task, select_distinct_candidates, track_cover_handle};
+use super::{CoverHandle, FetchSource, Task, track_cover_handle};
+use crate::music_lib::covers::playlist::select_distinct_candidates;
 use crate::music_lib::covers::{CoverId, lookup_track_cover, schedule_task};
 use crate::music_lib::{Album, Artist, Genre, LibraryItem, Playlist, Track};
 

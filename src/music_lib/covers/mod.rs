@@ -23,12 +23,13 @@
 
 mod accessor;
 pub(crate) mod config;
+mod playlist;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -39,7 +40,7 @@ use std::{
 };
 
 use image::imageops::resize;
-use image::{DynamicImage, ImageBuffer, ImageReader, Rgb};
+use image::{DynamicImage, ImageReader};
 use lofty::picture::{Picture, PictureType};
 use log::{error, info, trace, warn};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,10 @@ pub use accessor::CoverAccessor;
 pub use config::*;
 
 use crate::event_pipeline;
+use crate::music_lib::covers::playlist::{
+    PLAYLIST_COVER_AVAILABILITY, PLAYLIST_COVER_MIRROR, playlist_cover_path,
+    playlist_thumbnail_path, run_playlist_cover_extraction_thread,
+};
 use crate::music_lib::indexer::{get_primary_tag, read_track_tag};
 use crate::music_lib::{
     CACHE_DIR, Playlist, Track, TrackId, find_playlist_by_name, find_track_by_id,
@@ -324,276 +329,6 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
     }
 }
 
-fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
-    trace!("Caching cover image for playlist \"{}\"", playlist.name);
-    let task_key = TaskKey::Playlist(playlist.name.clone().into_string());
-
-    let cover_path = playlist_cover_path(&playlist.name);
-    let thumbnail_path = playlist_thumbnail_path(&playlist.name);
-
-    let (unique_covers, unextracted) = classify_playlist_tracks(&playlist.tracks);
-
-    // The files from a previous tile are only "already present" if the playlist still warrants one:
-    // a since-modified playlist must not re-validate its old cover state.
-    if unique_covers.len() >= 4
-        && let Some(path) = &cover_path
-        && path.is_file()
-        && let Some(path) = &thumbnail_path
-        && path.is_file()
-    {
-        trace!(
-            "The cover images for playlist \"{}\" are already present in the cache",
-            playlist.name
-        );
-        PLAYLIST_COVER_AVAILABILITY
-            .write()
-            .unwrap()
-            .insert(playlist.name.clone().into_string());
-        task_completed(task_key);
-        return;
-    }
-
-    // We need 4 distinct covers to tile. Otherwise:
-    // - still-unextracted members are seeded (however few remain) and the task yields its slot
-    //   silently; the next frontend refetch re-runs it with a fresh playlist snapshot;
-    // - with every member processed (extracted or permanently failed) but fewer than 4 distinct
-    //   covers, the playlist mirrors the deterministic lowest extracted cover;
-    // - with nothing to serve at all the task yields as well - the playlist is mutable, so a
-    //   refetch of its modified form converges later. Going permanent would pin today's member
-    //   set until a purge.
-    if unique_covers.len() < 4 {
-        // A tile entry left over from a larger previous member set is stale now.
-        PLAYLIST_COVER_AVAILABILITY
-            .write()
-            .unwrap()
-            .remove(&*playlist.name);
-
-        let remaining = 4usize - unique_covers.len();
-        let candidates = select_distinct_candidates(&unextracted, remaining);
-
-        if candidates.is_empty() {
-            match unique_covers.iter().min() {
-                Some(lowest_cover) => {
-                    trace!(
-                        "Playlist \"{}\" has < 4 distinct covers - mirroring cover {lowest_cover:?}",
-                        playlist.name
-                    );
-                    PLAYLIST_COVER_AVAILABILITY
-                        .write()
-                        .unwrap()
-                        .remove(&*playlist.name);
-                    PLAYLIST_COVER_MIRROR
-                        .write()
-                        .unwrap()
-                        .insert(playlist.name.clone().into_string(), *lowest_cover);
-                    task_completed(task_key);
-                }
-                None => {
-                    trace!(
-                        "Playlist \"{}\" has no cover to serve yet - re-checking on new extractions",
-                        playlist.name
-                    );
-                    task_yield(Task::Playlist(playlist.clone()));
-                }
-            }
-            return;
-        }
-
-        for track in candidates {
-            schedule_task(Task::Track(track.clone()));
-        }
-        task_yield(Task::Playlist(playlist.clone()));
-        return;
-    }
-
-    let mut image_buffers = Vec::with_capacity(4);
-    for cover_id in unique_covers {
-        let path = match track_cover_path(cover_id) {
-            Some(path) => path,
-            None => continue,
-        };
-
-        let mut read_handle = match File::open(path) {
-            Ok(handle) => handle,
-            Err(e) => {
-                warn!("Couldn't open the cached cover image for read: {e}");
-                continue;
-            }
-        };
-
-        let mut data = Vec::new();
-        if let Err(e) = read_handle.read_to_end(&mut data) {
-            warn!("Couldn't read the cached cover image: {e}");
-            continue;
-        }
-
-        match ImageReader::new(Cursor::new(data)).with_guessed_format() {
-            Ok(image) => match image.decode() {
-                Ok(i) => image_buffers.push(i),
-                Err(e) => {
-                    warn!("Couldn't decode image data: {e}");
-                    continue;
-                }
-            },
-            Err(e) => {
-                warn!("Couldn't guess the image format: {e}");
-                continue;
-            }
-        };
-
-        if image_buffers.len() == 4 {
-            break;
-        }
-    }
-
-    let buffers = if let (Some(a), Some(b), Some(c), Some(d)) = (
-        image_buffers.first(),
-        image_buffers.get(1),
-        image_buffers.get(2),
-        image_buffers.get(3),
-    ) {
-        [&a.to_rgb8(), &b.to_rgb8(), &c.to_rgb8(), &d.to_rgb8()]
-    } else {
-        info!("Couldn't load 4 unique cover images, aborting");
-        task_failed_transient(task_key.clone());
-        return;
-    };
-
-    let tile = tile_2x2(buffers);
-    let tile = DynamicImage::from(tile);
-
-    let (cover_resolution, thumbnail_resolution, image_filter, image_format) =
-        *LazyLock::new(|| {
-            (
-                config::cover_resolution(),
-                config::thumbnail_resolution(),
-                config::cover_filter(),
-                config::cover_format(),
-            )
-        });
-
-    let cover = if let Some(res) = cover_resolution.maximum_resolution()
-        && needs_resize(&tile, res)
-    {
-        resize(&tile, res, res, image_filter).into()
-    } else {
-        tile.clone()
-    };
-
-    let thumbnail: DynamicImage = resize(
-        &tile,
-        thumbnail_resolution,
-        thumbnail_resolution,
-        image_filter,
-    )
-    .into();
-
-    let Some(cover_path) = &cover_path else {
-        error!("The cover cache dir is unavailable, aborting the playlist cover");
-        task_failed_transient(task_key.clone());
-        return;
-    };
-    let Some(thumbnail_path) = &thumbnail_path else {
-        error!("The thumbnail cache dir is unavailable, aborting the playlist cover");
-        task_failed_transient(task_key.clone());
-        return;
-    };
-
-    let cover_written = match encode_cover_to_path(&cover, cover_path, image_format) {
-        Ok(()) => true,
-        Err(e) => {
-            warn!("Couldn't write the cover to {cover_path:?}: {e}");
-            false
-        }
-    };
-
-    let thumbnail_written = match encode_cover_to_path(&thumbnail, thumbnail_path, image_format) {
-        Ok(()) => true,
-        Err(e) => {
-            warn!("Couldn't write the thumbnail to {thumbnail_path:?}: {e}");
-            false
-        }
-    };
-
-    if cover_written && thumbnail_written {
-        PLAYLIST_COVER_AVAILABILITY
-            .write()
-            .unwrap()
-            .insert(playlist.name.clone().into_string());
-        task_completed(task_key);
-    } else {
-        task_failed_transient(task_key);
-    }
-}
-
-/// Reads the availability and error tables once, splitting a playlist's tracks into the distinct
-/// covers among the extracted ones and the tracks still worth seeding. Members with a permanent
-/// error are skipped entirely: re-seeding them would only be dropped at arrival, and counting them
-/// as pending would leave the playlist deferring forever.
-fn classify_playlist_tracks<'a>(
-    tracks: &'a [Arc<Track>],
-) -> (HashSet<CoverId>, Vec<&'a Arc<Track>>) {
-    let lookup_table = TRACK_COVER_LOOKUP_TABLE.read().unwrap();
-    let permanent_errors = PERMANENT_ERRORS.read().unwrap();
-    let mut unique_covers: HashSet<CoverId> = HashSet::new();
-    let mut unextracted: Vec<&'a Arc<Track>> = Vec::new();
-    for track in tracks {
-        if permanent_errors.contains(&TaskKey::Track(track.track_id())) {
-            continue;
-        }
-        match lookup_table.get(&track.track_id()) {
-            Some(cover_id) => {
-                unique_covers.insert(*cover_id);
-            }
-            None => unextracted.push(track),
-        }
-    }
-    (unique_covers, unextracted)
-}
-
-/// Picks at most `count` tracks from the unextracted candidates most likely to yield distinct
-/// covers: one per unseen album first (cover repeats are most likely within one album), then
-/// unseen titles, then anything left in playlist order. Pure in-memory ranking - no tag I/O.
-fn select_distinct_candidates<'a>(
-    candidates: &[&'a Arc<Track>],
-    count: usize,
-) -> Vec<&'a Arc<Track>> {
-    let mut selected: Vec<&'a Arc<Track>> = Vec::with_capacity(count);
-    let mut picked_albums: HashSet<Option<Box<str>>> = HashSet::new();
-    for track in candidates {
-        if selected.len() == count {
-            break;
-        }
-        if picked_albums.insert(track.album.clone()) {
-            selected.push(track);
-        }
-    }
-    let mut picked_titles: HashSet<Option<Box<str>>> = HashSet::new();
-    for track in candidates {
-        if selected.len() == count {
-            break;
-        }
-        if is_unselected(&selected, track) && picked_titles.insert(track.title.clone()) {
-            selected.push(track);
-        }
-    }
-    for track in candidates {
-        if selected.len() == count {
-            break;
-        }
-        if is_unselected(&selected, track) {
-            selected.push(track);
-        }
-    }
-    selected
-}
-
-fn is_unselected(selected: &[&Arc<Track>], candidate: &Arc<Track>) -> bool {
-    !selected
-        .iter()
-        .any(|picked| picked.track_id() == candidate.track_id())
-}
-
 fn run_extraction_thread(task: Task) {
     trace!("Starting extraction thread for {task:?}");
 
@@ -625,10 +360,6 @@ fn run_extraction_thread(task: Task) {
 static TRACK_COVER_LOOKUP_TABLE: LazyLock<RwLock<HashMap<TrackId, CoverId>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Playlists key their covers by **name** - the playlist cover path is name-hash derived.
-static PLAYLIST_COVER_AVAILABILITY: LazyLock<RwLock<HashSet<String>>> =
-    LazyLock::new(|| RwLock::new(HashSet::new()));
-
 /// The time that has to be waited before a transient error is retried.
 const TRANSIENT_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -645,12 +376,6 @@ static TRANSIENT_ERRORS: LazyLock<RwLock<HashMap<TaskKey, Instant>>> =
 /// retrying the task. Those are to be filtered out from the task queue until the cache is purged.
 static PERMANENT_ERRORS: LazyLock<RwLock<HashSet<TaskKey>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
-
-/// Playlists with fewer than 4 distinct member covers mirror a member's cached cover instead of
-/// tiling - keyed by name, resolving to that member's content-addressed files. Entries persist
-/// until purge.
-static PLAYLIST_COVER_MIRROR: LazyLock<RwLock<HashMap<String, CoverId>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// The maximum number of queued extraction tasks.
 ///
@@ -851,30 +576,6 @@ impl CoverHandle {
             CoverHandleValue::TrackMirror(id) => track_thumbnail_path(*id),
         }
     }
-}
-
-fn playlist_cover_path(name: &str) -> Option<PathBuf> {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    let hash = hasher.finish();
-
-    let format = config::cover_format();
-    let extension = format.extension();
-    let mut cover_path = PLAYLIST_COVER_CACHE_DIR.clone().ok()?;
-    cover_path.push(format!("{hash}.{extension}"));
-    Some(cover_path)
-}
-
-fn playlist_thumbnail_path(name: &str) -> Option<PathBuf> {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    let hash = hasher.finish();
-
-    let format = config::cover_format();
-    let extension = format.extension();
-    let mut thumbnail_path = PLAYLIST_THUMBNAIL_CACHE_DIR.clone().ok()?;
-    thumbnail_path.push(format!("{hash}.{extension}"));
-    Some(thumbnail_path)
 }
 
 fn lookup_track_cover(track_id: &TrackId) -> Option<CoverId> {
@@ -1191,24 +892,4 @@ fn encode_cover_to_path(
             Err(image::ImageError::IoError(e))
         }
     }
-}
-
-fn tile_2x2(images: [&ImageBuffer<Rgb<u8>, Vec<u8>>; 4]) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
-    let w = images.iter().map(|img| img.width()).max().unwrap();
-    let h = images.iter().map(|img| img.height()).max().unwrap();
-
-    let mut canvas = ImageBuffer::new(w * 2, h * 2);
-
-    for (i, img) in images.iter().enumerate() {
-        let x0 = if i % 2 == 0 { 0 } else { w };
-        let y0 = if i / 2 == 0 { 0 } else { h };
-
-        for y in 0..img.height() {
-            for x in 0..img.width() {
-                canvas.put_pixel(x0 + x, y0 + y, *img.get_pixel(x, y));
-            }
-        }
-    }
-
-    canvas
 }
