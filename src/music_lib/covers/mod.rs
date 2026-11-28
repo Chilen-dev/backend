@@ -30,6 +30,7 @@ use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Cursor, Read};
 use std::sync::{Arc, RwLock, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{
     fs::create_dir_all,
@@ -68,46 +69,50 @@ pub enum Event {
 
 /// The item for which the cover has to be extracted.
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum ExtractionTask {
+enum Task {
     /// Track covers are also used for [albums](Album), [artists](Artist), and [genres](Genre).
     Track(Arc<Track>),
     /// Playlists can have different, tiled covers, so they're separate.
     Playlist(Arc<Playlist>),
 }
 
-impl Debug for ExtractionTask {
+impl Debug for Task {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ExtractionTask::Track(track) => {
-                write!(f, "ExtractionTask::Track({:?})", track.track_id())
+            Task::Track(track) => {
+                write!(f, "Task::Track({:?})", track.track_id())
             }
-            ExtractionTask::Playlist(playlist) => {
-                write!(f, "ExtractionTask::Playlist(\"{}\")", playlist.name)
+            Task::Playlist(playlist) => {
+                write!(f, "Task::Playlist(\"{}\")", playlist.name)
             }
         }
     }
 }
 
-impl ExtractionTask {
+impl Task {
     fn key(&self) -> TaskKey {
         match self {
-            ExtractionTask::Track(track) => TaskKey::Track(track.track_id()),
-            ExtractionTask::Playlist(playlist) => TaskKey::Playlist(playlist.name.to_string()),
+            Task::Track(track) => TaskKey::Track(track.track_id()),
+            Task::Playlist(playlist) => TaskKey::Playlist(playlist.name.to_string()),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum ExtractionEvent {
+enum DispatcherEvent {
     /// Query a new task to perform.
-    Task(ExtractionTask),
+    Task(Task),
     /// An extraction thread has finished.
     Finished(TaskKey),
     /// The task resulted in a transient error that can be retried at a later time.
-    TransientError { key: TaskKey, timestamp: Instant },
+    TransientError {
+        key: TaskKey,
+        timestamp: Instant,
+    },
     /// The task resulted in a permanent error and should not be retried until the cache has been
     /// purged.
     PermanentError(TaskKey),
+    CachePurgeRequested,
 }
 
 /// Used to track running tasks by the manager thread.
@@ -123,13 +128,13 @@ enum TaskKey {
 /// event pipeline. Every extraction thread exit path must call this, or the dispatcher's
 /// in-flight accounting starves.
 fn task_completed(key: TaskKey) {
-    let _ = TASK_QUEUE.send(ExtractionEvent::Finished(key));
+    let _ = TASK_DISPATCHER.send(DispatcherEvent::Finished(key));
     event_pipeline::emit(crate::Event::Covers(Event::CoverExtracted));
 }
 
 /// Marks the task as transiently failed so it can be re-run after a cooldown.
 fn task_failed_transient(key: TaskKey) {
-    let _ = TASK_QUEUE.send(ExtractionEvent::TransientError {
+    let _ = TASK_DISPATCHER.send(DispatcherEvent::TransientError {
         key,
         timestamp: Instant::now(),
     });
@@ -137,7 +142,7 @@ fn task_failed_transient(key: TaskKey) {
 
 /// Marks the task as failed permanently - no further re-runs will be attempted until a cache purge.
 fn task_failed_permanent(key: TaskKey) {
-    let _ = TASK_QUEUE.send(ExtractionEvent::PermanentError(key));
+    let _ = TASK_DISPATCHER.send(DispatcherEvent::PermanentError(key));
 }
 
 /// Releases the task's key without a `CoverExtracted` burst: the pass ended with no observable
@@ -146,8 +151,8 @@ fn task_failed_permanent(key: TaskKey) {
 /// No dispatcher-side re-trigger on purpose - the frontend is the driver: it refetches pending
 /// covers on the next burst, and the re-run arrives through [`fetch_cover`] with a fresh playlist
 /// snapshot. A dispatcher re-run would reuse the stale `Arc` captured at seeding time instead.
-fn task_yield(task: ExtractionTask) {
-    let _ = TASK_QUEUE.send(ExtractionEvent::Finished(task.key()));
+fn task_yield(task: Task) {
+    let _ = TASK_DISPATCHER.send(DispatcherEvent::Finished(task.key()));
 }
 
 fn run_track_cover_extraction_thread(track: Arc<Track>) {
@@ -388,16 +393,16 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
                         "Playlist \"{}\" has no cover to serve yet - re-checking on new extractions",
                         playlist.name
                     );
-                    task_yield(ExtractionTask::Playlist(playlist.clone()));
+                    task_yield(Task::Playlist(playlist.clone()));
                 }
             }
             return;
         }
 
         for track in candidates {
-            schedule_task(ExtractionTask::Track(track.clone()));
+            schedule_task(Task::Track(track.clone()));
         }
-        task_yield(ExtractionTask::Playlist(playlist.clone()));
+        task_yield(Task::Playlist(playlist.clone()));
         return;
     }
 
@@ -589,12 +594,12 @@ fn is_unselected(selected: &[&Arc<Track>], candidate: &Arc<Track>) -> bool {
         .any(|picked| picked.track_id() == candidate.track_id())
 }
 
-fn run_extraction_thread(task: ExtractionTask) {
-    trace!("Starting extraction thread for task {task:?}");
+fn run_extraction_thread(task: Task) {
+    trace!("Starting extraction thread for {task:?}");
 
     let key = task.key();
     if TRANSIENT_ERRORS.read().unwrap().contains_key(&key) {
-        trace!("Updating the timestamp for transient error entry for task {key:?}");
+        trace!("Updating the timestamp for transient error entry for {key:?}");
         TRANSIENT_ERRORS
             .write()
             .unwrap()
@@ -604,12 +609,12 @@ fn run_extraction_thread(task: ExtractionTask) {
     // A panicking worker would never send its accounting event: its key would ghost in `active`
     // and a pool slot would leak permanently. Convert the panic into a permanent-error event.
     let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task {
-        ExtractionTask::Track(track) => run_track_cover_extraction_thread(track),
-        ExtractionTask::Playlist(playlist) => run_playlist_cover_extraction_thread(playlist),
+        Task::Track(track) => run_track_cover_extraction_thread(track),
+        Task::Playlist(playlist) => run_playlist_cover_extraction_thread(playlist),
     }));
 
     if completed.is_err() {
-        error!("The extraction thread for task {key:?} panicked");
+        error!("The extraction thread for {key:?} panicked");
         task_failed_permanent(key);
     }
 }
@@ -651,23 +656,22 @@ static PLAYLIST_COVER_MIRROR: LazyLock<RwLock<HashMap<String, CoverId>>> =
 ///
 /// After this threashold is reached, the task queue thread will drop older tasks, prioritizing the
 /// new ones. Already running tasks are untouched, only the queued ones are affected.
-const QUEUED_TASK_COUNT_CAP: usize = 8;
+const QUEUED_TASK_COUNT_CAP: usize = 32;
 
-static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
+static TASK_DISPATCHER: LazyLock<mpsc::Sender<DispatcherEvent>> = LazyLock::new(|| {
     use std::thread;
 
-    let (sender, receiver) = mpsc::channel::<ExtractionEvent>();
+    let (sender, receiver) = mpsc::channel::<DispatcherEvent>();
 
     let _ = thread::Builder::new()
         .name("cover_extractor".to_string())
         .spawn(move || {
-            let mut tasks: VecDeque<ExtractionTask> = VecDeque::new();
-            let mut active: HashSet<TaskKey> = HashSet::new();
-            let mut running_task_count = 0;
+            let mut queued_tasks: VecDeque<Task> = VecDeque::new();
+            let mut running_tasks: HashMap<TaskKey, JoinHandle<()>> = HashMap::new();
 
             while let Ok(event) = receiver.recv() {
                 match event {
-                    ExtractionEvent::Task(task) => {
+                    DispatcherEvent::Task(task) => {
                         let key = task.key();
                         if PERMANENT_ERRORS.read().unwrap().contains(&key) {
                             trace!("Rejecting task {key:?} - it has resulted in a permanent error before");
@@ -682,53 +686,63 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
                             }
                         }
 
-                        if active.insert(task.key()) {
-                            tasks.push_back(task);
-                        }
-                        if tasks.len() > QUEUED_TASK_COUNT_CAP
-                            && let Some(evicted) = tasks.pop_front()
+                        if running_tasks.contains_key(&key)
+                            || queued_tasks.iter().any(|queued| queued.key() == key)
                         {
-                            active.remove(&evicted.key());
+                            trace!("Task {key:?} is already queued or running");
+                            continue;
                         }
-                    }
-                    ExtractionEvent::Finished(key) => {
-                        active.remove(&key);
-                        running_task_count -= 1;
+
+                        queued_tasks.push_back(task);
+                        if queued_tasks.len() > QUEUED_TASK_COUNT_CAP
+                            && let Some(evicted) = queued_tasks.pop_front()
+                        {
+                            trace!("Evicting queued task {:?} to make room", evicted.key());
+                        }                    }
+                    DispatcherEvent::Finished(key) => {
+                        running_tasks.remove(&key);
 
                         if TRANSIENT_ERRORS.read().unwrap().contains_key(&key) {
                             trace!("Removing task {key:?} from the transient error table - the task has succeeded");
                             TRANSIENT_ERRORS.write().unwrap().remove(&key);
                         }
                     }
-                    ExtractionEvent::TransientError{key, timestamp} => {
+                    DispatcherEvent::TransientError{key, timestamp} => {
                         trace!("Task {key:?} resulted in a transient error, can be retried in {TRANSIENT_ERROR_COOLDOWN:?}");
-                        active.remove(&key);
-                        running_task_count -= 1;
+                        running_tasks.remove(&key);
                         TRANSIENT_ERRORS.write().unwrap().insert(key, timestamp);
                     }
-                    ExtractionEvent::PermanentError(key) => {
+                    DispatcherEvent::PermanentError(key) => {
                         trace!("Task {key:?} resulted in a permanent error, will not be retried until the cache is purged");
-                        active.remove(&key);
-                        running_task_count -= 1;
+                        running_tasks.remove(&key);
                         PERMANENT_ERRORS.write().unwrap().insert(key);
                     }
+                    DispatcherEvent::CachePurgeRequested => {
+                        trace!("Cache purge requested, waiting for all extraction threads to finish...");
+                        for (_, handle) in running_tasks.drain() {
+                            let _ = handle.join();
+                        }
+                        trace!("All extraction threads have finished, proceeding with the purge");
+                        purge_cache();
+                    },
                 }
 
                 let max_tasks = config::max_extraction_threads();
                 // Newest-first drain: under load, the freshest queued task starts as soon as a
-                // slot frees; eviction drops the stale front end. The ends never collide.
-                while running_task_count < max_tasks.get()
-                    && let Some(task) = tasks.pop_back()
+                // slot frees; eviction drops the stale frontend. The ends never collide.
+                while running_tasks.len() < max_tasks.get()
+                    && let Some(task) = queued_tasks.pop_back()
                 {
                     let key = task.key();
                     match thread::Builder::new()
                         .name("cover_extraction".to_string())
                         .spawn(move || run_extraction_thread(task))
                     {
-                        Ok(_) => running_task_count += 1,
+                        Ok(handle) => {
+                            running_tasks.insert(key, handle);
+                        },
                         Err(e) => {
                             error!("Couldn't spawn an extraction thread: {e}");
-                            active.remove(&key);
                         }
                     }
                 }
@@ -740,8 +754,12 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
 
 /// Reads the availability table once, splitting a playlist's tracks into the distinct covers
 /// among the extracted ones and the tracks still awaiting extraction.
-fn schedule_task(task: ExtractionTask) {
-    let _ = TASK_QUEUE.send(ExtractionEvent::Task(task));
+fn schedule_task(task: Task) {
+    let _ = TASK_DISPATCHER.send(DispatcherEvent::Task(task));
+}
+
+pub fn request_cache_purge() {
+    let _ = TASK_DISPATCHER.send(DispatcherEvent::CachePurgeRequested);
 }
 
 /// Clears every cached cover file and resets all cover state: the availability/lookup tables, the
@@ -751,7 +769,7 @@ fn schedule_task(task: ExtractionTask) {
 /// In-flight extractions are not interrupted: they finish under the now-empty tables, and their
 /// events let the frontend repopulate the covers it still cares about. Purging is also the only
 /// thing that revives permanently-failed tasks.
-pub fn purge_cache() {
+fn purge_cache() {
     *TRACK_COVER_LOOKUP_TABLE.write().unwrap() = HashMap::new();
     *PLAYLIST_COVER_AVAILABILITY.write().unwrap() = HashSet::new();
     *PLAYLIST_COVER_MIRROR.write().unwrap() = HashMap::new();
@@ -912,7 +930,7 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
                     }
                 };
 
-                schedule_task(ExtractionTask::Track(track));
+                schedule_task(Task::Track(track));
 
                 None
             }
@@ -967,7 +985,7 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
                     return Some(CoverHandle(CoverHandleValue::Playlist(name)));
                 }
 
-                schedule_task(ExtractionTask::Playlist(playlist));
+                schedule_task(Task::Playlist(playlist));
                 return None;
             }
 
@@ -981,7 +999,7 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
                         // mirror now would resolve it on the frontend side, and its refetches
                         // would stop - no tile would ever form once the remaining covers land.
                         // The scheduled task seeds the pending members and yields silently.
-                        schedule_task(ExtractionTask::Playlist(playlist));
+                        schedule_task(Task::Playlist(playlist));
                         return None;
                     }
 
@@ -999,7 +1017,7 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
                     PLAYLIST_COVER_AVAILABILITY.write().unwrap().remove(&name);
                     PLAYLIST_COVER_MIRROR.write().unwrap().remove(&name);
                     if has_pending_members {
-                        schedule_task(ExtractionTask::Playlist(playlist));
+                        schedule_task(Task::Playlist(playlist));
                     }
                     None
                 }
