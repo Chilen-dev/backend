@@ -2,6 +2,7 @@ mod accessor;
 pub(crate) mod config;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Debug;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Cursor, Read};
@@ -30,12 +31,25 @@ pub enum Event {
 }
 
 /// The item for which the cover has to be extracted.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum ExtractionTask {
     /// Track covers are also used for [albums](Album), [artists](Artist), and [genres](Genre).
     Track(Arc<Track>),
     /// Playlists can have different, tiled covers, so they're separate.
     Playlist(Arc<Playlist>),
+}
+
+impl Debug for ExtractionTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExtractionTask::Track(track) => {
+                write!(f, "ExtractionTask::Track({:?})", track.track_id())
+            }
+            ExtractionTask::Playlist(playlist) => {
+                write!(f, "ExtractionTask::Playlist(\"{}\")", playlist.name)
+            }
+        }
+    }
 }
 
 impl ExtractionTask {
@@ -308,7 +322,7 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
         };
 
         let mut data = Vec::new();
-        if let Err(e) = read_handle.read(&mut data) {
+        if let Err(e) = read_handle.read_to_end(&mut data) {
             warn!("Couldn't read the cached cover image: {e}");
         }
 
