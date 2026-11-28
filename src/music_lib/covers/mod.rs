@@ -7,7 +7,11 @@ use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Cursor, Read};
 use std::sync::{Arc, RwLock, mpsc};
-use std::{fs::create_dir_all, path::PathBuf, sync::LazyLock};
+use std::{
+    fs::create_dir_all,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 use image::imageops::resize;
 use image::{DynamicImage, ImageBuffer, ImageReader, Rgb};
@@ -199,15 +203,8 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
                 )
                 .into();
 
-                match File::create(thumbnail_path) {
-                    Ok(mut file) => match encode_cover(&thumbnail, &mut file, image_format) {
-                        Ok(_) => true,
-                        Err(e) => {
-                            warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
-                            let _ = std::fs::remove_file(thumbnail_path);
-                            false
-                        }
-                    },
+                match encode_cover_to_path(&thumbnail, thumbnail_path, image_format) {
+                    Ok(()) => true,
                     Err(e) => {
                         warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
                         false
@@ -236,19 +233,10 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
                     None => image.clone(),
                 };
 
-                match File::create(cover_path) {
-                    Ok(mut file) => match encode_cover(&cover, &mut file, image_format) {
-                        Ok(_) => true,
-                        Err(e) => {
-                            warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
-                            // Leave no truncated file behind: it poisons the cache and the
-                            // playlist tiler reads these files back.
-                            let _ = std::fs::remove_file(cover_path);
-                            false
-                        }
-                    },
+                match encode_cover_to_path(&cover, cover_path, image_format) {
+                    Ok(()) => true,
                     Err(e) => {
-                        warn!("Couldn't write thumbnail to {cover_path:?}: {e}");
+                        warn!("Couldn't write cover to {cover_path:?}: {e}");
                         false
                     }
                 }
@@ -408,33 +396,18 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
         return;
     };
 
-    let cover_written = match File::create(cover_path) {
-        Ok(mut file) => match encode_cover(&cover, &mut file, image_format) {
-            Ok(_) => true,
-            Err(e) => {
-                warn!("Couldn't write the cover to {cover_path:?}: {e}");
-                // Leave no truncated file behind: the playlist serves from the cache.
-                let _ = std::fs::remove_file(cover_path);
-                false
-            }
-        },
+    let cover_written = match encode_cover_to_path(&cover, cover_path, image_format) {
+        Ok(()) => true,
         Err(e) => {
-            warn!("Couldn't create {cover_path:?}: {e}");
+            warn!("Couldn't write the cover to {cover_path:?}: {e}");
             false
         }
     };
 
-    let thumbnail_written = match File::create(thumbnail_path) {
-        Ok(mut file) => match encode_cover(&thumbnail, &mut file, image_format) {
-            Ok(_) => true,
-            Err(e) => {
-                warn!("Couldn't write the thumbnail to {thumbnail_path:?}: {e}");
-                let _ = std::fs::remove_file(thumbnail_path);
-                false
-            }
-        },
+    let thumbnail_written = match encode_cover_to_path(&thumbnail, thumbnail_path, image_format) {
+        Ok(()) => true,
         Err(e) => {
-            warn!("Couldn't create {thumbnail_path:?}: {e}");
+            warn!("Couldn't write the thumbnail to {thumbnail_path:?}: {e}");
             false
         }
     };
@@ -530,6 +503,12 @@ static TRACK_COVER_LOOKUP_TABLE: LazyLock<RwLock<HashMap<TrackId, CoverId>>> =
 static PLAYLIST_COVER_AVAILABILITY: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
+/// The maximum number of queued extraction tasks.
+///
+/// After this threashold is reached, the task queue thread will drop older tasks, prioritizing the
+/// new ones. Already running tasks are untouched, only the queued ones are affected.
+const QUEUED_TASK_COUNT_CAP: usize = 8;
+
 static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
     use std::thread;
 
@@ -548,6 +527,11 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
                         if active.insert(task.key()) {
                             tasks.push_back(task);
                         }
+                        if tasks.len() > QUEUED_TASK_COUNT_CAP
+                            && let Some(evicted) = tasks.pop_front()
+                        {
+                            active.remove(&evicted.key());
+                        }
                     }
                     ExtractionEvent::Finished(key) => {
                         active.remove(&key);
@@ -556,11 +540,21 @@ static TASK_QUEUE: LazyLock<mpsc::Sender<ExtractionEvent>> = LazyLock::new(|| {
                 }
 
                 let max_tasks = config::max_extraction_threads();
+                // Newest-first drain: under load
                 while running_task_count < max_tasks.get()
-                    && let Some(task) = tasks.pop_front()
+                    && let Some(task) = tasks.pop_back()
                 {
-                    run_extraction_thread(task);
-                    running_task_count += 1;
+                    let key = task.key();
+                    match thread::Builder::new()
+                        .name("cover_extraction".to_string())
+                        .spawn(move || run_extraction_thread(task))
+                    {
+                        Ok(_) => running_task_count += 1,
+                        Err(e) => {
+                            error!("Couldn't spawn an extraction thread: {e}");
+                            active.remove(&key);
+                        }
+                    }
                 }
             }
         });
@@ -870,6 +864,42 @@ fn encode_cover<W: std::io::Write + std::io::Seek>(
     match format {
         ImageFormat::Jpeg => image.to_rgb8().write_to(w, image::ImageFormat::Jpeg),
         _ => image.write_to(w, format.into()),
+    }
+}
+
+/// Encodes the image into a uniquely named sibling temporary file, then renames it over `path`.
+fn encode_cover_to_path(
+    image: &DynamicImage,
+    path: &Path,
+    format: ImageFormat,
+) -> Result<(), image::ImageError> {
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(format!(".{:?}.tmp", std::thread::current().id()));
+    let temporary = PathBuf::from(temporary);
+
+    let mut file = match File::create(&temporary) {
+        Ok(file) => file,
+        Err(e) => return Err(image::ImageError::IoError(e)),
+    };
+
+    let encode_result = encode_cover(image, &mut file, format);
+    // Close the handle before the rename (matters on Windows).
+    drop(file);
+
+    match encode_result {
+        Ok(()) => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(e);
+        }
+    }
+
+    match std::fs::rename(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(image::ImageError::IoError(e))
+        }
     }
 }
 
