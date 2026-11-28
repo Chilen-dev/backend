@@ -1,16 +1,20 @@
 //! [`CoverAccessor`] - the consumer-facing seam for cover lookup and lazy extraction.
 //!
 //! A fetch returns a [`CoverHandle`] immediately when the cover is already cached; otherwise it
-//! enqueues extraction and returns `None`, and a `CoverExtracted` event lets the front-end
+//! enqueues extraction and returns `None`, and a `CoverExtracted` event lets the frontend
 //! re-request and re-render later. Derived views (albums, artists, genres) don't own covers -
 //! their cover is the most common cover among their members' extracted covers, chosen once on
-//! the first eligible fetch and memoized in [`DERIVED_COVER_CHOICES`].
+//! the first eligible fetch and memoized in [`DERIVED_COVER_CHOICES`]. A fetch that finds no
+//! extracted member seeds a bounded batch of member-track extractions first.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
-use super::{CoverHandle, FetchSource, track_cover_handle};
+use super::{
+    CoverHandle, ExtractionTask, FetchSource, query_extraction, select_distinct_candidates,
+    track_cover_handle,
+};
 use crate::music_lib::covers::{CoverId, lookup_track_cover};
 use crate::music_lib::{Album, Artist, Genre, LibraryItem, Playlist, Track};
 
@@ -79,26 +83,41 @@ pub(crate) enum DerivedCoverKey {
     Genre(String),
 }
 
+/// How many unextracted member tracks one derived fetch seeds for extraction. Small on
+/// purpose: every landing member cover emits a `CoverExtracted` burst that re-runs pending
+/// fetches and seeds the next batch, and the dispatcher's dedupe collapses overlaps. Must stay
+/// bounded until the pending-extraction queue cap limits total queue growth.
+const DERIVED_SEED_BATCH: usize = 4;
+
 /// Resolves the memoized (or, on first eligible fetch, freshly computed) cover for a derived
 /// view: the most common cover among the members' extracted ones. Member tracks sharing the
 /// same image count separately, matching the old `commonest_cover` behavior; ties resolve to
-/// the lowest cover id so the choice is deterministic across runs. Returns `None` while no
-/// member cover has been extracted yet — a later `CoverExtracted` burst re-runs the fetch.
+/// the lowest cover id so the choice is deterministic across runs. While no member cover has
+/// been extracted yet, each fetch seeds a bounded batch of member-track extraction tasks, and
+/// a later `CoverExtracted` burst re-runs the fetch.
 fn fetch_derived_cover(key: DerivedCoverKey, member_tracks: &[Arc<Track>]) -> Option<CoverHandle> {
     if let Some(cover_id) = DERIVED_COVER_CHOICES.read().unwrap().get(&key) {
         return Some(track_cover_handle(*cover_id));
     }
 
     let mut counts: HashMap<CoverId, usize> = HashMap::with_capacity(member_tracks.len());
+    let mut unextracted: Vec<&Arc<Track>> = Vec::new();
     for track in member_tracks {
-        if let Some(cover_id) = lookup_track_cover(&track.track_id()) {
-            *counts.entry(cover_id).or_default() += 1;
+        match lookup_track_cover(&track.track_id()) {
+            Some(cover_id) => *counts.entry(cover_id).or_default() += 1,
+            None => unextracted.push(track),
         }
     }
 
-    let (cover_id, _) = counts
+    let Some((cover_id, _)) = counts
         .into_iter()
-        .max_by_key(|(cover_id, count)| (*count, Reverse(*cover_id)))?;
+        .max_by_key(|(cover_id, count)| (*count, Reverse(*cover_id)))
+    else {
+        for track in select_distinct_candidates(&unextracted, DERIVED_SEED_BATCH) {
+            query_extraction(ExtractionTask::Track(track.clone()));
+        }
+        return None;
+    };
 
     DERIVED_COVER_CHOICES.write().unwrap().insert(key, cover_id);
     Some(track_cover_handle(cover_id))

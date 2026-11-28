@@ -1,7 +1,7 @@
-//! Out-of-band pipeline between the backend and the front-end event channel.
+//! Out-of-band pipeline between the backend and the frontend event channel.
 //!
 //! Producers enqueue at constant cost through [`emit`]; a dedicated worker owns the real
-//! front-end channel and forwards with two guarantees over a raw channel:
+//! frontend channel and forwards with two guarantees over a raw channel:
 //!
 //! - **Keep-latest-per-kind** within one drain pass: high-frequency and snapshot kinds collapse to
 //!   their newest occurrence, so a slow consumer sees the freshest state instead of a stale backlog.
@@ -13,9 +13,9 @@
 //!
 //! Background: the raw channel handed out by `init` is unbounded, so `send` itself cannot drop
 //! events on full buffers - but a high-volume burst would still degrade a slow consumer, and
-//! front-ends forwarding into their own bounded channels have been observed to lose events.
+//! frontends forwarding into their own bounded channels have been observed to lose events.
 //! Merging caps the forwarded volume at the drain rate. MPRIS property updates bypass this
-//! pipeline by design (in-process calls); this only shapes what the front-end sees.
+//! pipeline by design (in-process calls); this only shapes what the frontend sees.
 //!
 //! Emission-order note: coalescing preserves the relative order of different kinds, so
 //! order-sensitive transitions keep their sequence as long as producers emit in the documented
@@ -53,7 +53,7 @@ static EVENT_QUEUE: LazyLock<mpsc::Sender<Event>> = LazyLock::new(|| {
 
                 let sender = match EVENT_SENDER.read().unwrap().as_ref() {
                     Some(sender) => sender.clone(),
-                    // No front-end attached yet: the batch is dropped, same as sends into an
+                    // No frontend attached yet: the batch is dropped, same as sends into an
                     // unset sender today.
                     None => continue,
                 };
@@ -70,9 +70,9 @@ static EVENT_QUEUE: LazyLock<mpsc::Sender<Event>> = LazyLock::new(|| {
     sender
 });
 
-/// Enqueues an event for the front-end; never blocks and never drops on a busy consumer.
+/// Enqueues an event for the frontend; never blocks and never drops on a busy consumer.
 ///
-/// The event reaches the front-end after the pipeline worker's next drain pass.
+/// The event reaches the frontend after the pipeline worker's next drain pass.
 pub fn emit(event: Event) {
     #[cfg(not(test))]
     if let Err(e) = EVENT_QUEUE.send(event) {

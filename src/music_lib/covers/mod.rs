@@ -24,9 +24,17 @@ use crate::music_lib::{
     CACHE_DIR, Playlist, Track, TrackId, find_playlist_by_name, find_track_by_id,
 };
 
+/// Event emitted by the [`covers`] module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Event {
+    /// A cover image has been extracted.
+    ///
+    /// This variant doesn't hold any data on purpose - it's supposed to be a nudge for the frontend
+    /// to refetch the cover images or whatever it needs to do.
     CoverExtracted,
+    /// The cover cache has been cleared.
+    ///
+    /// Same as with [`Event::CoverExtracted`], it's just a nudge for the frontend to react to.
     CoverCacheCleared,
 }
 
@@ -69,6 +77,7 @@ enum ExtractionEvent {
     Finished(TaskKey),
 }
 
+/// Used to track running tasks by the manager thread.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TaskKey {
     Track(TrackId),
@@ -77,7 +86,7 @@ enum TaskKey {
 
 /// Performs common actions after a cover image has been cached.
 ///
-/// Releases the task's key in the extraction dispatcher and notifies the front-end through the
+/// Releases the task's key in the extraction dispatcher and notifies the frontend through the
 /// event pipeline. Every extraction thread exit path must call this, or the dispatcher's
 /// in-flight accounting starves.
 fn finalize_task(key: TaskKey) {
@@ -324,6 +333,7 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
         let mut data = Vec::new();
         if let Err(e) = read_handle.read_to_end(&mut data) {
             warn!("Couldn't read the cached cover image: {e}");
+            continue;
         }
 
         match ImageReader::new(Cursor::new(data)).with_guessed_format() {
@@ -351,17 +361,14 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
         image_buffers.get(2),
         image_buffers.get(3),
     ) {
-        Some([&a.to_rgb8(), &b.to_rgb8(), &c.to_rgb8(), &d.to_rgb8()])
+        [&a.to_rgb8(), &b.to_rgb8(), &c.to_rgb8(), &d.to_rgb8()]
     } else {
         info!("Couldn't load 4 unique cover images, aborting");
         finalize_task(TaskKey::Playlist(playlist.name.clone().into_string()));
         return;
     };
 
-    let tile = buffers.map(tile_2x2);
-    let Some(tile) = tile else {
-        unreachable!("the fewer-than-4-decoded-images arm returned already");
-    };
+    let tile = tile_2x2(buffers);
     let tile = DynamicImage::from(tile);
 
     let (cover_resolution, thumbnail_resolution, image_filter, image_format) =

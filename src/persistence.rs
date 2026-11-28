@@ -97,7 +97,7 @@ pub(crate) fn corrupt_path(path: &Path) -> PathBuf {
 /// Replaces `path` with `bytes` atomically: writes to a temporary file in the same directory,
 /// syncs it and renames it over the target.
 ///
-/// The previous file is either fully replaced or fully preserved — a crash mid-write can never
+/// The previous file is either fully replaced or fully preserved - a crash mid-write can never
 /// leave a truncated state behind.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp_path = path.with_extension(format!(

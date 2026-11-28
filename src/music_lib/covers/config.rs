@@ -1,9 +1,9 @@
 //! Runtime-editable cover config properties (the hot config cells).
 //!
 //! `init` seeds the cells once ([`seed`]); individual properties may be edited at runtime
-//! afterwards — each setter validates and publishes atomically, and rejected values keep the
+//! afterwards - each setter validates and publishes atomically, and rejected values keep the
 //! previous one. Unseeded properties resolve to the defaults of [`super::Config`]. Exposed
-//! `pub(crate)` until the backend API surface (T2.1-era) grows the consumer-facing setters.
+//! `pub(crate)` until the backend API surface grows the consumer-facing setters.
 use std::num::NonZero;
 use std::sync::RwLock;
 use std::thread::available_parallelism;
@@ -206,12 +206,7 @@ fn validate_resolution(resolution: CoverResolution) -> Result<(), ConfigValidati
     }
 }
 
-/// Applies a whole cover config through the individual property cells. Infallible: values
-/// outside their valid domain are clamped into it (a `0px` resolution becomes `1px`) instead
-/// of rejected — a whole-config apply has no caller able to fix individual fields, and a
-/// zero-sized image is nonsensical. Already-extracted files are untouched; only future
-/// extractions use the new values. The cells publish one after another (a concurrent
-/// multi-property reader may land mid-apply — consumers read properties per job).
+/// Applies a whole cover config through the individual property cells.
 pub(crate) fn apply_config(config: Config) {
     let thumbnail_resolution = config.thumbnail_resolution.max(1);
     let resolution = match config.resolution {

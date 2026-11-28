@@ -204,7 +204,7 @@ pub(crate) fn load(config: music_lib::Config) -> Result<(), Error> {
                     error!("Could not quarantine the corrupt library file: {rename_err}");
                 }
                 error!(
-                    "Could not decode the contents of the library state file: {e} — quarantined to {:?}, creating a new library",
+                    "Could not decode the contents of the library state file: {e} - quarantined to {:?}, creating a new library",
                     quarantine_path
                 );
                 trace!("Creating a new library");
