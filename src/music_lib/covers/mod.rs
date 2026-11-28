@@ -1,3 +1,26 @@
+//! Lazy cover caching: extraction is driven by consumer requests, never done ahead of time.
+//!
+//! A fetch through [`CoverAccessor`] resolves immediately when the cover is already cached, and
+//! otherwise enqueues a background extraction and returns `None`. When an extraction lands, a
+//! [`Event::CoverExtracted`] reaches the frontend through the event pipeline.
+//!
+//! # Consumer contract
+//!
+//! The event carries no payload - it's a coarse nudge, and the frontend is the driver of all
+//! re-runs. In exchange for the lazy model, the frontend must:
+//!
+//! - **refetch all pending covers on every [`Event::CoverExtracted`]**, including items whose
+//!   earlier fetch returned `None` - the re-request is what schedules their (re-)extraction.
+//!   Some tasks end without any frontend-visible event at all: playlist passes whose member tracks
+//!   were just seeded, or playlists that currently have nothing to serve (mutable objects
+//!   re-checked on the next refetch of their modified form). Their only re-run path is the next
+//!   refetch, which arrives through the public fetch API with a fresh playlist snapshot.
+//! - never derive cache paths itself - cover files are content-addressed and resolve through
+//!   [`CoverHandle`] only.
+//!
+//! Without the refetch-on-burst behavior, silently-ended tasks stall with no backend-side recovery;
+//! this dependency is load-bearing by design.
+
 mod accessor;
 pub(crate) mod config;
 
@@ -104,6 +127,7 @@ fn task_completed(key: TaskKey) {
     event_pipeline::emit(crate::Event::Covers(Event::CoverExtracted));
 }
 
+/// Marks the task as transiently failed so it can be re-run after a cooldown.
 fn task_failed_transient(key: TaskKey) {
     let _ = TASK_QUEUE.send(ExtractionEvent::TransientError {
         key,
@@ -111,8 +135,19 @@ fn task_failed_transient(key: TaskKey) {
     });
 }
 
+/// Marks the task as failed permanently - no further re-runs will be attempted until a cache purge.
 fn task_failed_permanent(key: TaskKey) {
     let _ = TASK_QUEUE.send(ExtractionEvent::PermanentError(key));
+}
+
+/// Releases the task's key without a `CoverExtracted` burst: the pass ended with no observable
+/// change (member tracks were seeded, or the playlist currently has nothing to serve).
+///
+/// No dispatcher-side re-trigger on purpose - the frontend is the driver: it refetches pending
+/// covers on the next burst, and the re-run arrives through [`fetch_cover`] with a fresh playlist
+/// snapshot. A dispatcher re-run would reuse the stale `Arc` captured at seeding time instead.
+fn task_yield(task: ExtractionTask) {
+    let _ = TASK_QUEUE.send(ExtractionEvent::Finished(task.key()));
 }
 
 fn run_track_cover_extraction_thread(track: Arc<Track>) {
@@ -310,23 +345,46 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
 
     let (unique_covers, unextracted) = classify_playlist_tracks(&playlist.tracks);
 
-    // We need 4 covers to tile
+    // We need 4 distinct covers to tile. Otherwise:
+    // - still-unextracted members are seeded (however few remain) and the task yields its slot
+    //   silently; the next frontend refetch re-runs it with a fresh playlist snapshot;
+    // - with every member processed (extracted or permanently failed) but fewer than 4 distinct
+    //   covers, the playlist mirrors the deterministic lowest extracted cover;
+    // - with nothing to serve at all the task yields as well - the playlist is mutable, so a
+    //   refetch of its modified form converges later. Going permanent would pin today's member
+    //   set until a purge.
     if unique_covers.len() < 4 {
-        let remaining = 4usize.saturating_sub(unique_covers.len());
+        let remaining = 4usize - unique_covers.len();
         let candidates = select_distinct_candidates(&unextracted, remaining);
-        if candidates.len() < remaining {
-            trace!("Not enough candidates to build a tile, aborting");
-            task_failed_transient(task_key);
+
+        if candidates.is_empty() {
+            match unique_covers.iter().min() {
+                Some(lowest_cover) => {
+                    trace!(
+                        "Playlist \"{}\" has < 4 distinct covers - mirroring cover {lowest_cover:?}",
+                        playlist.name
+                    );
+                    PLAYLIST_COVER_MIRROR
+                        .write()
+                        .unwrap()
+                        .insert(playlist.name.clone().into_string(), *lowest_cover);
+                    task_completed(task_key);
+                }
+                None => {
+                    trace!(
+                        "Playlist \"{}\" has no cover to serve yet - re-checking on new extractions",
+                        playlist.name
+                    );
+                    task_yield(ExtractionTask::Playlist(playlist.clone()));
+                }
+            }
             return;
         }
 
         for track in candidates {
             schedule_task(ExtractionTask::Track(track.clone()));
         }
-        // Finalize before re-enqueueing this playlist: the dispatcher dedupes a `Task` whose key
-        // is still `active`, so the key must be released first for the re-trigger to survive.
-        task_completed(task_key);
-        schedule_task(ExtractionTask::Playlist(playlist.clone()));
+        task_yield(ExtractionTask::Playlist(playlist.clone()));
         return;
     }
 
@@ -450,15 +508,21 @@ fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
     }
 }
 
-/// Reads the availability table once, splitting a playlist's tracks into the distinct covers
-/// among the extracted ones and the tracks still awaiting extraction.
+/// Reads the availability and error tables once, splitting a playlist's tracks into the distinct
+/// covers among the extracted ones and the tracks still worth seeding. Members with a permanent
+/// error are skipped entirely: re-seeding them would only be dropped at arrival, and counting them
+/// as pending would leave the playlist deferring forever.
 fn classify_playlist_tracks<'a>(
     tracks: &'a [Arc<Track>],
 ) -> (HashSet<CoverId>, Vec<&'a Arc<Track>>) {
     let lookup_table = TRACK_COVER_LOOKUP_TABLE.read().unwrap();
+    let permanent_errors = PERMANENT_ERRORS.read().unwrap();
     let mut unique_covers: HashSet<CoverId> = HashSet::new();
     let mut unextracted: Vec<&'a Arc<Track>> = Vec::new();
     for track in tracks {
+        if permanent_errors.contains(&TaskKey::Track(track.track_id())) {
+            continue;
+        }
         match lookup_table.get(&track.track_id()) {
             Some(cover_id) => {
                 unique_covers.insert(*cover_id);
@@ -563,6 +627,12 @@ static TRANSIENT_ERRORS: LazyLock<RwLock<HashMap<TaskKey, Instant>>> =
 /// retrying the task. Those are to be filtered out from the task queue until the cache is purged.
 static PERMANENT_ERRORS: LazyLock<RwLock<HashSet<TaskKey>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Playlists with fewer than 4 distinct member covers mirror a member's cached cover instead of
+/// tiling - keyed by name, resolving to that member's content-addressed files. Entries persist
+/// until purge.
+static PLAYLIST_COVER_MIRROR: LazyLock<RwLock<HashMap<String, CoverId>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// The maximum number of queued extraction tasks.
 ///
@@ -690,6 +760,8 @@ pub(crate) enum FetchSource {
 enum CoverHandleValue {
     Track(CoverId),
     Playlist(String),
+    /// A playlist with fewer than 4 distinct member resolves to one member's cached files.
+    TrackMirror(CoverId),
 }
 
 /// Handle to a cover image.
@@ -704,6 +776,7 @@ impl CoverHandle {
         match &self.0 {
             CoverHandleValue::Track(id) => track_cover_path(*id),
             CoverHandleValue::Playlist(name) => playlist_cover_path(name),
+            CoverHandleValue::TrackMirror(id) => track_cover_path(*id),
         }
     }
 
@@ -714,6 +787,7 @@ impl CoverHandle {
         match &self.0 {
             CoverHandleValue::Track(id) => track_thumbnail_path(*id),
             CoverHandleValue::Playlist(name) => playlist_thumbnail_path(name),
+            CoverHandleValue::TrackMirror(id) => track_thumbnail_path(*id),
         }
     }
 }
@@ -803,6 +877,9 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
         FetchSource::Playlist(name) => {
             if PLAYLIST_COVER_AVAILABILITY.read().unwrap().contains(&name) {
                 Some(CoverHandle(CoverHandleValue::Playlist(name)))
+            } else if let Some(cover_id) = PLAYLIST_COVER_MIRROR.read().unwrap().get(&name).copied()
+            {
+                Some(CoverHandle(CoverHandleValue::TrackMirror(cover_id)))
             } else {
                 let playlist = match find_playlist_by_name(&name) {
                     Ok(result) => {
