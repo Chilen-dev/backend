@@ -74,7 +74,7 @@ pub(crate) fn testing_init_config() {
         covers: covers::Config {
             format: covers::ImageFormat::Png,
             filter: image::imageops::FilterType::Nearest,
-            thumbnail_resolution: 20,
+            thumbnail_resolution: NonZero::new(20).unwrap(),
             resolution: covers::CoverResolution::Low,
             max_extraction_threads: NonZero::new(1).unwrap(),
         },

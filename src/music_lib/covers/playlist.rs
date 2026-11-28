@@ -15,7 +15,8 @@ use crate::music_lib::{
     covers::{
         CoverId, PERMANENT_ERRORS, PLAYLIST_COVER_CACHE_DIR, PLAYLIST_THUMBNAIL_CACHE_DIR,
         TRACK_COVER_LOOKUP_TABLE, Task, TaskKey, config, encode_cover_to_path, needs_resize,
-        schedule_task, task_completed, task_failed_transient, task_yield, track_cover_path,
+        schedule_task, task_completed, task_failed_transient, task_yield, track_cover_cached,
+        track_cover_path,
     },
 };
 
@@ -36,7 +37,7 @@ pub fn playlist_cover_path(name: &str) -> Option<PathBuf> {
 
     let format = config::cover_format();
     let extension = format.extension();
-    let mut cover_path = PLAYLIST_COVER_CACHE_DIR.clone().ok()?;
+    let mut cover_path = PLAYLIST_COVER_CACHE_DIR.clone()?;
     cover_path.push(format!("{hash}.{extension}"));
     Some(cover_path)
 }
@@ -48,7 +49,7 @@ pub fn playlist_thumbnail_path(name: &str) -> Option<PathBuf> {
 
     let format = config::cover_format();
     let extension = format.extension();
-    let mut thumbnail_path = PLAYLIST_THUMBNAIL_CACHE_DIR.clone().ok()?;
+    let mut thumbnail_path = PLAYLIST_THUMBNAIL_CACHE_DIR.clone()?;
     thumbnail_path.push(format!("{hash}.{extension}"));
     Some(thumbnail_path)
 }
@@ -231,8 +232,8 @@ pub fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
 
     let thumbnail: DynamicImage = resize(
         &tile,
-        thumbnail_resolution,
-        thumbnail_resolution,
+        thumbnail_resolution.into(),
+        thumbnail_resolution.into(),
         image_filter,
     )
     .into();
@@ -276,9 +277,11 @@ pub fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
 }
 
 /// Reads the availability and error tables once, splitting a playlist's tracks into the distinct
-/// covers among the extracted ones and the tracks still worth seeding. Members with a permanent
-/// error are skipped entirely: re-seeding them would only be dropped at arrival, and counting them
-/// as pending would leave the playlist deferring forever.
+/// covers among the extracted ones and the tracks still worth seeding. Lookup entries whose files
+/// are missing (e.g. left behind by a purge racing an in-flight extraction) count as unextracted,
+/// so the runner re-seeds and re-extracts them instead of tiling phantom covers. Members with a
+/// permanent error are skipped entirely: re-seeding them would only be dropped at arrival, and
+/// counting them as pending would leave the playlist deferring forever.
 fn classify_playlist_tracks<'a>(
     tracks: &'a [Arc<Track>],
 ) -> (HashSet<CoverId>, Vec<&'a Arc<Track>>) {
@@ -291,10 +294,10 @@ fn classify_playlist_tracks<'a>(
             continue;
         }
         match lookup_table.get(&track.track_id()) {
-            Some(cover_id) => {
+            Some(cover_id) if track_cover_cached(*cover_id) => {
                 unique_covers.insert(*cover_id);
             }
-            None => unextracted.push(track),
+            _ => unextracted.push(track),
         }
     }
     (unique_covers, unextracted)

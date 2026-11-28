@@ -16,7 +16,7 @@ pub use image::imageops::FilterType as CoverFilter;
 static MAX_EXTRACTION_THREADS: RwLock<Option<NonZero<usize>>> = RwLock::new(None);
 static COVER_FORMAT: RwLock<Option<ImageFormat>> = RwLock::new(None);
 static COVER_FILTER: RwLock<Option<CoverFilter>> = RwLock::new(None);
-static THUMBNAIL_RESOLUTION: RwLock<Option<u32>> = RwLock::new(None);
+static THUMBNAIL_RESOLUTION: RwLock<Option<NonZero<u32>>> = RwLock::new(None);
 static COVER_RESOLUTION: RwLock<Option<CoverResolution>> = RwLock::new(None);
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -71,11 +71,18 @@ impl CoverResolution {
     }
 }
 
+/// Initial config set for the cover module.
+///
+/// This is only passed to the backend at startup, subsequent edits to the runtime configuration
+/// must be done with one of the setter methods.
+///
+/// Note that if you set a property of the cover configuration with a setter method, the changes
+/// won't actually be applied until the [cache is purged](super::request_cache_purge).
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
     pub format: ImageFormat,
     pub filter: CoverFilter,
-    pub thumbnail_resolution: u32,
+    pub thumbnail_resolution: NonZero<u32>,
     pub resolution: CoverResolution,
     pub max_extraction_threads: NonZero<usize>,
 }
@@ -85,33 +92,9 @@ impl Default for Config {
         Self {
             format: ImageFormat::Png,
             filter: CoverFilter::Triangle,
-            thumbnail_resolution: 40,
+            thumbnail_resolution: NonZero::new(40).unwrap(),
             resolution: CoverResolution::default(),
             max_extraction_threads: available_parallelism().unwrap_or(NonZero::new(1).unwrap()),
-        }
-    }
-}
-
-/// Validation failures for the setters that have one; callers map these onto the public
-/// error surface when the config API becomes consumer-facing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigValidationError {
-    InvalidThumbnailResolution(u32),
-    InvalidResolution(u32),
-}
-
-impl std::fmt::Display for ConfigValidationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidThumbnailResolution(px) => {
-                write!(f, "The thumbnail resolution of {px}px must be at least 1px")
-            }
-            Self::InvalidResolution(px) => {
-                write!(
-                    f,
-                    "The custom cover resolution of {px}px must be at least 1px"
-                )
-            }
         }
     }
 }
@@ -135,7 +118,6 @@ pub(crate) fn max_extraction_threads() -> NonZero<usize> {
 }
 
 /// Sets the maximum number of cover extraction threads, clamped into `[1, host cap]`.
-/// A `NonZero` input cannot be zero; anything above the host cap is clamped down.
 pub fn set_max_extraction_threads(count: NonZero<usize>) {
     let one = NonZero::new(1).unwrap();
     let clamped = count.clamp(one, available_parallelism().unwrap_or(one));
@@ -147,8 +129,7 @@ pub(crate) fn cover_format() -> ImageFormat {
     COVER_FORMAT.read().unwrap().unwrap_or_default()
 }
 
-/// Publishes a new output format. Already-extracted files stay on disk untouched; only new
-/// extractions use the format (extraction happens under the config of its own moment).
+/// Sets a new output format.
 pub fn set_cover_format(format: ImageFormat) {
     trace!("Setting the output cover format to {format:?}");
     *COVER_FORMAT.write().unwrap() = Some(format);
@@ -161,50 +142,41 @@ pub(crate) fn cover_filter() -> CoverFilter {
         .unwrap_or_else(|| Config::default().filter)
 }
 
-/// Publishes a new resize filter; only future extraction/resizes use it.
+/// Sets a new resize filter.
 pub fn set_cover_filter(filter: CoverFilter) {
     trace!("Setting the cover filter to {filter:?}");
     *COVER_FILTER.write().unwrap() = Some(filter);
 }
 
-pub(crate) fn thumbnail_resolution() -> u32 {
+pub(crate) fn thumbnail_resolution() -> NonZero<u32> {
     THUMBNAIL_RESOLUTION
         .read()
         .unwrap()
         .unwrap_or(Config::default().thumbnail_resolution)
 }
 
-pub fn set_thumbnail_resolution(resolution: u32) -> Result<(), ConfigValidationError> {
-    validate_thumbnail_resolution(resolution)?;
+/// Sets a new thumbnail resolution.
+pub fn set_thumbnail_resolution(resolution: NonZero<u32>) {
     trace!("Setting the thumbnail resolution to {resolution}px");
     *THUMBNAIL_RESOLUTION.write().unwrap() = Some(resolution);
-    Ok(())
 }
 
 pub(crate) fn cover_resolution() -> CoverResolution {
     COVER_RESOLUTION.read().unwrap().unwrap_or_default()
 }
 
+/// Sets a new cover resolution.
 pub fn set_cover_resolution(resolution: CoverResolution) {
     trace!("Setting the cover resolution to {resolution:?}");
     *COVER_RESOLUTION.write().unwrap() = Some(resolution);
 }
 
-fn validate_thumbnail_resolution(px: u32) -> Result<(), ConfigValidationError> {
-    if px == 0 {
-        return Err(ConfigValidationError::InvalidThumbnailResolution(px));
-    }
-    Ok(())
-}
-
 /// Applies a whole cover config through the individual property cells.
 pub(crate) fn apply_config(config: Config) {
-    let thumbnail_resolution = config.thumbnail_resolution.max(1);
-
     trace!("Applying the cover configuration");
     *COVER_FORMAT.write().unwrap() = Some(config.format);
     *COVER_FILTER.write().unwrap() = Some(config.filter);
-    *THUMBNAIL_RESOLUTION.write().unwrap() = Some(thumbnail_resolution);
+    *THUMBNAIL_RESOLUTION.write().unwrap() = Some(config.thumbnail_resolution);
     *COVER_RESOLUTION.write().unwrap() = Some(config.resolution);
     *MAX_EXTRACTION_THREADS.write().unwrap() = Some(config.max_extraction_threads);
 }

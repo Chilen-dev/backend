@@ -43,7 +43,6 @@ use image::imageops::resize;
 use image::{DynamicImage, ImageReader};
 use lofty::picture::{Picture, PictureType};
 use log::{error, info, trace, warn};
-use serde::{Deserialize, Serialize};
 
 pub use accessor::CoverAccessor;
 pub use config::*;
@@ -58,7 +57,7 @@ use crate::music_lib::{
     CACHE_DIR, Playlist, Track, TrackId, find_playlist_by_name, find_track_by_id,
 };
 
-/// Event emitted by the [`covers`] module.
+/// Event related to cover image extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Event {
     /// A cover image has been extracted.
@@ -164,14 +163,18 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
     let track_id = track.track_id();
     let task_key = TaskKey::Track(track_id);
 
-    if TRACK_COVER_LOOKUP_TABLE
+    if let Some(cover_id) = TRACK_COVER_LOOKUP_TABLE
         .read()
         .unwrap()
-        .contains_key(&track_id)
+        .get(&track_id)
+        .copied()
     {
-        trace!("Cover already cached for {track_id:?} - skipping");
-        task_completed(task_key);
-        return;
+        if track_cover_cached(cover_id) {
+            trace!("Cover already cached for {track_id:?} - skipping");
+            task_completed(task_key);
+            return;
+        }
+        trace!("Cover files for {track_id:?} are missing - re-extracting");
     }
 
     trace!("Caching cover image for {:?}", track_id);
@@ -265,8 +268,8 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
             Some(image) => {
                 let thumbnail: DynamicImage = resize(
                     image,
-                    thumbnail_resolution,
-                    thumbnail_resolution,
+                    thumbnail_resolution.into(),
+                    thumbnail_resolution.into(),
                     image_filter,
                 )
                 .into();
@@ -447,14 +450,25 @@ static TASK_DISPATCHER: LazyLock<mpsc::Sender<DispatcherEvent>> = LazyLock::new(
                         for (_, handle) in running_tasks.drain() {
                             let _ = handle.join();
                         }
+
+                        // Consume the errors here before the purge
+                        while let Ok(event) = receiver.try_recv() {
+                            match event {
+                                DispatcherEvent::Task(task) => queued_tasks.push_back(task),
+                                DispatcherEvent::CachePurgeRequested => {}
+                                DispatcherEvent::Finished(key)
+                                | DispatcherEvent::TransientError { key, .. }
+                                | DispatcherEvent::PermanentError(key) => {
+                                    running_tasks.remove(&key);
+                                }
+                            }
+                        }
                         trace!("All extraction threads have finished, proceeding with the purge");
                         purge_cache();
                     },
                 }
 
                 let max_tasks = config::max_extraction_threads();
-                // Newest-first drain: under load, the freshest queued task starts as soon as a
-                // slot frees; eviction drops the stale frontend. The ends never collide.
                 while running_tasks.len() < max_tasks.get()
                     && let Some(task) = queued_tasks.pop_back()
                 {
@@ -483,6 +497,10 @@ fn schedule_task(task: Task) {
     let _ = TASK_DISPATCHER.send(DispatcherEvent::Task(task));
 }
 
+/// Requests the cache to be purged by the dispatcher.
+///
+/// The dispatcher waits for all tasks to finish before proceeding with the purge to avoid all sorts
+/// of race condition issues.
 pub fn request_cache_purge() {
     let _ = TASK_DISPATCHER.send(DispatcherEvent::CachePurgeRequested);
 }
@@ -490,10 +508,6 @@ pub fn request_cache_purge() {
 /// Clears every cached cover file and resets all cover state: the availability/lookup tables, the
 /// playlist mirror, the derived-view choices, and the error/cooldown tables. Notifies the frontend
 /// through [`Event::CoverCachePurged`].
-///
-/// In-flight extractions are not interrupted: they finish under the now-empty tables, and their
-/// events let the frontend repopulate the covers it still cares about. Purging is also the only
-/// thing that revives permanently-failed tasks.
 fn purge_cache() {
     *TRACK_COVER_LOOKUP_TABLE.write().unwrap() = HashMap::new();
     *PLAYLIST_COVER_AVAILABILITY.write().unwrap() = HashSet::new();
@@ -511,7 +525,7 @@ fn purge_cache() {
         (&PLAYLIST_THUMBNAIL_CACHE_DIR, "playlist thumbnails"),
     ] {
         match dir.as_ref() {
-            Ok(path) => {
+            Some(path) => {
                 if let Err(e) = std::fs::remove_dir_all(path)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
@@ -523,7 +537,7 @@ fn purge_cache() {
                     error!("Couldn't recreate the {label} cache dir at {path:?}: {e}");
                 }
             }
-            Err(e) => error!("The {label} cache dir was never initialized: {e}"),
+            None => error!("The {label} cache dir was never initialized"),
         }
     }
 
@@ -578,6 +592,14 @@ impl CoverHandle {
     }
 }
 
+/// Whether both files for `cover_id` are present on disk.
+fn track_cover_cached(cover_id: CoverId) -> bool {
+    matches!(
+        (track_cover_path(cover_id), track_thumbnail_path(cover_id)),
+        (Some(cover), Some(thumbnail)) if cover.is_file() && thumbnail.is_file()
+    )
+}
+
 fn lookup_track_cover(track_id: &TrackId) -> Option<CoverId> {
     TRACK_COVER_LOOKUP_TABLE
         .read()
@@ -591,7 +613,7 @@ fn track_cover_handle(cover_id: CoverId) -> CoverHandle {
 }
 
 fn track_cover_path(id: CoverId) -> Option<PathBuf> {
-    let cover_cache = TRACK_COVER_CACHE_DIR.clone().ok()?;
+    let cover_cache = TRACK_COVER_CACHE_DIR.clone()?;
     let format = config::cover_format();
     let extension = format.extension();
     let mut cover_path = cover_cache.clone();
@@ -600,7 +622,7 @@ fn track_cover_path(id: CoverId) -> Option<PathBuf> {
 }
 
 fn track_thumbnail_path(id: CoverId) -> Option<PathBuf> {
-    let thumbnail_cache = TRACK_THUMBNAIL_CACHE_DIR.clone().ok()?;
+    let thumbnail_cache = TRACK_THUMBNAIL_CACHE_DIR.clone()?;
     let format = config::cover_format();
     let extension = format.extension();
     let mut thumbnail_path = thumbnail_cache.clone();
@@ -611,8 +633,14 @@ fn track_thumbnail_path(id: CoverId) -> Option<PathBuf> {
 pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
     match source {
         FetchSource::Track(id) => {
-            if let Some(cover_id) = TRACK_COVER_LOOKUP_TABLE.read().unwrap().get(&id) {
-                Some(track_cover_handle(*cover_id))
+            let cached = TRACK_COVER_LOOKUP_TABLE
+                .read()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .filter(|cover_id| track_cover_cached(*cover_id));
+            if let Some(cover_id) = cached {
+                Some(track_cover_handle(cover_id))
             } else {
                 let track = match find_track_by_id(id) {
                     Ok(result) => {
@@ -664,10 +692,10 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
                 let mut pending = false;
                 for track in &playlist.tracks {
                     match lookup_table.get(&track.track_id()) {
-                        Some(cover_id) => {
+                        Some(cover_id) if track_cover_cached(*cover_id) => {
                             distinct.insert(*cover_id);
                         }
-                        None => pending = true,
+                        _ => pending = true,
                     }
                 }
                 (distinct, pending)
@@ -727,54 +755,11 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Error {
-    NoPictures,
-    NoSuitablePictures,
-    CoverWriteError { path: PathBuf, error: String },
-    CacheDirError { path: PathBuf, error: String },
-    UnknownFileFormat,
-    DecodingError,
-    Playlist,
-    ImageUnavailable,
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoPictures => write!(f, "Could not find any pictures in the tag"),
-            Self::NoSuitablePictures => write!(
-                f,
-                "The tag contains pictures, but none of them can be used as cover art replacement"
-            ),
-            Self::CoverWriteError { path, error } => write!(
-                f,
-                "Could not write the cover image to cache at {path:?}: {error}"
-            ),
-            Self::CacheDirError { path, error } => {
-                write!(
-                    f,
-                    "Could not create the cache directory at {path:?}: {error}"
-                )
-            }
-            Self::UnknownFileFormat => write!(f, "Could not guess the image format"),
-            Self::DecodingError => write!(f, "Could not decode the image data"),
-            Self::Playlist => write!(f, "Could not create a playlist cover image"),
-            Self::ImageUnavailable => write!(
-                f,
-                "The cover image does not exist in the cache or is unavailable"
-            ),
-        }
-    }
-}
-
 /// Resolves and creates a cover cache dir below the configured cache dir.
-fn cache_dir(segments: &[&str]) -> Result<PathBuf, Error> {
+fn cache_dir(segments: &[&str]) -> Option<PathBuf> {
     let Some(mut cache) = CACHE_DIR.read().unwrap().clone() else {
-        return Err(Error::CacheDirError {
-            path: PathBuf::new(),
-            error: "The cache directory is not configured".to_string(),
-        });
+        error!("The cache directory is not configured");
+        return None;
     };
     for segment in segments {
         cache.push(segment);
@@ -782,25 +767,22 @@ fn cache_dir(segments: &[&str]) -> Result<PathBuf, Error> {
     if !cache.is_dir()
         && let Err(e) = create_dir_all(&cache)
     {
-        error!("Could not create directory at {cache:?}!");
-        return Err(Error::CoverWriteError {
-            path: cache,
-            error: e.to_string(),
-        });
+        error!("Could not create directory at {cache:?}: {e}");
+        return None;
     }
-    Ok(cache)
+    Some(cache)
 }
 
-pub(crate) static TRACK_COVER_CACHE_DIR: LazyLock<Result<PathBuf, Error>> =
+pub(crate) static TRACK_COVER_CACHE_DIR: LazyLock<Option<PathBuf>> =
     LazyLock::new(|| cache_dir(&["covers", "tracks", "hires"]));
 
-pub(crate) static TRACK_THUMBNAIL_CACHE_DIR: LazyLock<Result<PathBuf, Error>> =
+pub(crate) static TRACK_THUMBNAIL_CACHE_DIR: LazyLock<Option<PathBuf>> =
     LazyLock::new(|| cache_dir(&["covers", "tracks", "thumbnails"]));
 
-pub(crate) static PLAYLIST_COVER_CACHE_DIR: LazyLock<Result<PathBuf, Error>> =
+pub(crate) static PLAYLIST_COVER_CACHE_DIR: LazyLock<Option<PathBuf>> =
     LazyLock::new(|| cache_dir(&["covers", "playlists", "hires"]));
 
-pub(crate) static PLAYLIST_THUMBNAIL_CACHE_DIR: LazyLock<Result<PathBuf, Error>> =
+pub(crate) static PLAYLIST_THUMBNAIL_CACHE_DIR: LazyLock<Option<PathBuf>> =
     LazyLock::new(|| cache_dir(&["covers", "playlists", "thumbnails"]));
 
 const FRONT_COVER_PRIORITY: [PictureType; 21] = [
