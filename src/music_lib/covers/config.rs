@@ -56,7 +56,7 @@ pub enum CoverResolution {
     Balanced,
     High,
     Lossless,
-    Custom(u32),
+    Custom(NonZero<u32>),
 }
 
 impl CoverResolution {
@@ -66,7 +66,7 @@ impl CoverResolution {
             CoverResolution::Balanced => Some(512),
             CoverResolution::High => Some(1024),
             CoverResolution::Lossless => None,
-            CoverResolution::Custom(pixels) => Some(pixels),
+            CoverResolution::Custom(pixels) => Some(pixels.into()),
         }
     }
 }
@@ -185,11 +185,9 @@ pub(crate) fn cover_resolution() -> CoverResolution {
     COVER_RESOLUTION.read().unwrap().unwrap_or_default()
 }
 
-pub fn set_cover_resolution(resolution: CoverResolution) -> Result<(), ConfigValidationError> {
-    validate_resolution(resolution)?;
+pub fn set_cover_resolution(resolution: CoverResolution) {
     trace!("Setting the cover resolution to {resolution:?}");
     *COVER_RESOLUTION.write().unwrap() = Some(resolution);
-    Ok(())
 }
 
 fn validate_thumbnail_resolution(px: u32) -> Result<(), ConfigValidationError> {
@@ -199,26 +197,15 @@ fn validate_thumbnail_resolution(px: u32) -> Result<(), ConfigValidationError> {
     Ok(())
 }
 
-fn validate_resolution(resolution: CoverResolution) -> Result<(), ConfigValidationError> {
-    match resolution {
-        CoverResolution::Custom(0) => Err(ConfigValidationError::InvalidResolution(0)),
-        _ => Ok(()),
-    }
-}
-
 /// Applies a whole cover config through the individual property cells.
 pub(crate) fn apply_config(config: Config) {
     let thumbnail_resolution = config.thumbnail_resolution.max(1);
-    let resolution = match config.resolution {
-        CoverResolution::Custom(0) => CoverResolution::Custom(1),
-        resolution => resolution,
-    };
 
     trace!("Applying the cover configuration");
     *COVER_FORMAT.write().unwrap() = Some(config.format);
     *COVER_FILTER.write().unwrap() = Some(config.filter);
     *THUMBNAIL_RESOLUTION.write().unwrap() = Some(thumbnail_resolution);
-    *COVER_RESOLUTION.write().unwrap() = Some(resolution);
+    *COVER_RESOLUTION.write().unwrap() = Some(config.resolution);
     *MAX_EXTRACTION_THREADS.write().unwrap() = Some(config.max_extraction_threads);
 }
 

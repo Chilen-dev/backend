@@ -341,7 +341,7 @@ mod tests {
             Event::LibraryLoadFailed(_) => "LibraryLoadFailed",
             Event::LibraryChanged(_) => "LibraryChanged",
             Event::Covers(covers::Event::CoverExtracted) => "CoverExtracted",
-            Event::Covers(covers::Event::CoverCacheCleared) => "CoverCacheCleared",
+            Event::Covers(covers::Event::CoverCachePurged) => "CoverCachePurged",
         }
     }
 }

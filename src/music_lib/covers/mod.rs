@@ -63,7 +63,7 @@ pub enum Event {
     /// The cover cache has been cleared.
     ///
     /// Same as with [`Event::CoverExtracted`], it's just a nudge for the frontend to react to.
-    CoverCacheCleared,
+    CoverCachePurged,
 }
 
 /// The item for which the cover has to be extracted.
@@ -744,17 +744,47 @@ fn schedule_task(task: ExtractionTask) {
     let _ = TASK_QUEUE.send(ExtractionEvent::Task(task));
 }
 
-/// Clears all of the cached covers and resets the lookup tables in the background.
+/// Clears every cached cover file and resets all cover state: the availability/lookup tables, the
+/// playlist mirror, the derived-view choices, and the error/cooldown tables. Notifies the frontend
+/// through [`Event::CoverCachePurged`].
 ///
-/// Once the cache has been cleared, a [`Event::CoverCacheCleared`] is sent.
+/// In-flight extractions are not interrupted: they finish under the now-empty tables, and their
+/// events let the frontend repopulate the covers it still cares about. Purging is also the only
+/// thing that revives permanently-failed tasks.
 pub fn purge_cache() {
     *TRACK_COVER_LOOKUP_TABLE.write().unwrap() = HashMap::new();
     *PLAYLIST_COVER_AVAILABILITY.write().unwrap() = HashSet::new();
+    *PLAYLIST_COVER_MIRROR.write().unwrap() = HashMap::new();
+    *TRANSIENT_ERRORS.write().unwrap() = HashMap::new();
+    *PERMANENT_ERRORS.write().unwrap() = HashSet::new();
     accessor::clear_derived_cover_choices();
 
-    // TODO: Emit the event to the frontend
+    // The directories hold the extracted files and the `.tmp` residue from interrupted writes;
+    // removing them whole and recreating is simpler than walking their contents.
+    for (dir, label) in [
+        (&TRACK_COVER_CACHE_DIR, "track covers"),
+        (&TRACK_THUMBNAIL_CACHE_DIR, "track thumbnails"),
+        (&PLAYLIST_COVER_CACHE_DIR, "playlist covers"),
+        (&PLAYLIST_THUMBNAIL_CACHE_DIR, "playlist thumbnails"),
+    ] {
+        match dir.as_ref() {
+            Ok(path) => {
+                if let Err(e) = std::fs::remove_dir_all(path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    error!("Couldn't remove the {label} cache dir at {path:?}: {e}");
+                    continue;
+                }
 
-    todo!()
+                if let Err(e) = create_dir_all(path) {
+                    error!("Couldn't recreate the {label} cache dir at {path:?}: {e}");
+                }
+            }
+            Err(e) => error!("The {label} cache dir was never initialized: {e}"),
+        }
+    }
+
+    event_pipeline::emit(crate::Event::Covers(Event::CoverCachePurged));
 }
 
 /// The ID of a track cover.
