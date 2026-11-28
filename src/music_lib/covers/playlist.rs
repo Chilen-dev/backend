@@ -7,7 +7,10 @@ use std::{
     sync::{Arc, LazyLock, RwLock},
 };
 
-use image::{DynamicImage, ImageBuffer, ImageReader, Rgb, imageops::resize};
+use image::{
+    DynamicImage, ImageBuffer, ImageReader, Rgb,
+    imageops::{FilterType, resize},
+};
 use log::{error, info, trace, warn};
 
 use crate::music_lib::{
@@ -54,20 +57,16 @@ pub fn playlist_thumbnail_path(name: &str) -> Option<PathBuf> {
     Some(thumbnail_path)
 }
 
-fn tile_2x2(images: [&ImageBuffer<Rgb<u8>, Vec<u8>>; 4]) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
-    let w = images.iter().map(|img| img.width()).max().unwrap();
-    let h = images.iter().map(|img| img.height()).max().unwrap();
+fn tile_2x2(tiles: [&ImageBuffer<Rgb<u8>, Vec<u8>>; 4]) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
+    let side = tiles[0].width();
+    let mut canvas = ImageBuffer::new(side * 2, side * 2);
 
-    let mut canvas = ImageBuffer::new(w * 2, h * 2);
+    for (index, tile) in tiles.iter().enumerate() {
+        let x0 = (index as u32 % 2) * side;
+        let y0 = (index as u32 / 2) * side;
 
-    for (i, img) in images.iter().enumerate() {
-        let x0 = if i % 2 == 0 { 0 } else { w };
-        let y0 = if i / 2 == 0 { 0 } else { h };
-
-        for y in 0..img.height() {
-            for x in 0..img.width() {
-                canvas.put_pixel(x0 + x, y0 + y, *img.get_pixel(x, y));
-            }
+        for (x, y, pixel) in tile.enumerate_pixels() {
+            canvas.put_pixel(x0 + x, y0 + y, *pixel);
         }
     }
 
@@ -196,20 +195,41 @@ pub fn run_playlist_cover_extraction_thread(playlist: Arc<Playlist>) {
         }
     }
 
-    let buffers = if let (Some(a), Some(b), Some(c), Some(d)) = (
-        image_buffers.first(),
-        image_buffers.get(1),
-        image_buffers.get(2),
-        image_buffers.get(3),
-    ) {
-        [&a.to_rgb8(), &b.to_rgb8(), &c.to_rgb8(), &d.to_rgb8()]
-    } else {
+    // Source covers vary in resolution and aspect ratio, so normalize every tile to the same square
+    // before compositing.
+    let tile_side = image_buffers
+        .iter()
+        .map(|image| image.width().max(image.height()))
+        .max()
+        .unwrap_or(1);
+
+    let normalized: Vec<ImageBuffer<Rgb<u8>, Vec<u8>>> = image_buffers
+        .iter()
+        .map(|image| {
+            let (width, height) = (image.width(), image.height());
+            let square = if width >= height {
+                image.crop_imm((width - height) / 2, 0, height, height)
+            } else {
+                image.crop_imm(0, (height - width) / 2, width, width)
+            };
+            square
+                .resize_exact(tile_side, tile_side, FilterType::Lanczos3)
+                .to_rgb8()
+        })
+        .collect();
+
+    if normalized.len() != 4 {
         info!("Couldn't load 4 unique cover images, aborting");
         task_failed_transient(task_key.clone());
         return;
-    };
+    }
 
-    let tile = tile_2x2(buffers);
+    let tile = tile_2x2([
+        &normalized[0],
+        &normalized[1],
+        &normalized[2],
+        &normalized[3],
+    ]);
     let tile = DynamicImage::from(tile);
 
     let (cover_resolution, thumbnail_resolution, image_filter, image_format) =
