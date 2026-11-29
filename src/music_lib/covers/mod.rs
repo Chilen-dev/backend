@@ -28,7 +28,6 @@ mod playlist;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::fs::File;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::JoinHandle;
@@ -207,9 +206,7 @@ fn run_track_cover_extraction_thread(track: Arc<Track>) {
     };
 
     let image_data = image.data();
-    let mut hasher = DefaultHasher::new();
-    image_data.hash(&mut hasher);
-    let cover_id = CoverId(hasher.finish());
+    let cover_id = CoverId(xxhash_rust::xxh3::xxh3_64(image_data));
 
     let thumbnail_path = track_thumbnail_path(cover_id);
     let cover_path = track_cover_path(cover_id);
@@ -510,6 +507,7 @@ pub fn request_cache_purge() {
 /// through [`Event::CoverCachePurged`].
 fn purge_cache() {
     *TRACK_COVER_LOOKUP_TABLE.write().unwrap() = HashMap::new();
+    *COVER_PATHS.write().unwrap() = HashMap::new();
     *PLAYLIST_COVER_AVAILABILITY.write().unwrap() = HashSet::new();
     *PLAYLIST_COVER_MIRROR.write().unwrap() = HashMap::new();
     *TRANSIENT_ERRORS.write().unwrap() = HashMap::new();
@@ -568,27 +566,44 @@ enum CoverHandleValue {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CoverHandle(CoverHandleValue);
 
+/// Accessing this is slightly faster than constructing cover paths at runtime.
+static COVER_PATHS: LazyLock<RwLock<HashMap<CoverHandleValue, (PathBuf, PathBuf)>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn cached_cover_paths(value: &CoverHandleValue) -> Option<(PathBuf, PathBuf)> {
+    if let Some(paths) = COVER_PATHS.read().unwrap().get(value) {
+        return Some(paths.clone());
+    }
+
+    let paths = match value {
+        CoverHandleValue::Track(id) | CoverHandleValue::TrackMirror(id) => {
+            (track_cover_path(*id)?, track_thumbnail_path(*id)?)
+        }
+        CoverHandleValue::Playlist(name) => {
+            (playlist_cover_path(name)?, playlist_thumbnail_path(name)?)
+        }
+    };
+
+    COVER_PATHS
+        .write()
+        .unwrap()
+        .insert(value.clone(), paths.clone());
+    Some(paths)
+}
+
 impl CoverHandle {
     /// Returns the path to the high resolution cover image.
     ///
     /// Might return `None` if there has been an issue initializing the cover cache.
     pub fn cover(&self) -> Option<PathBuf> {
-        match &self.0 {
-            CoverHandleValue::Track(id) => track_cover_path(*id),
-            CoverHandleValue::Playlist(name) => playlist_cover_path(name),
-            CoverHandleValue::TrackMirror(id) => track_cover_path(*id),
-        }
+        cached_cover_paths(&self.0).map(|paths| paths.0)
     }
 
     /// Returns the path to the low resolution thumbnail image.
     ///
     /// Might return `None` if there has been an issue initializing the thumbnail cache.
     pub fn thumbnail(&self) -> Option<PathBuf> {
-        match &self.0 {
-            CoverHandleValue::Track(id) => track_thumbnail_path(*id),
-            CoverHandleValue::Playlist(name) => playlist_thumbnail_path(name),
-            CoverHandleValue::TrackMirror(id) => track_thumbnail_path(*id),
-        }
+        cached_cover_paths(&self.0).map(|paths| paths.1)
     }
 }
 

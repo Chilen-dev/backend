@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    hash::{DefaultHasher, Hash, Hasher},
     io::{Cursor, Read},
     path::PathBuf,
     sync::{Arc, LazyLock, RwLock},
@@ -34,9 +33,7 @@ pub static PLAYLIST_COVER_MIRROR: LazyLock<RwLock<HashMap<String, CoverId>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 pub fn playlist_cover_path(name: &str) -> Option<PathBuf> {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    let hash = hasher.finish();
+    let hash = xxhash_rust::xxh3::xxh3_64(name.as_bytes());
 
     let format = config::cover_format();
     let extension = format.extension();
@@ -46,9 +43,7 @@ pub fn playlist_cover_path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn playlist_thumbnail_path(name: &str) -> Option<PathBuf> {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    let hash = hasher.finish();
+    let hash = xxhash_rust::xxh3::xxh3_64(name.as_bytes());
 
     let format = config::cover_format();
     let extension = format.extension();

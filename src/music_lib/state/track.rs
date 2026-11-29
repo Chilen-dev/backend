@@ -15,7 +15,7 @@ pub use lrc_rs::Error as LyricsError;
 pub use lrc_rs::{LRCTool, LineTag, LyricsAccess, SyncedLyrics};
 use rodio::Decoder;
 use serde::{Deserialize, Serialize};
-use siphasher::sip::SipHasher13;
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::music_lib;
 
@@ -52,11 +52,6 @@ impl Lyrics {
 #[serde(transparent)]
 pub struct TrackId(pub(crate) u64);
 
-/// Hashes [`Track`]-identity inputs with explicit keys, stable across toolchain releases.
-fn track_hasher() -> SipHasher13 {
-    SipHasher13::new_with_keys(0x0b2e_b8c3_46fd_3946, 0x9b3f_9dc0_9c30_5517)
-}
-
 #[cfg_attr(test, derive(Default))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Track {
@@ -80,6 +75,11 @@ pub struct Track {
 }
 
 impl Track {
+    /// Hashes [`Track`]-identity inputs. Changing this invalidates every persisted track reference.
+    fn hasher() -> Xxh3 {
+        Xxh3::with_seed(0)
+    }
+
     pub(crate) fn new(
         path: PathBuf,
         tagged_file: &TaggedFile,
@@ -181,7 +181,7 @@ impl Track {
     }
 
     pub fn track_id(&self) -> TrackId {
-        let mut hasher = track_hasher();
+        let mut hasher = Track::hasher();
         self.duration.hash(&mut hasher);
         self.title.hash(&mut hasher);
         self.artists.hash(&mut hasher);
@@ -212,9 +212,9 @@ impl Track {
 
     #[cfg(feature = "mpris")]
     pub fn dbus_track_id(&self, position: usize) -> mpris_server::TrackId {
-        use std::hash::DefaultHasher;
+        use xxhash_rust::xxh3::Xxh3;
 
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = Xxh3::new();
         self.track_id().hash(&mut hasher);
         position.hash(&mut hasher);
         let hash = hasher.finish();
