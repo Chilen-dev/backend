@@ -32,13 +32,19 @@ pub static PLAYLIST_COVER_AVAILABILITY: LazyLock<RwLock<HashSet<String>>> =
 pub static PLAYLIST_COVER_MIRROR: LazyLock<RwLock<HashMap<String, CoverId>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+// The resolution is embedded in the cover path so that frontends don't show old covers from cache.
+// Most UI toolkits do cache images not loaded from memory.
 pub fn playlist_cover_path(name: &str) -> Option<PathBuf> {
     let hash = xxhash_rust::xxh3::xxh3_64(name.as_bytes());
 
     let format = config::cover_format();
+    let resolution = config::cover_resolution()
+        .maximum_resolution()
+        .map(|r| r.to_string())
+        .unwrap_or("original".to_string());
     let extension = format.extension();
     let mut cover_path = PLAYLIST_COVER_CACHE_DIR.clone()?;
-    cover_path.push(format!("{hash}.{extension}"));
+    cover_path.push(format!("{hash}-{resolution}.{extension}"));
     Some(cover_path)
 }
 
@@ -46,9 +52,13 @@ pub fn playlist_thumbnail_path(name: &str) -> Option<PathBuf> {
     let hash = xxhash_rust::xxh3::xxh3_64(name.as_bytes());
 
     let format = config::cover_format();
+    let resolution = config::cover_resolution()
+        .maximum_resolution()
+        .map(|r| r.to_string())
+        .unwrap_or("original".to_string());
     let extension = format.extension();
     let mut thumbnail_path = PLAYLIST_THUMBNAIL_CACHE_DIR.clone()?;
-    thumbnail_path.push(format!("{hash}.{extension}"));
+    thumbnail_path.push(format!("{hash}-{resolution}.{extension}"));
     Some(thumbnail_path)
 }
 

@@ -627,21 +627,31 @@ fn track_cover_handle(cover_id: CoverId) -> CoverHandle {
     CoverHandle(CoverHandleValue::Track(cover_id))
 }
 
+// The resolution is embedded in the cover path so that frontends don't show old covers from cache.
+// Most UI toolkits do cache images not loaded from memory.
 fn track_cover_path(id: CoverId) -> Option<PathBuf> {
     let cover_cache = TRACK_COVER_CACHE_DIR.clone()?;
     let format = config::cover_format();
+    let resolution = config::cover_resolution()
+        .maximum_resolution()
+        .map(|r| r.to_string())
+        .unwrap_or("original".to_string());
     let extension = format.extension();
     let mut cover_path = cover_cache.clone();
-    cover_path.push(format!("{}.{extension}", id.0));
+    cover_path.push(format!("{}-{resolution}.{extension}", id.0));
     Some(cover_path)
 }
 
 fn track_thumbnail_path(id: CoverId) -> Option<PathBuf> {
     let thumbnail_cache = TRACK_THUMBNAIL_CACHE_DIR.clone()?;
     let format = config::cover_format();
+    let resolution = config::cover_resolution()
+        .maximum_resolution()
+        .map(|r| r.to_string())
+        .unwrap_or("original".to_string());
     let extension = format.extension();
     let mut thumbnail_path = thumbnail_cache.clone();
-    thumbnail_path.push(format!("{}.{extension}", id.0));
+    thumbnail_path.push(format!("{}-{resolution}.{extension}", id.0));
     Some(thumbnail_path)
 }
 
