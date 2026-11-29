@@ -99,6 +99,14 @@ impl Default for Config {
     }
 }
 
+pub(crate) struct ConfigCells {
+    format: RwLock<ImageFormat>,
+    filter: RwLock<CoverFilter>,
+    thumbnail_resolution: RwLock<NonZero<u32>>,
+    resolution: RwLock<CoverResolution>,
+    max_extraction_threads: RwLock<NonZero<usize>>,
+}
+
 /// Seeds every property from the config handed to `init`. Individual editable properties may
 /// be changed at runtime afterwards.
 pub(crate) fn seed(config: Config) {
@@ -179,15 +187,4 @@ pub(crate) fn apply_config(config: Config) {
     *THUMBNAIL_RESOLUTION.write().unwrap() = Some(config.thumbnail_resolution);
     *COVER_RESOLUTION.write().unwrap() = Some(config.resolution);
     *MAX_EXTRACTION_THREADS.write().unwrap() = Some(config.max_extraction_threads);
-}
-
-/// Assembles the live properties back into a [`Config`] for snapshotting/persistence.
-pub fn snapshot() -> Config {
-    Config {
-        format: cover_format(),
-        filter: cover_filter(),
-        thumbnail_resolution: thumbnail_resolution(),
-        resolution: cover_resolution(),
-        max_extraction_threads: max_extraction_threads(),
-    }
 }

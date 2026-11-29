@@ -1,3 +1,5 @@
+mod config;
+
 use std::{
     num::NonZero,
     path::{Path, PathBuf},
@@ -12,13 +14,14 @@ use lofty::{
     tag::Tag,
 };
 use log::{error, info, trace, warn};
-use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::{
     event_pipeline,
     music_lib::{self, MUSIC_DIR, Track},
 };
+
+pub use config::*;
 
 pub enum Error {
     NoTagForFile(PathBuf),
@@ -32,37 +35,6 @@ impl std::fmt::Display for Error {
             Error::NoPrimaryTag => write!(f, "The file did not contain any tags"),
         }
     }
-}
-
-/// Defines the intensity level for resource allocation during indexing.
-///
-/// The indexer will always allocate at least one CPU core.
-#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum IndexingIntensity {
-    /// Use all available CPU cores.
-    #[default]
-    Fast,
-    /// Use half the available CPU cores.
-    Balanced,
-    /// Use a quarter of the available CPU cores.
-    Lightweight,
-}
-
-impl IndexingIntensity {
-    /// Returns the percentage of available CPU cores the indexer should use.
-    fn multiplier(&self) -> f32 {
-        match self {
-            IndexingIntensity::Fast => 1.0,
-            IndexingIntensity::Balanced => 0.5,
-            IndexingIntensity::Lightweight => 0.25,
-        }
-    }
-}
-
-#[cfg_attr(test, derive(Default))]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Config {
-    pub indexing_intensity: IndexingIntensity,
 }
 
 pub(crate) fn read_track_tag(path: &Path) -> Result<TaggedFile, Error> {
@@ -86,7 +58,11 @@ pub(crate) fn get_primary_tag(tagged_file: TaggedFile) -> Result<Tag, Error> {
     }
 }
 
-fn index_files(files: Vec<PathBuf>, config: music_lib::Config) -> Vec<Track> {
+fn index_files(
+    files: Vec<PathBuf>,
+    library_config: music_lib::Config,
+    indexer_config: Config,
+) -> Vec<Track> {
     let total = files.len();
     let mut tracks = Mutex::new(Vec::with_capacity(files.len()));
     let next_index = AtomicUsize::new(0);
@@ -96,11 +72,11 @@ fn index_files(files: Vec<PathBuf>, config: music_lib::Config) -> Vec<Track> {
     let report_every = (total / 100).max(1);
 
     event_pipeline::emit(crate::Event::LoadProgressChanged(
-        music_lib::state::Progress::Indexing { progress: 0.0 },
+        music_lib::Progress::Indexing { progress: 0.0 },
     ));
 
     std::thread::scope(|s| {
-        let mult = config.indexer.indexing_intensity.multiplier();
+        let mult = indexer_config.indexing_intensity.multiplier();
         let available_threads = std::thread::available_parallelism().map_or(1, |v| {
             (NonZero::get(v) as f32 * mult)
                 .max(1.0)
@@ -118,7 +94,7 @@ fn index_files(files: Vec<PathBuf>, config: music_lib::Config) -> Vec<Track> {
                         }
                     };
 
-                    let track = match Track::new(file.clone(), &tagged_file, &config) {
+                    let track = match Track::new(file.clone(), &tagged_file, &library_config) {
                         Ok(track) => track,
                         Err(e) => {
                             warn!("Could not create a track struct: {e}");
@@ -141,7 +117,7 @@ fn index_files(files: Vec<PathBuf>, config: music_lib::Config) -> Vec<Track> {
                         let progress = done as f32 / total as f32;
 
                         event_pipeline::emit(crate::Event::LoadProgressChanged(
-                            music_lib::state::Progress::Indexing { progress },
+                            music_lib::Progress::Indexing { progress },
                         ));
                     }
 
@@ -155,7 +131,10 @@ fn index_files(files: Vec<PathBuf>, config: music_lib::Config) -> Vec<Track> {
     tracks.into_inner().unwrap()
 }
 
-pub(crate) fn index(config: music_lib::Config) -> Result<Vec<Track>, crate::Error> {
+pub(crate) fn index(
+    library_config: music_lib::Config,
+    indexer_config: Config,
+) -> Result<Vec<Track>, crate::Error> {
     #[cfg(debug_assertions)]
     {
         warn!(
@@ -179,7 +158,7 @@ pub(crate) fn index(config: music_lib::Config) -> Result<Vec<Track>, crate::Erro
     }
 
     event_pipeline::emit(crate::Event::LoadProgressChanged(
-        music_lib::state::Progress::FindingTracks,
+        music_lib::Progress::FindingTracks,
     ));
 
     let files: Vec<_> = WalkDir::new(music_dir)
@@ -209,5 +188,5 @@ pub(crate) fn index(config: music_lib::Config) -> Result<Vec<Track>, crate::Erro
         })
         .collect();
 
-    Ok(index_files(files, config))
+    Ok(index_files(files, library_config, indexer_config))
 }

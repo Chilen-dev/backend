@@ -47,11 +47,11 @@ pub use accessor::CoverAccessor;
 pub use config::*;
 
 use crate::event_pipeline;
+use crate::indexer::{get_primary_tag, read_track_tag};
 use crate::music_lib::covers::playlist::{
     PLAYLIST_COVER_AVAILABILITY, PLAYLIST_COVER_MIRROR, playlist_cover_path,
     playlist_thumbnail_path, run_playlist_cover_extraction_thread,
 };
-use crate::music_lib::indexer::{get_primary_tag, read_track_tag};
 use crate::music_lib::{
     CACHE_DIR, Playlist, Track, TrackId, find_playlist_by_name, find_track_by_id,
 };
@@ -354,14 +354,39 @@ fn run_extraction_thread(task: Task) {
     }
 }
 
+pub enum InitError {}
+
+pub(crate) struct CoverCache {
+    track_cover_lookup_table: RwLock<HashMap<TrackId, CoverId>>,
+    transient_errors: RwLock<HashMap<TaskKey, Instant>>,
+    permanent_errors: RwLock<HashSet<TaskKey>>,
+    task_dispatcher: mpsc::Sender<DispatcherEvent>,
+    track_cover_cache_dir: PathBuf,
+    track_thumbnail_cache_dir: PathBuf,
+    playlist_cover_cache_dir: PathBuf,
+    playlist_thumbnail_cache_dir: PathBuf,
+}
+
+impl CoverCache {
+    /// The time that has to be waited before a transient error is retried.
+    const TRANSIENT_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
+
+    /// The maximum number of queued extraction tasks.
+    ///
+    /// After this threashold is reached, the task queue thread will drop older tasks, prioritizing the
+    /// new ones. Already running tasks are untouched, only the queued ones are affected.
+    const QUEUED_TASK_COUNT_CAP: usize = 32;
+
+    pub fn new(config: Config) -> Result<Self, InitError> {
+        todo!()
+    }
+}
+
 /// This isn't like the [`PLAYLIST_COVER_AVAILABILITY`] value, where we just store playlist names
 /// that have available covers, because tracks can have the same cover images. Those are saved based
 /// on the **image hash**, not the [`TrackId`] to avoid duplication.
 static TRACK_COVER_LOOKUP_TABLE: LazyLock<RwLock<HashMap<TrackId, CoverId>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-
-/// The time that has to be waited before a transient error is retried.
-const TRANSIENT_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Errors that have a chance at resolving when re-running the task at a later time.
 ///
@@ -376,12 +401,6 @@ static TRANSIENT_ERRORS: LazyLock<RwLock<HashMap<TaskKey, Instant>>> =
 /// retrying the task. Those are to be filtered out from the task queue until the cache is purged.
 static PERMANENT_ERRORS: LazyLock<RwLock<HashSet<TaskKey>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
-
-/// The maximum number of queued extraction tasks.
-///
-/// After this threashold is reached, the task queue thread will drop older tasks, prioritizing the
-/// new ones. Already running tasks are untouched, only the queued ones are affected.
-const QUEUED_TASK_COUNT_CAP: usize = 32;
 
 static TASK_DISPATCHER: LazyLock<mpsc::Sender<DispatcherEvent>> = LazyLock::new(|| {
     use std::thread;
@@ -405,7 +424,7 @@ static TASK_DISPATCHER: LazyLock<mpsc::Sender<DispatcherEvent>> = LazyLock::new(
 
                         if let Some(instant) = TRANSIENT_ERRORS.read().unwrap().get(&key) {
                             let now = Instant::now();
-                            if now.duration_since(*instant) < TRANSIENT_ERROR_COOLDOWN {
+                            if now.duration_since(*instant) < CoverCache::TRANSIENT_ERROR_COOLDOWN {
                                 trace!("Rejecting task {key:?} - it has resulted in a transient error, can be re-run later");
                                 continue;
                             }
@@ -419,7 +438,7 @@ static TASK_DISPATCHER: LazyLock<mpsc::Sender<DispatcherEvent>> = LazyLock::new(
                         }
 
                         queued_tasks.push_back(task);
-                        if queued_tasks.len() > QUEUED_TASK_COUNT_CAP
+                        if queued_tasks.len() > CoverCache::QUEUED_TASK_COUNT_CAP
                             && let Some(evicted) = queued_tasks.pop_front()
                         {
                             trace!("Evicting queued task {:?} to make room", evicted.key());
@@ -433,7 +452,7 @@ static TASK_DISPATCHER: LazyLock<mpsc::Sender<DispatcherEvent>> = LazyLock::new(
                         }
                     }
                     DispatcherEvent::TransientError{key, timestamp} => {
-                        trace!("Task {key:?} resulted in a transient error, can be retried in {TRANSIENT_ERROR_COOLDOWN:?}");
+                        trace!("Task {key:?} resulted in a transient error, can be retried in {:?}", CoverCache::TRANSIENT_ERROR_COOLDOWN);
                         running_tasks.remove(&key);
                         TRANSIENT_ERRORS.write().unwrap().insert(key, timestamp);
                     }

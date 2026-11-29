@@ -1,3 +1,4 @@
+mod config;
 #[cfg(feature = "mpris")]
 mod mpris;
 mod queue;
@@ -14,7 +15,6 @@ use std::{
 };
 
 use log::{debug, error, info, trace, warn};
-use rodio::Player;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
@@ -28,6 +28,7 @@ use crate::{
     },
 };
 
+pub use config::*;
 pub use queue::*;
 pub use state::{Event, PlayerState};
 
@@ -149,13 +150,24 @@ impl PlayerVolume {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Config {
-    /// Minimum allowed player position where skipping to the previous track doesn't rewind the
-    /// player position to the start of the track.
+pub enum InitError {}
+
+pub(crate) struct Player {
+    player_handle: RwLock<rodio::Player>,
+}
+
+impl Player {
+    /// When seeking, if the resulting position would result in a value smaller than this threshold, set
+    /// the position to 0s.
     ///
-    /// Setting this to [`None`] disables the behavior completely.
-    pub rewind_threshold: Option<Duration>,
+    /// Similarly, if the difference between the duration of the current track and the resulting
+    /// position would be smaller than this value, skip to the next track.
+    ///
+    /// This is to avoid the track not playing from the start when the user likely intends to seek to
+    /// the start or playing for a split second when the user likely meant to skip to the next track by
+    /// seeking forward.
+    const SEEK_ROUND_THRESHOLD: Duration = Duration::from_secs(1);
+
 }
 
 #[cfg(not(test))]
@@ -166,10 +178,10 @@ pub(crate) static PLAYER_HANDLE: LazyLock<Arc<RwLock<Option<Arc<rodio::Player>>>
     LazyLock::new(|| Arc::new(RwLock::new(None)));
 
 /// A read-locked view of the audio [`Player`], guaranteed to be connected by [`player_handle`].
-pub(crate) struct PlayerHandleRef(RwLockReadGuard<'static, Option<Arc<Player>>>);
+pub(crate) struct PlayerHandleRef(RwLockReadGuard<'static, Option<Arc<rodio::Player>>>);
 
 impl Deref for PlayerHandleRef {
-    type Target = Player;
+    type Target = rodio::Player;
 
     fn deref(&self) -> &Self::Target {
         // Guaranteed to be `Some` by the acquiring function.
@@ -690,57 +702,6 @@ pub fn set_player_position(position: Duration) -> Result<(), Error> {
     }
 }
 
-/// When seeking, if the resulting position would result in a value smaller than this threshold, set
-/// the position to 0s.
-///
-/// Similarly, if the difference between the duration of the current track and the resulting
-/// position would be smaller than this value, skip to the next track.
-///
-/// This is to avoid the track not playing from the start when the user likely intends to seek to
-/// the start or playing for a split second when the user likely meant to skip to the next track by
-/// seeking forward.
-static SEEK_ROUND_THRESHOLD: Duration = Duration::from_secs(1);
-
-/// Mime types the backend can open via [`open_uri`], reported as the MPRIS `SupportedMimeType`s
-/// property.
-///
-/// Audio mime types mirror the enabled `codec-*` features. Codec is only listed when its decoder is
-/// actually compiled in. Playlist types are always listed.
-#[cfg(feature = "mpris")]
-static SUPPORTED_MIME_TYPES: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let mut mime_types: Vec<&str> = Vec::new();
-
-    #[cfg(feature = "codec-mp3")]
-    mime_types.extend(["audio/mpeg", "audio/MPA", "audio/mpa-robust"]);
-    #[cfg(feature = "codec-mpa")]
-    mime_types.extend(["audio/MPA", "audio/mpa-robust"]);
-    #[cfg(feature = "codec-vorbis")]
-    mime_types.extend(["audio/ogg", "audio/vorbis", "audio/vorbis-config"]);
-    #[cfg(feature = "codec-opus")]
-    mime_types.extend(["audio/ogg", "audio/webm"]);
-    #[cfg(feature = "codec-flac")]
-    mime_types.extend(["audio/flac", "audio/x-flac"]);
-    #[cfg(feature = "codec-aac")]
-    mime_types.extend(["audio/aac", "audio/mp4"]);
-    #[cfg(feature = "codec-alac")]
-    mime_types.extend(["audio/mp4"]);
-    #[cfg(feature = "codec-wav")]
-    mime_types.extend(["audio/vnd.wave", "audio/wav", "audio/wave", "audio/x-wav"]);
-    #[cfg(feature = "codec-aiff")]
-    mime_types.extend(["audio/aiff", "audio/x-aiff"]);
-    #[cfg(feature = "codec-caf")]
-    mime_types.extend(["audio/x-caf"]);
-    #[cfg(feature = "codec-mkv")]
-    mime_types.extend(["audio/matroska", "audio/webm"]);
-
-    // `open_uri` reads M3U(M8) playlists directly, regardless of the codec features.
-    mime_types.extend(["audio/x-mpegurl", "application/vnd.apple.mpegurl"]);
-
-    mime_types.sort_unstable();
-    mime_types.dedup();
-    mime_types.into_iter().map(String::from).collect()
-});
-
 pub fn seek(delta: SignedDuration) -> Result<(), Error> {
     {
         let dur = match delta {
@@ -763,7 +724,7 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
 
             let sum = positive_dur.saturating_add(player.get_pos());
             if let Some(track) = current_track
-                && sum > track.duration.saturating_sub(SEEK_ROUND_THRESHOLD)
+                && sum > track.duration.saturating_sub(Player::SEEK_ROUND_THRESHOLD)
             {
                 drop(player);
                 return skip_next();
@@ -775,7 +736,7 @@ pub fn seek(delta: SignedDuration) -> Result<(), Error> {
         SignedDuration::Negative(negative_dur) => {
             trace!("Seeking player by -{negative_dur:?}");
             let sub = player.get_pos().saturating_sub(negative_dur);
-            if sub < SEEK_ROUND_THRESHOLD {
+            if sub < Player::SEEK_ROUND_THRESHOLD {
                 Duration::ZERO
             } else {
                 sub
@@ -842,7 +803,7 @@ pub(crate) fn init(
             return;
         }
     };
-    let player = Player::connect_new(handle.mixer());
+    let player = rodio::Player::connect_new(handle.mixer());
     player.set_volume(state.player_volume.get());
     trace!("Player handle initialized, audio playback should work fine!");
 

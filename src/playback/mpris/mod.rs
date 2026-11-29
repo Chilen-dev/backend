@@ -4,6 +4,8 @@
 // applied. Just because it's not visible doesn't mean it's not running. Run `playerctl --list-all`
 // for a full list of MPRIS servers.
 
+mod config;
+
 use std::{
     sync::{Arc, LazyLock, Mutex, RwLock},
     thread,
@@ -17,35 +19,77 @@ use crate::{
     Event, event_pipeline,
     music_lib::{Lyrics, Track, covers::CoverAccessor},
     playback::{
-        self, Error, LoopState, PlaybackState, PlayerVolume, SUPPORTED_MIME_TYPES, ShuffleState,
-        SignedDuration, open_uri,
+        self, Error, LoopState, PlaybackState, PlayerVolume, ShuffleState, SignedDuration,
+        open_uri,
         state::{self, player_state_ref},
     },
 };
 
+pub use config::*;
+
 type MprisError = mpris_server::zbus::fdo::Error;
 type MprisResult<T> = mpris_server::zbus::fdo::Result<T>;
+
+pub struct MprisServer {
+    interface: Option<Server<MprisInterface>>,
+    config: ServerConfig,
+    last_restart: Option<Instant>,
+}
+
+impl MprisServer {
+    /// `update_properties` fires every 100 ms during playback and keeps hitting a dead
+    /// server, so without a cooldown the restart would re-grab the bus name 10x/second.
+    const RESTART_COOLDOWN: Duration = Duration::from_secs(5);
+}
 
 pub struct MprisInterface {
     pub(crate) identity: String,
 }
 
+/// Mime types the backend can open via `open_uri`, reported as the MPRIS `SupportedMimeType`s
+/// property.
+///
+/// Audio mime types mirror the enabled `codec-*` features. Codec is only listed when its decoder is
+/// actually compiled in. Playlist types are always listed.
+fn supported_mime_types() -> Vec<String> {
+    let mut mime_types: Vec<&str> = Vec::new();
+
+    #[cfg(feature = "codec-mp3")]
+    mime_types.extend(["audio/mpeg", "audio/MPA", "audio/mpa-robust"]);
+    #[cfg(feature = "codec-mpa")]
+    mime_types.extend(["audio/MPA", "audio/mpa-robust"]);
+    #[cfg(feature = "codec-vorbis")]
+    mime_types.extend(["audio/ogg", "audio/vorbis", "audio/vorbis-config"]);
+    #[cfg(feature = "codec-opus")]
+    mime_types.extend(["audio/ogg", "audio/webm"]);
+    #[cfg(feature = "codec-flac")]
+    mime_types.extend(["audio/flac", "audio/x-flac"]);
+    #[cfg(feature = "codec-aac")]
+    mime_types.extend(["audio/aac", "audio/mp4"]);
+    #[cfg(feature = "codec-alac")]
+    mime_types.extend(["audio/mp4"]);
+    #[cfg(feature = "codec-wav")]
+    mime_types.extend(["audio/vnd.wave", "audio/wav", "audio/wave", "audio/x-wav"]);
+    #[cfg(feature = "codec-aiff")]
+    mime_types.extend(["audio/aiff", "audio/x-aiff"]);
+    #[cfg(feature = "codec-caf")]
+    mime_types.extend(["audio/x-caf"]);
+    #[cfg(feature = "codec-mkv")]
+    mime_types.extend(["audio/matroska", "audio/webm"]);
+
+    // `open_uri` reads M3U(M8) playlists directly, regardless of the codec features.
+    mime_types.extend(["audio/x-mpegurl", "application/vnd.apple.mpegurl"]);
+
+    mime_types.sort_unstable();
+    mime_types.dedup();
+    mime_types.into_iter().map(String::from).collect()
+}
+
 static SERVER: LazyLock<Arc<RwLock<Option<Server<MprisInterface>>>>> =
     LazyLock::new(|| Arc::new(RwLock::new(None)));
 
-/// Configuration needed to (re)create the MPRIS server.
-#[derive(Clone)]
-struct ServerConfig {
-    identity: String,
-    identifier: String,
-}
-
 static SERVER_CONFIG: LazyLock<Arc<Mutex<Option<ServerConfig>>>> =
     LazyLock::new(|| Arc::new(Mutex::new(None)));
-
-/// `update_properties` fires every 100 ms during playback and keeps hitting a dead
-/// server, so without a cooldown the restart would re-grab the bus name 10x/second.
-const RESTART_COOLDOWN: Duration = Duration::from_secs(5);
 
 static LAST_RESTART: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 
@@ -209,7 +253,7 @@ impl RootInterface for MprisInterface {
     }
 
     async fn supported_mime_types(&self) -> mpris_server::zbus::fdo::Result<Vec<String>> {
-        Ok(SUPPORTED_MIME_TYPES.to_vec())
+        Ok(supported_mime_types())
     }
 }
 
@@ -493,7 +537,7 @@ fn restart_server() {
     {
         let mut last_guard = LAST_RESTART.lock().unwrap();
         if let Some(last) = *last_guard
-            && now.duration_since(last) < RESTART_COOLDOWN
+            && now.duration_since(last) < MprisServer::RESTART_COOLDOWN
         {
             trace!("MPRIS server restart suppressed by cooldown");
             return;

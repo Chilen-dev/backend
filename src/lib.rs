@@ -1,4 +1,6 @@
+mod config;
 pub(crate) mod event_pipeline;
+pub mod indexer;
 pub mod music_lib;
 pub(crate) mod persistence;
 pub mod playback;
@@ -11,74 +13,43 @@ use std::{
     thread,
 };
 
-use icu::{
-    collator::{Collator, options::CollatorOptions},
-    locale::Locale,
-};
+use icu::collator::{Collator, options::CollatorOptions};
 use log::{error, info, warn};
-use serde::{Deserialize, Serialize};
 
-use crate::music_lib::{MusicLibrary, TrackId, covers, set_dirs, sorting::COLLATOR};
+use crate::{
+    event_pipeline::EventPipeline,
+    music_lib::{
+        MusicLibrary, TrackId,
+        covers::{self, CoverCache},
+        set_dirs,
+        sorting::COLLATOR,
+    },
+    playback::Player,
+};
 
 use crate::event_pipeline::EVENT_SENDER;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Config {
-    /// A friendly name to identify the media player to users (eg: “VLC media player”).
-    pub identity: String,
-    /// The bus name suffix to be used with MPRIS.
-    ///
-    /// The resulting bus name will be `org.mpris.MediaPlayer2.<bus_name_suffix>`, where
-    /// `<bus_name_suffix>` must be a unique identifier, such as one based on a UNIX process id.
-    /// For example, this could be:
-    ///
-    /// - `org.mpris.MediaPlayer2.vlc.instance7389`
-    ///
-    /// **Note:** According to the D-Bus specification, the unique identifier “must only contain
-    /// the ASCII characters \[A-Z\]\[a-z\]\[0-9\]_-” and “must not begin with a digit”.
-    #[cfg(feature = "mpris")]
-    pub identifier: String,
-    pub cache_dir: PathBuf,
-    // TODO: Support for multiple music library directories
-    pub music_dir: PathBuf,
-    pub data_dir: PathBuf,
-    pub locale: Locale,
-    pub playback: playback::Config,
-    pub library: music_lib::Config,
-    /// Runtime-editable cover configuration. See [`covers::Config`].
-    #[serde(default)]
-    pub covers: covers::Config,
+pub use config::*;
+
+pub enum InitError {
+    Covers(covers::InitError),
+    Playback(playback::InitError),
 }
 
-#[cfg(test)]
-pub(crate) fn testing_init_config() {
-    use std::num::NonZero;
+pub struct Backend {
+    paths: ResolvedPaths,
+    config: Arc<ConfigCells>,
 
-    use crate::music_lib::ValueSeparators;
+    library: RwLock<Option<MusicLibrary>>,
+    player: Player,
+    covers: CoverCache,
+    events: EventPipeline,
+}
 
-    *crate::CONFIG.write().unwrap() = Some(Arc::new(Config {
-        identity: "Chilen".to_string(),
-        #[cfg(feature = "mpris")]
-        identifier: "com.tpaau.Chilen".to_string(),
-        cache_dir: PathBuf::new(),
-        music_dir: PathBuf::new(),
-        data_dir: PathBuf::new(),
-        locale: "en-US".parse().unwrap(),
-        playback: playback::Config {
-            rewind_threshold: None,
-        },
-        library: crate::music_lib::Config {
-            value_separators: ValueSeparators::default(),
-            indexer: crate::music_lib::indexer::Config::default(),
-        },
-        covers: covers::Config {
-            format: covers::ImageFormat::Png,
-            filter: image::imageops::FilterType::Nearest,
-            thumbnail_resolution: NonZero::new(20).unwrap(),
-            resolution: covers::CoverResolution::Low,
-            max_extraction_threads: NonZero::new(1).unwrap(),
-        },
-    }))
+impl Backend {
+    pub fn new(config: Config) -> Result<Self, InitError> {
+        todo!()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,7 +260,7 @@ pub fn init(config: Config) -> Result<mpsc::Receiver<Event>, Error> {
             event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
             return;
         }
-        if let Err(e) = music_lib::load(config.library) {
+        if let Err(e) = music_lib::load(config.library, config.indexer) {
             error!("Could not load the music library: {e}");
             event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
             return;

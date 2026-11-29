@@ -3,10 +3,8 @@ use std::{path::PathBuf, sync::Arc};
 use rodio::Player;
 
 use crate::{
-    music_lib::{
-        MUSIC_DIR, MUSIC_LIBRARY, MusicLibrary,
-        indexer::{self},
-    },
+    indexer,
+    music_lib::{self, MUSIC_DIR, MUSIC_LIBRARY, MusicLibrary},
     playback::{PLAYER_HANDLE, PlayerState, PlayerVolume, state::PLAYER_STATE},
 };
 
@@ -33,7 +31,7 @@ pub(crate) fn setup_music_library() {
     path.canonicalize().expect("path should exist");
     *MUSIC_DIR.write().unwrap() = Some(path);
 
-    let tracks = indexer::index(crate::music_lib::Config::default())
+    let tracks = indexer::index(music_lib::Config::default(), indexer::Config::default())
         .expect("Couldn't index the audio asset directory");
 
     *MUSIC_LIBRARY.write().unwrap() = Some(MusicLibrary::new_testing(tracks));

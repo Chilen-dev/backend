@@ -27,6 +27,12 @@ use log::error;
 
 use crate::{Event, playback::state::Event as PlaybackEvent};
 
+pub(crate) struct EventPipeline {
+    sender: mpsc::Sender<Event>,
+    receiver: mpsc::Receiver<Event>,
+    queue: mpsc::Sender<Event>,
+}
+
 pub(super) static EVENT_SENDER: LazyLock<Arc<RwLock<Option<mpsc::Sender<Event>>>>> =
     LazyLock::new(|| Arc::new(RwLock::new(None)));
 

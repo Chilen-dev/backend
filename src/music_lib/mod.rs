@@ -1,5 +1,5 @@
+mod config;
 pub mod covers;
-pub mod indexer;
 pub mod sorting;
 
 mod state;
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CONFIG, Error};
 
+pub use config::*;
 pub use state::*;
 
 pub(crate) static DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -104,34 +105,22 @@ impl AsPlaylist for &Playlist {
 pub trait AsGenre {
     fn as_genre(&self) -> &Genre;
 }
+
 impl AsGenre for Arc<Genre> {
     fn as_genre(&self) -> &Genre {
         self
     }
 }
+
 impl AsGenre for &Arc<Genre> {
     fn as_genre(&self) -> &Genre {
         self
     }
 }
+
 impl AsGenre for &Genre {
     fn as_genre(&self) -> &Genre {
         self
-    }
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ValueSeparators {
-    pub artist: Vec<String>,
-    pub genre: Vec<String>,
-}
-
-impl ValueSeparators {
-    pub fn new(separators: Vec<String>) -> Self {
-        Self {
-            artist: separators.clone(),
-            genre: separators,
-        }
     }
 }
 
@@ -139,7 +128,6 @@ impl ValueSeparators {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
     pub value_separators: ValueSeparators,
-    pub indexer: indexer::Config,
 }
 
 fn init_dir(dir: &PathBuf) -> Result<(), Error> {
@@ -465,10 +453,10 @@ pub fn is_favorite(item: &LibraryItem) -> Result<bool, Error> {
 }
 
 pub fn reindex() -> Result<(), Error> {
-    let config = match CONFIG.read().unwrap().clone() {
-        Some(config) => config.library.clone(),
+    let (library_config, indexer_config) = match CONFIG.read().unwrap().clone() {
+        Some(config) => (config.library.clone(), config.indexer),
         None => return Err(Error::ConfigNotInitialized),
     };
 
-    state::load(config)
+    state::load(library_config, indexer_config)
 }

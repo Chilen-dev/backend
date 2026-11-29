@@ -14,11 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Serializer};
 
 use crate::{
-    Error, Event, event_pipeline,
-    music_lib::{
-        self, DATA_DIR,
-        indexer::{self},
-    },
+    Error, Event, event_pipeline, indexer,
+    music_lib::{self, DATA_DIR},
 };
 
 pub use library::*;
@@ -141,12 +138,15 @@ pub(crate) fn save_library() -> Result<(), Error> {
 
 // FIX: This function hangs if if the `MusicLibrary` struct changes (and can't be deserialized)
 /// Load the music library from the playlists file.
-pub(crate) fn load(config: music_lib::Config) -> Result<(), Error> {
+pub(crate) fn load(
+    library_config: music_lib::Config,
+    indexer_config: indexer::Config,
+) -> Result<(), Error> {
     trace!("Loading the music library");
 
     let time_start = SystemTime::now();
 
-    let tracks = match indexer::index(config.clone()) {
+    let tracks = match indexer::index(library_config, indexer_config) {
         Ok(tracks) => tracks,
         Err(e) => {
             event_pipeline::emit(Event::LibraryLoadFailed(e.to_string()));
