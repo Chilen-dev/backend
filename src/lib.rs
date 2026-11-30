@@ -68,6 +68,10 @@ impl Backend {
             events: EventPipeline::new(handle_event),
         })
     }
+
+    pub(crate) fn emit_event(&self, event: Event) {
+        self.events.emit(event);
+    }
 }
 
 // TODO: Sort this mess of a type
