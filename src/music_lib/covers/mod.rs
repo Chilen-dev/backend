@@ -29,8 +29,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::fs::File;
 use std::io::Cursor;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, RwLock, mpsc};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{
     fs::create_dir_all,
@@ -55,6 +56,7 @@ use crate::music_lib::covers::playlist::{
 use crate::music_lib::{
     CACHE_DIR, Playlist, Track, TrackId, find_playlist_by_name, find_track_by_id,
 };
+use crate::utils::init_dir;
 
 /// Event related to cover image extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -354,9 +356,12 @@ fn run_extraction_thread(task: Task) {
     }
 }
 
-pub enum InitError {}
+pub enum InitError {
+    DirectoryInitializationFailed(String),
+}
 
 pub(crate) struct CoverCache {
+    config: ConfigCells,
     track_cover_lookup_table: RwLock<HashMap<TrackId, CoverId>>,
     transient_errors: RwLock<HashMap<TaskKey, Instant>>,
     permanent_errors: RwLock<HashSet<TaskKey>>,
@@ -365,6 +370,15 @@ pub(crate) struct CoverCache {
     track_thumbnail_cache_dir: PathBuf,
     playlist_cover_cache_dir: PathBuf,
     playlist_thumbnail_cache_dir: PathBuf,
+}
+
+/// Resolves and creates a cover cache dir below the configured cache dir.
+fn get_cache_dir(mut dir: PathBuf, segments: &[&str]) -> Result<PathBuf, String> {
+    for segment in segments {
+        dir.push(segment);
+    }
+    init_dir(&dir, false)?;
+    Ok(dir)
 }
 
 impl CoverCache {
@@ -377,8 +391,31 @@ impl CoverCache {
     /// new ones. Already running tasks are untouched, only the queued ones are affected.
     const QUEUED_TASK_COUNT_CAP: usize = 32;
 
-    pub fn new(config: Config) -> Result<Self, InitError> {
-        todo!()
+    pub fn try_new(config: Config, cache_dir: PathBuf) -> Result<Self, InitError> {
+        let track_cover_cache_dir =
+            get_cache_dir(cache_dir.clone(), &["covers", "tracks", "hires"])
+                .map_err(InitError::DirectoryInitializationFailed)?;
+        let track_thumbnail_cache_dir =
+            get_cache_dir(cache_dir.clone(), &["thumbnails", "tracks", "hires"])
+                .map_err(InitError::DirectoryInitializationFailed)?;
+        let playlist_cover_cache_dir =
+            get_cache_dir(cache_dir.clone(), &["covers", "playlists", "hires"])
+                .map_err(InitError::DirectoryInitializationFailed)?;
+        let playlist_thumbnail_cache_dir =
+            get_cache_dir(cache_dir, &["thumbnails", "playlists", "hires"])
+                .map_err(InitError::DirectoryInitializationFailed)?;
+
+        Ok(Self {
+            config: config.into(),
+            track_cover_lookup_table: RwLock::new(HashMap::new()),
+            transient_errors: RwLock::new(HashMap::new()),
+            permanent_errors: RwLock::new(HashSet::new()),
+            task_dispatcher: run_dispatcher(),
+            track_cover_cache_dir,
+            track_thumbnail_cache_dir,
+            playlist_cover_cache_dir,
+            playlist_thumbnail_cache_dir,
+        })
     }
 }
 
@@ -402,110 +439,126 @@ static TRANSIENT_ERRORS: LazyLock<RwLock<HashMap<TaskKey, Instant>>> =
 static PERMANENT_ERRORS: LazyLock<RwLock<HashSet<TaskKey>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
-static TASK_DISPATCHER: LazyLock<mpsc::Sender<DispatcherEvent>> = LazyLock::new(|| {
-    use std::thread;
+fn dispatcher_loop(receiver: Receiver<DispatcherEvent>) {
+    let mut queued_tasks: VecDeque<Task> = VecDeque::new();
+    let mut running_tasks: HashMap<TaskKey, JoinHandle<()>> = HashMap::new();
 
+    while let Ok(event) = receiver.recv() {
+        match event {
+            DispatcherEvent::Task(task) => {
+                let key = task.key();
+                if PERMANENT_ERRORS.read().unwrap().contains(&key) {
+                    trace!("Rejecting task {key:?} - it has resulted in a permanent error before");
+                    continue;
+                }
+
+                if let Some(instant) = TRANSIENT_ERRORS.read().unwrap().get(&key) {
+                    let now = Instant::now();
+                    if now.duration_since(*instant) < CoverCache::TRANSIENT_ERROR_COOLDOWN {
+                        trace!(
+                            "Rejecting task {key:?} - it has resulted in a transient error, can be re-run later"
+                        );
+                        continue;
+                    }
+                }
+
+                if running_tasks.contains_key(&key)
+                    || queued_tasks.iter().any(|queued| queued.key() == key)
+                {
+                    trace!("Task {key:?} is already queued or running");
+                    continue;
+                }
+
+                queued_tasks.push_back(task);
+                if queued_tasks.len() > CoverCache::QUEUED_TASK_COUNT_CAP
+                    && let Some(evicted) = queued_tasks.pop_front()
+                {
+                    trace!("Evicting queued task {:?} to make room", evicted.key());
+                }
+            }
+            DispatcherEvent::Finished(key) => {
+                running_tasks.remove(&key);
+
+                if TRANSIENT_ERRORS.read().unwrap().contains_key(&key) {
+                    trace!(
+                        "Removing task {key:?} from the transient error table - the task has succeeded"
+                    );
+                    TRANSIENT_ERRORS.write().unwrap().remove(&key);
+                }
+            }
+            DispatcherEvent::TransientError { key, timestamp } => {
+                trace!(
+                    "Task {key:?} resulted in a transient error, can be retried in {:?}",
+                    CoverCache::TRANSIENT_ERROR_COOLDOWN
+                );
+                running_tasks.remove(&key);
+                TRANSIENT_ERRORS.write().unwrap().insert(key, timestamp);
+            }
+            DispatcherEvent::PermanentError(key) => {
+                trace!(
+                    "Task {key:?} resulted in a permanent error, will not be retried until the cache is purged"
+                );
+                running_tasks.remove(&key);
+                PERMANENT_ERRORS.write().unwrap().insert(key);
+            }
+            DispatcherEvent::CachePurgeRequested => {
+                trace!("Cache purge requested, waiting for all extraction threads to finish...");
+                for (_, handle) in running_tasks.drain() {
+                    let _ = handle.join();
+                }
+
+                // Consume the errors here before the purge
+                while let Ok(event) = receiver.try_recv() {
+                    match event {
+                        DispatcherEvent::Task(task) => queued_tasks.push_back(task),
+                        DispatcherEvent::CachePurgeRequested => {}
+                        DispatcherEvent::Finished(key)
+                        | DispatcherEvent::TransientError { key, .. }
+                        | DispatcherEvent::PermanentError(key) => {
+                            running_tasks.remove(&key);
+                        }
+                    }
+                }
+                trace!("All extraction threads have finished, proceeding with the purge");
+                purge_cache();
+            }
+        }
+
+        let max_tasks = config::max_extraction_threads();
+        while running_tasks.len() < max_tasks.get()
+            && let Some(task) = queued_tasks.pop_back()
+        {
+            let key = task.key();
+            match thread::Builder::new()
+                .name("cover_extraction".to_string())
+                .spawn(move || run_extraction_thread(task))
+            {
+                Ok(handle) => {
+                    running_tasks.insert(key, handle);
+                }
+                Err(e) => {
+                    error!("Couldn't spawn an extraction thread: {e}");
+                }
+            }
+        }
+    }
+
+    error!("Dispatch event sender dropped, aborting");
+}
+
+fn run_dispatcher() -> mpsc::Sender<DispatcherEvent> {
     let (sender, receiver) = mpsc::channel::<DispatcherEvent>();
 
     let _ = thread::Builder::new()
         .name("cover_extractor".to_string())
         .spawn(move || {
-            let mut queued_tasks: VecDeque<Task> = VecDeque::new();
-            let mut running_tasks: HashMap<TaskKey, JoinHandle<()>> = HashMap::new();
-
-            while let Ok(event) = receiver.recv() {
-                match event {
-                    DispatcherEvent::Task(task) => {
-                        let key = task.key();
-                        if PERMANENT_ERRORS.read().unwrap().contains(&key) {
-                            trace!("Rejecting task {key:?} - it has resulted in a permanent error before");
-                            continue;
-                        }
-
-                        if let Some(instant) = TRANSIENT_ERRORS.read().unwrap().get(&key) {
-                            let now = Instant::now();
-                            if now.duration_since(*instant) < CoverCache::TRANSIENT_ERROR_COOLDOWN {
-                                trace!("Rejecting task {key:?} - it has resulted in a transient error, can be re-run later");
-                                continue;
-                            }
-                        }
-
-                        if running_tasks.contains_key(&key)
-                            || queued_tasks.iter().any(|queued| queued.key() == key)
-                        {
-                            trace!("Task {key:?} is already queued or running");
-                            continue;
-                        }
-
-                        queued_tasks.push_back(task);
-                        if queued_tasks.len() > CoverCache::QUEUED_TASK_COUNT_CAP
-                            && let Some(evicted) = queued_tasks.pop_front()
-                        {
-                            trace!("Evicting queued task {:?} to make room", evicted.key());
-                        }                    }
-                    DispatcherEvent::Finished(key) => {
-                        running_tasks.remove(&key);
-
-                        if TRANSIENT_ERRORS.read().unwrap().contains_key(&key) {
-                            trace!("Removing task {key:?} from the transient error table - the task has succeeded");
-                            TRANSIENT_ERRORS.write().unwrap().remove(&key);
-                        }
-                    }
-                    DispatcherEvent::TransientError{key, timestamp} => {
-                        trace!("Task {key:?} resulted in a transient error, can be retried in {:?}", CoverCache::TRANSIENT_ERROR_COOLDOWN);
-                        running_tasks.remove(&key);
-                        TRANSIENT_ERRORS.write().unwrap().insert(key, timestamp);
-                    }
-                    DispatcherEvent::PermanentError(key) => {
-                        trace!("Task {key:?} resulted in a permanent error, will not be retried until the cache is purged");
-                        running_tasks.remove(&key);
-                        PERMANENT_ERRORS.write().unwrap().insert(key);
-                    }
-                    DispatcherEvent::CachePurgeRequested => {
-                        trace!("Cache purge requested, waiting for all extraction threads to finish...");
-                        for (_, handle) in running_tasks.drain() {
-                            let _ = handle.join();
-                        }
-
-                        // Consume the errors here before the purge
-                        while let Ok(event) = receiver.try_recv() {
-                            match event {
-                                DispatcherEvent::Task(task) => queued_tasks.push_back(task),
-                                DispatcherEvent::CachePurgeRequested => {}
-                                DispatcherEvent::Finished(key)
-                                | DispatcherEvent::TransientError { key, .. }
-                                | DispatcherEvent::PermanentError(key) => {
-                                    running_tasks.remove(&key);
-                                }
-                            }
-                        }
-                        trace!("All extraction threads have finished, proceeding with the purge");
-                        purge_cache();
-                    },
-                }
-
-                let max_tasks = config::max_extraction_threads();
-                while running_tasks.len() < max_tasks.get()
-                    && let Some(task) = queued_tasks.pop_back()
-                {
-                    let key = task.key();
-                    match thread::Builder::new()
-                        .name("cover_extraction".to_string())
-                        .spawn(move || run_extraction_thread(task))
-                    {
-                        Ok(handle) => {
-                            running_tasks.insert(key, handle);
-                        },
-                        Err(e) => {
-                            error!("Couldn't spawn an extraction thread: {e}");
-                        }
-                    }
-                }
-            }
+            dispatcher_loop(receiver);
         });
 
     sender
-});
+}
+
+static TASK_DISPATCHER: LazyLock<mpsc::Sender<DispatcherEvent>> = LazyLock::new(run_dispatcher);
 
 /// Reads the availability table once, splitting a playlist's tracks into the distinct covers
 /// among the extracted ones and the tracks still awaiting extraction.
@@ -799,35 +852,37 @@ pub(crate) fn fetch_cover(source: FetchSource) -> Option<CoverHandle> {
     }
 }
 
-/// Resolves and creates a cover cache dir below the configured cache dir.
-fn cache_dir(segments: &[&str]) -> Option<PathBuf> {
-    let Some(mut cache) = CACHE_DIR.read().unwrap().clone() else {
-        error!("The cache directory is not configured");
-        return None;
-    };
-    for segment in segments {
-        cache.push(segment);
-    }
-    if !cache.is_dir()
-        && let Err(e) = create_dir_all(&cache)
-    {
-        error!("Could not create directory at {cache:?}: {e}");
-        return None;
-    }
-    Some(cache)
-}
+pub(crate) static TRACK_COVER_CACHE_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    get_cache_dir(
+        CACHE_DIR.read().unwrap().clone().unwrap(),
+        &["covers", "tracks", "hires"],
+    )
+    .ok()
+});
 
-pub(crate) static TRACK_COVER_CACHE_DIR: LazyLock<Option<PathBuf>> =
-    LazyLock::new(|| cache_dir(&["covers", "tracks", "hires"]));
+pub(crate) static TRACK_THUMBNAIL_CACHE_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    get_cache_dir(
+        CACHE_DIR.read().unwrap().clone().unwrap(),
+        &["covers", "tracks", "thumbnails"],
+    )
+    .ok()
+});
 
-pub(crate) static TRACK_THUMBNAIL_CACHE_DIR: LazyLock<Option<PathBuf>> =
-    LazyLock::new(|| cache_dir(&["covers", "tracks", "thumbnails"]));
+pub(crate) static PLAYLIST_COVER_CACHE_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    get_cache_dir(
+        CACHE_DIR.read().unwrap().clone().unwrap(),
+        &["covers", "playlists", "hires"],
+    )
+    .ok()
+});
 
-pub(crate) static PLAYLIST_COVER_CACHE_DIR: LazyLock<Option<PathBuf>> =
-    LazyLock::new(|| cache_dir(&["covers", "playlists", "hires"]));
-
-pub(crate) static PLAYLIST_THUMBNAIL_CACHE_DIR: LazyLock<Option<PathBuf>> =
-    LazyLock::new(|| cache_dir(&["covers", "playlists", "thumbnails"]));
+pub(crate) static PLAYLIST_THUMBNAIL_CACHE_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    get_cache_dir(
+        CACHE_DIR.read().unwrap().clone().unwrap(),
+        &["covers", "playlists", "thumbnails"],
+    )
+    .ok()
+});
 
 const FRONT_COVER_PRIORITY: [PictureType; 21] = [
     PictureType::CoverFront,

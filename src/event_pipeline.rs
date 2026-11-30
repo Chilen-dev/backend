@@ -21,60 +21,95 @@
 //! order-sensitive transitions keep their sequence as long as producers emit in the documented
 //! order.
 
-use std::sync::{Arc, LazyLock, RwLock, mpsc};
+use std::{
+    sync::{
+        Arc, LazyLock, RwLock,
+        mpsc::{self, Receiver},
+    },
+    thread,
+};
 
 use log::error;
 
-use crate::{Event, playback::state::Event as PlaybackEvent};
+use crate::{
+    music_lib::{self, MusicLibrary, covers},
+    playback::{self, state::Event as PlaybackEvent},
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Raise,
+    Quit,
+    SetFullscreen(bool),
+    Playback(playback::Event),
+    LoadProgressChanged(music_lib::Progress),
+    LibraryLoadFailed(String),
+    LibraryChanged(Box<MusicLibrary>),
+    Covers(covers::Event),
+}
 
 pub(crate) struct EventPipeline {
-    sender: mpsc::Sender<Event>,
-    receiver: mpsc::Receiver<Event>,
-    queue: mpsc::Sender<Event>,
+    dispatch: mpsc::Sender<Event>,
+}
+
+impl EventPipeline {
+    pub fn new(handle_event: impl Fn(Event) + Send + 'static) -> Self {
+        Self {
+            dispatch: run_dispatch(Box::new(handle_event)),
+        }
+    }
 }
 
 pub(super) static EVENT_SENDER: LazyLock<Arc<RwLock<Option<mpsc::Sender<Event>>>>> =
     LazyLock::new(|| Arc::new(RwLock::new(None)));
 
-/// Internal queue feeding the pipeline worker.
-#[cfg(not(test))]
-static EVENT_QUEUE: LazyLock<mpsc::Sender<Event>> = LazyLock::new(|| {
-    use std::thread;
+fn tmp_send_event(event: Event) {
+    let _ = EVENT_SENDER.read().unwrap().clone().unwrap().send(event);
+}
 
+fn dispatch_loop(receiver: Receiver<Event>, handle_event: impl Fn(Event) + Send + 'static) {
+    loop {
+        // Block for the first event of the batch, then drain everything queued right now:
+        // the batch is the coalescing window.
+        let Ok(first) = receiver.recv() else {
+            return;
+        };
+        let mut batch = vec![first];
+        while let Ok(event) = receiver.try_recv() {
+            batch.push(event);
+        }
+
+        for event in coalesce(batch) {
+            handle_event(event)
+        }
+    }
+}
+
+fn run_dispatch(handle_event: impl Fn(Event) + Send + 'static) -> mpsc::Sender<Event> {
     let (sender, receiver) = mpsc::channel::<Event>();
 
     let _ = thread::Builder::new()
         .name("event_pipeline".to_string())
-        .spawn(move || {
-            loop {
-                // Block for the first event of the batch, then drain everything queued right now:
-                // the batch is the coalescing window.
-                let Ok(first) = receiver.recv() else {
-                    return;
-                };
-                let mut batch = vec![first];
-                while let Ok(event) = receiver.try_recv() {
-                    batch.push(event);
-                }
-
-                let sender = match EVENT_SENDER.read().unwrap().as_ref() {
-                    Some(sender) => sender.clone(),
-                    // No frontend attached yet: the batch is dropped, same as sends into an
-                    // unset sender today.
-                    None => continue,
-                };
-
-                for event in coalesce(batch) {
-                    if let Err(e) = sender.send(event) {
-                        error!("Could not forward the event: {e}");
-                        break;
-                    }
-                }
-            }
-        });
+        .spawn(move || dispatch_loop(receiver, handle_event));
 
     sender
-});
+}
+
+#[cfg(not(test))]
+fn tmp_handle_event(event: Event) {
+    let _ = EVENT_SENDER
+        .read()
+        .unwrap()
+        .clone()
+        .unwrap()
+        .clone()
+        .send(event);
+}
+
+/// Internal queue feeding the pipeline worker.
+#[cfg(not(test))]
+static EVENT_QUEUE: LazyLock<mpsc::Sender<Event>> =
+    LazyLock::new(|| run_dispatch(Box::new(tmp_handle_event)));
 
 /// Enqueues an event for the frontend; never blocks and never drops on a busy consumer.
 ///

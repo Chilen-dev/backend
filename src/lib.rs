@@ -6,6 +6,7 @@ pub(crate) mod persistence;
 pub mod playback;
 #[cfg(test)]
 mod tests;
+pub(crate) mod utils;
 
 use std::{
     path::PathBuf,
@@ -30,15 +31,19 @@ use crate::{
 use crate::event_pipeline::EVENT_SENDER;
 
 pub use config::*;
+pub use event_pipeline::Event;
 
 pub enum InitError {
+    LibrarySourceUnreadable(String),
+    DataDirUnreadable(String),
+    CacheDirUnreadable(String),
     Covers(covers::InitError),
     Playback(playback::InitError),
 }
 
 pub struct Backend {
-    paths: ResolvedPaths,
-    config: Arc<ConfigCells>,
+    resolved_paths: ResolvedPaths,
+    config: ConfigCells,
 
     library: RwLock<Option<MusicLibrary>>,
     player: Player,
@@ -47,21 +52,22 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn new(config: Config) -> Result<Self, InitError> {
-        todo!()
-    }
-}
+    pub fn new(
+        config: Config,
+        handle_event: impl Fn(Event) + Send + 'static,
+    ) -> Result<Self, InitError> {
+        let paths = ResolvedPaths::try_new(config.cache_dir.clone(), config.data_dir.clone())?;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Event {
-    Raise,
-    Quit,
-    SetFullscreen(bool),
-    Playback(playback::Event),
-    LoadProgressChanged(music_lib::Progress),
-    LibraryLoadFailed(String),
-    LibraryChanged(Box<MusicLibrary>),
-    Covers(covers::Event),
+        Ok(Self {
+            resolved_paths: paths.clone(),
+            config: ConfigCells::try_new(config.clone())?,
+            library: RwLock::new(None),
+            player: Player::try_new(config.playback, paths).map_err(InitError::Playback)?,
+            covers: CoverCache::try_new(config.covers, config.cache_dir)
+                .map_err(InitError::Covers)?,
+            events: EventPipeline::new(handle_event),
+        })
+    }
 }
 
 // TODO: Sort this mess of a type

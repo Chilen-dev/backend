@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::{
-    Error, event_pipeline,
+    Error, ResolvedPaths, event_pipeline,
     music_lib::{Track, tracks_from_m3u8, tracks_from_paths},
     playback::state::{
         PLAYER_STATE,
@@ -154,6 +154,8 @@ pub enum InitError {}
 
 pub(crate) struct Player {
     player_handle: RwLock<rodio::Player>,
+    state: PlaybackState,
+    config: ConfigCells,
 }
 
 impl Player {
@@ -168,6 +170,9 @@ impl Player {
     /// seeking forward.
     const SEEK_ROUND_THRESHOLD: Duration = Duration::from_secs(1);
 
+    pub fn try_new(config: Config, paths: ResolvedPaths) -> Result<Self, InitError> {
+        todo!()
+    }
 }
 
 #[cfg(not(test))]

@@ -1,12 +1,16 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::RwLock};
 
-use icu::{collator::Collator, locale::Locale};
+use icu::{
+    collator::{Collator, options::CollatorOptions},
+    locale::Locale,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    indexer,
+    InitError, indexer,
     music_lib::{self, covers},
     playback,
+    utils::init_dir,
 };
 
 /// Backend configuration passed to [`Backend::new`](crate::Backend::new).
@@ -64,23 +68,51 @@ pub(crate) fn testing_init_config() {
             format: covers::ImageFormat::Png,
             filter: image::imageops::FilterType::Nearest,
             thumbnail_resolution: NonZero::new(20).unwrap(),
-            resolution: covers::CoverResolution::Low,
+            cover_resolution: covers::CoverResolution::Low,
             max_extraction_threads: NonZero::new(1).unwrap(),
         },
     }))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ResolvedPaths {
-    pub cache_dir: PathBuf,
-    pub music_dir: PathBuf,
-    pub data_dir: PathBuf,
+    cache_dir: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl ResolvedPaths {
+    pub fn try_new(cache_dir: PathBuf, data_dir: PathBuf) -> Result<Self, InitError> {
+        init_dir(&cache_dir, false).map_err(InitError::CacheDirUnreadable)?;
+        init_dir(&data_dir, false).map_err(InitError::DataDirUnreadable)?;
+
+        Ok(Self {
+            cache_dir,
+            data_dir,
+        })
+    }
 }
 
 /// Runtime-editable config properties.
-pub(crate) struct ConfigCells {
-    pub collator: Option<Collator>,
-    pub playback: playback::ConfigCells,
+pub struct ConfigCells {
+    collator: Option<Collator>,
+    music_dir: RwLock<PathBuf>,
     pub library: music_lib::ConfigCells,
     pub indexer: indexer::ConfigCells,
-    pub covers: covers::ConfigCells,
+}
+
+impl ConfigCells {
+    pub fn try_new(config: Config) -> Result<Self, InitError> {
+        init_dir(&config.music_dir, true).map_err(InitError::LibrarySourceUnreadable)?;
+
+        let collator = Collator::try_new(config.locale.clone().into(), CollatorOptions::default())
+            .map(|c| c.static_to_owned())
+            .ok();
+
+        Ok(Self {
+            collator,
+            music_dir: config.music_dir.into(),
+            library: config.library.into(),
+            indexer: config.indexer.into(),
+        })
+    }
 }

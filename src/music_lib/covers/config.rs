@@ -83,7 +83,7 @@ pub struct Config {
     pub format: ImageFormat,
     pub filter: CoverFilter,
     pub thumbnail_resolution: NonZero<u32>,
-    pub resolution: CoverResolution,
+    pub cover_resolution: CoverResolution,
     pub max_extraction_threads: NonZero<usize>,
 }
 
@@ -93,18 +93,76 @@ impl Default for Config {
             format: ImageFormat::Png,
             filter: CoverFilter::Triangle,
             thumbnail_resolution: NonZero::new(40).unwrap(),
-            resolution: CoverResolution::default(),
+            cover_resolution: CoverResolution::default(),
             max_extraction_threads: available_parallelism().unwrap_or(NonZero::new(1).unwrap()),
         }
     }
 }
 
-pub(crate) struct ConfigCells {
+pub struct ConfigCells {
     format: RwLock<ImageFormat>,
     filter: RwLock<CoverFilter>,
     thumbnail_resolution: RwLock<NonZero<u32>>,
-    resolution: RwLock<CoverResolution>,
+    cover_resolution: RwLock<CoverResolution>,
     max_extraction_threads: RwLock<NonZero<usize>>,
+}
+
+impl From<Config> for ConfigCells {
+    fn from(value: Config) -> Self {
+        Self {
+            format: value.format.into(),
+            filter: value.filter.into(),
+            thumbnail_resolution: value.thumbnail_resolution.into(),
+            cover_resolution: value.cover_resolution.into(),
+            max_extraction_threads: value
+                .max_extraction_threads
+                .min(available_parallelism().unwrap_or(NonZero::new(1).unwrap()))
+                .into(),
+        }
+    }
+}
+
+impl ConfigCells {
+    pub fn format(&self) -> ImageFormat {
+        *self.format.read().unwrap()
+    }
+
+    pub fn set_format(&self, format: ImageFormat) {
+        *self.format.write().unwrap() = format;
+    }
+
+    pub fn filter(&self) -> CoverFilter {
+        *self.filter.read().unwrap()
+    }
+
+    pub fn set_filter(&self, filter: CoverFilter) {
+        *self.filter.write().unwrap() = filter;
+    }
+
+    pub fn thumbnail_resolution(&self) -> NonZero<u32> {
+        *self.thumbnail_resolution.read().unwrap()
+    }
+
+    pub fn set_thumbnail_resolution(&self, resolution: NonZero<u32>) {
+        *self.thumbnail_resolution.write().unwrap() = resolution;
+    }
+
+    pub fn cover_resolution(&self) -> CoverResolution {
+        *self.cover_resolution.read().unwrap()
+    }
+
+    pub fn set_cover_resolution(&self, resolution: CoverResolution) {
+        *self.cover_resolution.write().unwrap() = resolution;
+    }
+
+    pub fn max_extraction_threads(&self) -> NonZero<usize> {
+        *self.max_extraction_threads.read().unwrap()
+    }
+
+    pub fn set_max_extraction_threads(&self, threads: NonZero<usize>) {
+        *self.max_extraction_threads.write().unwrap() =
+            threads.min(available_parallelism().unwrap_or(NonZero::new(1).unwrap()));
+    }
 }
 
 /// Seeds every property from the config handed to `init`. Individual editable properties may
@@ -185,6 +243,6 @@ pub(crate) fn apply_config(config: Config) {
     *COVER_FORMAT.write().unwrap() = Some(config.format);
     *COVER_FILTER.write().unwrap() = Some(config.filter);
     *THUMBNAIL_RESOLUTION.write().unwrap() = Some(config.thumbnail_resolution);
-    *COVER_RESOLUTION.write().unwrap() = Some(config.resolution);
+    *COVER_RESOLUTION.write().unwrap() = Some(config.cover_resolution);
     *MAX_EXTRACTION_THREADS.write().unwrap() = Some(config.max_extraction_threads);
 }

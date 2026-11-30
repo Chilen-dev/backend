@@ -15,7 +15,6 @@ use std::{
 
 use log::{error, trace, warn};
 use m3u8_rs::{MediaPlaylist, MediaSegment};
-use serde::{Deserialize, Serialize};
 
 use crate::{CONFIG, Error};
 
@@ -122,12 +121,6 @@ impl AsGenre for &Genre {
     fn as_genre(&self) -> &Genre {
         self
     }
-}
-
-#[cfg_attr(test, derive(Default))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Config {
-    pub value_separators: ValueSeparators,
 }
 
 fn init_dir(dir: &PathBuf) -> Result<(), Error> {

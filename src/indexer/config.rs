@@ -36,3 +36,21 @@ pub struct Config {
 pub struct ConfigCells {
     indexing_intensity: RwLock<IndexingIntensity>,
 }
+
+impl From<Config> for ConfigCells {
+    fn from(value: Config) -> Self {
+        Self {
+            indexing_intensity: value.indexing_intensity.into(),
+        }
+    }
+}
+
+impl ConfigCells {
+    pub fn indexing_intensity(&self) -> IndexingIntensity {
+        *self.indexing_intensity.read().unwrap()
+    }
+
+    pub fn set_indexing_intensity(&self, intensity: IndexingIntensity) {
+        *self.indexing_intensity.write().unwrap() = intensity;
+    }
+}

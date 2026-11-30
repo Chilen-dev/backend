@@ -34,6 +34,7 @@ pub struct MprisServer {
     interface: Option<Server<MprisInterface>>,
     config: ServerConfig,
     last_restart: Option<Instant>,
+    restart_cooldown: Duration,
 }
 
 impl MprisServer {
