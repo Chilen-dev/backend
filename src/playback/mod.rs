@@ -7,7 +7,7 @@ pub(crate) mod state;
 mod tests;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread,
     time::Duration,
@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 #[cfg(feature = "mpris")]
-use crate::playback::mpris::{MprisConnection, MprisDispatch};
-#[cfg(feature = "mpris")]
 use crate::music_lib::covers::CoverCache;
+#[cfg(feature = "mpris")]
+use crate::playback::mpris::{MprisConnection, MprisDispatch};
 use crate::{
-    Error, Event, ResolvedPaths,
+    Event, InitError, ResolvedPaths,
     event_pipeline::EventPipeline,
     music_lib::{Library, Track, tracks_from_m3u8},
     playback::state::persistence::{
@@ -32,7 +32,82 @@ use crate::{
 
 pub use config::*;
 pub use queue::*;
-pub use state::PlayerState;
+pub(crate) use state::PlayerState;
+
+const MIN_SEEK_DELTA: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Error {
+    NoTrackAtIndex(usize),
+    SourceError(String),
+    PlayerPlaying,
+    PlayerPaused,
+    PlayerStopped,
+    QueueEmpty,
+    PathInaccessible(PathBuf),
+    DirectoryWithNoTracks(PathBuf),
+    /// The music library is not initialized.
+    ///
+    /// All lookup errors originating from the [`Library`](crate::music_library::Library) are
+    /// assumed to be a result of an uninitialized library.
+    LibraryNotInitialized,
+    EmptyM3UPlaylist,
+    UnknownTrackPath(PathBuf),
+    CannotGoNext,
+    CannotGoPrevious,
+    SeekNotSupported,
+    InvalidDuration,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NoTrackAtIndex(_) => todo!(),
+            Error::SourceError(e) => write!(f, "Could not open the audio source: {e}"),
+            Error::PlayerPlaying => todo!(),
+            Error::PlayerPaused => todo!(),
+            Error::PlayerStopped => todo!(),
+            Error::QueueEmpty => todo!(),
+            Error::PathInaccessible(path) => {
+                write!(f, "The path {path:?} is inaccessible or does not exist")
+            }
+            Error::DirectoryWithNoTracks(dir) => {
+                write!(
+                    f,
+                    "The directory {dir:?} did not contain any indexable audio files"
+                )
+            }
+            Error::LibraryNotInitialized => write!(f, "The music library is not initialized"),
+            Error::EmptyM3UPlaylist => write!(
+                f,
+                "The playlist did not contain any tracks registered in the music library"
+            ),
+            Error::UnknownTrackPath(path) => {
+                write!(f, "No track found for path {path:?} in the library")
+            }
+            Error::CannotGoNext => todo!(),
+            Error::CannotGoPrevious => todo!(),
+            Error::SeekNotSupported => todo!(),
+            Error::InvalidDuration => {
+                write!(f, "The duration has to be greater than {MIN_SEEK_DELTA:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn handle_source_error(
+    error: String,
+    player: &rodio::Player,
+    mut state: RwLockWriteGuard<'_, PlayerState>,
+) -> Error {
+    let error = Error::SourceError(error.to_string());
+    error!("{error}");
+    player.stop();
+    state.set_playback_state(PlaybackState::Stopped);
+    error
+}
 
 /// Playback state of the player.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -152,12 +227,6 @@ impl PlayerVolume {
     }
 }
 
-#[derive(Debug)]
-pub enum InitError {
-    SinkOpenFailed(String),
-    PlaybackLoopFailed(String),
-}
-
 pub struct Player {
     player_handle: Arc<rodio::Player>,
     library: Arc<Library>,
@@ -169,6 +238,13 @@ pub struct Player {
     paths: ResolvedPaths,
     #[cfg(feature = "mpris")]
     mpris_dispatch: MprisDispatch,
+}
+
+// Identity-only: the player owns threads, sinks and locks — print the type, not the guts.
+impl std::fmt::Debug for Player {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Player").finish_non_exhaustive()
+    }
 }
 
 impl Player {
@@ -220,8 +296,7 @@ impl Player {
     pub(crate) fn try_new(
         config: Config,
         library: Arc<Library>,
-        #[cfg(feature = "mpris")]
-        cover_cache: Arc<CoverCache>,
+        #[cfg(feature = "mpris")] cover_cache: Arc<CoverCache>,
         events: EventPipeline,
         paths: ResolvedPaths,
         #[cfg(feature = "mpris")] mpris_connection: &MprisConnection,
@@ -354,12 +429,7 @@ impl Player {
                     player.play();
                     state.set_playback_state(PlaybackState::Playing);
                 }
-                Err(e) => {
-                    error!("Could not open audio source: {e}");
-                    player.stop();
-                    state.set_playback_state(PlaybackState::Stopped);
-                    return Err(Error::SourceError);
-                }
+                Err(e) => return Err(handle_source_error(e, player, state)),
             }
             background_save_state(state.clone(), self.paths.cache_dir.clone());
             Ok(())
@@ -374,12 +444,7 @@ impl Player {
                             player.append(source);
                             state.set_playback_state(PlaybackState::Playing);
                         }
-                        Err(e) => {
-                            error!("Could not open audio source: {e}");
-                            player.stop();
-                            state.set_playback_state(PlaybackState::Stopped);
-                            return Err(Error::SourceError);
-                        }
+                        Err(e) => return Err(handle_source_error(e, player, state)),
                     }
                     background_save_state(state.clone(), self.paths.cache_dir.clone());
                     Ok(())
@@ -448,8 +513,7 @@ impl Player {
         }
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn playback_state(&self) -> PlaybackState {
+    pub fn playback_state(&self) -> PlaybackState {
         self.player_state_ref().playback_state
     }
 
@@ -461,64 +525,107 @@ impl Player {
             .map(|track| mpris::get_meta(&self.cover_cache, track, state.position))
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn loop_state(&self) -> LoopState {
+    pub fn loop_state(&self) -> LoopState {
         self.player_state_ref().loop_state
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn shuffle_state(&self) -> ShuffleState {
+    pub fn shuffle_state(&self) -> ShuffleState {
         self.player_state_ref().shuffle_state
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn position(&self) -> Duration {
+    /// The playback position within the current track.
+    pub fn position(&self) -> Duration {
         self.player_state_ref().player_position
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn volume(&self) -> PlayerVolume {
+    /// The sink's volume.
+    pub fn volume(&self) -> PlayerVolume {
         PlayerVolume::new(self.player_handle().volume())
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn can_play(&self) -> bool {
+    pub fn can_play(&self) -> bool {
         self.player_state_ref().can_play()
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn can_pause(&self) -> bool {
-        self.player_state_ref().playback_state == PlaybackState::Playing
+    pub fn can_pause(&self) -> bool {
+        self.player_state_ref().can_pause()
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn can_go_next(&self) -> bool {
+    pub fn can_go_next(&self) -> bool {
         self.player_state_ref().can_go_next()
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn can_go_previous(&self) -> bool {
+    pub fn can_go_previous(&self) -> bool {
         self.player_state_ref().can_go_previous()
     }
 
-    #[cfg(feature = "mpris")]
-    pub(crate) fn can_seek(&self) -> bool {
+    pub fn can_seek(&self) -> bool {
         self.player_state_ref().can_seek()
+    }
+
+    /// The index of the current track within the queue.
+    pub fn queue_position(&self) -> usize {
+        self.player_state_ref().position
+    }
+
+    /// A clone of the current queue's tracks.
+    pub fn tracks(&self) -> Vec<Arc<Track>> {
+        self.player_state_ref().tracks.clone()
+    }
+
+    /// The shuffled play order, parallel to [`Player::tracks`] when shuffle is on.
+    pub fn shuffled_indices(&self) -> Vec<usize> {
+        self.player_state_ref().shuffled_track_indices.clone()
+    }
+
+    /// Where the current queue came from.
+    pub fn queue_source(&self) -> QueueSource {
+        self.player_state_ref().queue_source.clone()
+    }
+
+    /// Whether the queue holds no tracks.
+    pub fn queue_empty(&self) -> bool {
+        self.player_state_ref().queue_empty()
+    }
+
+    /// The current track, shuffle-aware.
+    pub fn current(&self) -> Option<Arc<Track>> {
+        self.player_state_ref().current().cloned()
+    }
+
+    /// Whether playback is stopped.
+    pub fn stopped(&self) -> bool {
+        self.player_state_ref().stopped()
+    }
+
+    /// Whether the sink is paused.
+    pub fn is_paused(&self) -> bool {
+        self.player_state_ref().is_paused()
+    }
+
+    /// Whether toggling playback would start it (i.e. it isn't playing now).
+    pub fn can_toggle_playing(&self) -> bool {
+        self.player_state_ref().can_toggle_playing()
+    }
+
+    /// Maps a queue index to the backing track index under the current shuffle order.
+    pub fn real_track_index(&self, index: usize) -> Option<usize> {
+        self.player_state_ref().real_track_index(index)
     }
 
     // TEST: Add tests for this
     /// Opens a URI that can either be a track, a directory with tracks, or an M3U8 playlist file.
-    pub fn open_uri(&self, uri: PathBuf) -> Result<(), Error> {
+    pub fn open_uri(&self, uri: &Path) -> Result<(), Error> {
         trace!("Opening URI {uri:?}");
         match uri.try_exists() {
             Ok(exists) => {
                 if !exists {
-                    return Err(Error::PathDoesNotExist);
+                    return Err(Error::PathInaccessible(uri.to_path_buf()));
                 }
             }
             Err(e) => {
                 error!("Could not check if the URI {uri:?} exists: {e}");
-                return Err(Error::PathInaccessible(uri));
+                return Err(Error::PathInaccessible(uri.to_path_buf()));
             }
         }
         if uri.is_dir() {
@@ -547,31 +654,77 @@ impl Player {
                     }
                 };
             }
-            let tracks = self.library.tracks_from_paths(&files, true)?;
-            if tracks.is_empty() {
-                Err(Error::DirectoryWithNoTracks)
-            } else {
-                self.set_queue(Queue::Custom { label, tracks })
+
+            let result = self
+                .library
+                .tracks_from_paths(&files.iter().map(|p| p.as_path()).collect::<Vec<_>>());
+            match result {
+                Ok(result) => {
+                    if result.matched.is_empty() {
+                        let e = Error::DirectoryWithNoTracks(uri.to_path_buf());
+                        error!("{e}");
+                        Err(e)
+                    } else {
+                        self.set_queue(Queue::Custom {
+                            label,
+                            tracks: result.matched,
+                        })
+                    }
+                }
+                Err(e) => {
+                    error!("Could not lookup tracks by paths: {e}");
+                    Err(Error::LibraryNotInitialized)
+                }
             }
         } else {
             trace!(
                 "The provided URI {uri:?} is a file, so we're either opening an audio file or a playlist"
             );
-            if let Ok(paths) = tracks_from_m3u8(&uri) {
+            if let Ok(paths) = tracks_from_m3u8(uri) {
                 trace!("Loaded M3U8 playlist {uri:?}");
-                let tracks = self.library.tracks_from_paths(&paths, true)?;
-                return self.set_queue(Queue::Custom {
-                    label: uri.to_string_lossy().to_string(),
-                    tracks,
-                });
+                let result = self
+                    .library
+                    .tracks_from_paths(&paths.iter().map(|p| p.as_path()).collect::<Vec<_>>());
+                return match result {
+                    Ok(result) => {
+                        if result.matched.is_empty() {
+                            self.set_queue(Queue::Custom {
+                                label: uri.to_string_lossy().to_string(),
+                                tracks: result.matched,
+                            })
+                        } else {
+                            error!("The playlist {uri:?} has no tracks");
+                            Err(Error::EmptyM3UPlaylist)
+                        }
+                    }
+                    Err(e) => {
+                        error!("Could not lookup tracks by paths: {e}");
+                        Err(Error::LibraryNotInitialized)
+                    }
+                };
             } else {
                 trace!("The file does not appear to be an M3U8 playlist");
             }
             let label = uri.to_string_lossy().to_string();
-            let track = self.library.tracks_from_paths(&[uri], false)?;
+
+            let track = match self.library.track_from_path(uri) {
+                Ok(track) => {
+                    if let Some(track) = track {
+                        track
+                    } else {
+                        let e = Error::UnknownTrackPath(uri.to_path_buf());
+                        error!("Couldn't open URI: {e}");
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    error!("Could not lookup track by path: {e}");
+                    return Err(Error::LibraryNotInitialized);
+                }
+            };
             self.set_queue(Queue::Custom {
                 label,
-                tracks: track,
+                tracks: vec![track],
             })
         }
     }
@@ -606,12 +759,7 @@ impl Player {
                     player.play();
                     state.set_playback_state(PlaybackState::Playing);
                 }
-                Err(e) => {
-                    error!("Could not open audio source: {e}");
-                    state.set_playback_state(PlaybackState::Stopped);
-                    player.stop();
-                    return Err(Error::SourceError);
-                }
+                Err(e) => return Err(handle_source_error(e, player, state)),
             }
         }
         background_save_state(state.clone(), self.paths.cache_dir.clone());
@@ -639,12 +787,7 @@ impl Player {
                     player.append(source);
                     player.pause();
                 }
-                Err(e) => {
-                    error!("Could not open audio source: {e}");
-                    player.stop();
-                    state.set_playback_state(PlaybackState::Stopped);
-                    return Err(Error::SourceError);
-                }
+                Err(e) => return Err(handle_source_error(e, player, state)),
             }
         }
         background_save_state(state.clone(), self.paths.cache_dir.clone());
@@ -676,12 +819,7 @@ impl Player {
                             player.append(source);
                             player.play();
                         }
-                        Err(e) => {
-                            error!("Could not open audio source: {e}");
-                            player.stop();
-                            state.set_playback_state(PlaybackState::Stopped);
-                            return Err(Error::SourceError);
-                        }
+                        Err(e) => return Err(handle_source_error(e, player, state)),
                     }
                 } else {
                     player.stop();
@@ -714,12 +852,7 @@ impl Player {
                     player.append(source);
                     player.play();
                 }
-                Err(e) => {
-                    error!("Could not open audio source: {e}");
-                    state.set_playback_state(PlaybackState::Stopped);
-                    player.stop();
-                    return Err(Error::SourceError);
-                }
+                Err(e) => return Err(handle_source_error(e, player, state)),
             }
             background_save_state(state.clone(), self.paths.cache_dir.clone());
             Ok(())
@@ -754,12 +887,7 @@ impl Player {
                     player.append(source);
                     player.play();
                 }
-                Err(e) => {
-                    error!("Could not open audio source: {e}");
-                    player.stop();
-                    state.set_playback_state(PlaybackState::Stopped);
-                    return Err(Error::SourceError);
-                }
+                Err(e) => return Err(handle_source_error(e, player, state)),
             };
             background_save_state(state.clone(), self.paths.cache_dir.clone());
             Ok(())
@@ -845,7 +973,7 @@ impl Player {
                 SignedDuration::Positive(dur) => dur,
                 SignedDuration::Negative(dur) => dur,
             };
-            if dur == Duration::ZERO {
+            if dur < MIN_SEEK_DELTA {
                 info!("Refusing to seek by 0s");
                 return Err(Error::InvalidDuration);
             }

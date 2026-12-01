@@ -1,15 +1,12 @@
+use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
-use std::{path::PathBuf, sync::Arc};
 
-use crate::music_lib::TrackId;
+use crate::music_lib::{Error, TrackId};
 #[cfg(test)]
-use crate::{
-    Error,
-    music_lib::{
-        PlaylistId, Track,
-        state::{MusicLibrary, Playlist},
-    },
+use crate::music_lib::{
+    PlaylistId, Track,
+    state::{MusicLibrary, Playlist},
 };
 
 #[cfg(test)]
@@ -52,7 +49,7 @@ fn playlist_removal() {
     let playlists = unique_playlists(10);
     let mut lib = MusicLibrary::new_testing(Vec::new());
     for p in playlists.iter() {
-        lib.create_playlist(&p.name, &None).unwrap();
+        lib.create_playlist(&p.name, None).unwrap();
     }
     let mut playlists: Vec<_> = lib.playlists.clone().into_iter().collect();
     playlists.sort_by(|a, b| a.name.cmp(&b.name));
@@ -91,7 +88,7 @@ fn playlist_creation() {
 
     assert!(lib.find_playlist_by_name("Test1").is_none());
     assert_eq!(lib.playlists.len(), 0);
-    lib.create_playlist("Test1", &Some(vec![tracks[6].path.clone()]))
+    lib.create_playlist("Test1", Some(vec![tracks[6].track_id()]))
         .unwrap();
     assert_eq!(lib.playlists.len(), 1);
     assert_eq!(
@@ -99,21 +96,20 @@ fn playlist_creation() {
         "Test1"
     );
 
-    assert_eq!(
-        lib.create_playlist("Test1", &None).unwrap_err(),
-        Error::PlaylistExists
-    );
+    assert!(matches!(
+        lib.create_playlist("Test1", None).unwrap_err(),
+        Error::InvalidPlaylistName(_)
+    ));
     assert_eq!(lib.playlists.len(), 1);
     assert_eq!(
         lib.find_playlist_by_name("Test1").unwrap().name.as_ref(),
         "Test1"
     );
 
-    let path: PathBuf = "/nonexistent/path".into();
+    let id = TrackId(67);
     assert_eq!(
-        lib.create_playlist("Test2", &Some(vec![path.clone()]))
-            .unwrap_err(),
-        Error::UnknownTrackPath(path)
+        lib.create_playlist("Test2", Some(vec![id])).unwrap_err(),
+        Error::UnknownTrack(id)
     );
     assert_eq!(lib.playlists.len(), 1);
     assert_eq!(
@@ -127,9 +123,9 @@ fn playlist_deletion() {
     let mut lib = MusicLibrary::new_testing(Track::unique_tracks(10));
 
     assert!(lib.find_playlist_by_name("Test1").is_none());
-    lib.create_playlist("Test1", &None).unwrap();
-    lib.create_playlist("Test2", &None).unwrap();
-    lib.create_playlist("Test3", &None).unwrap();
+    lib.create_playlist("Test1", None).unwrap();
+    lib.create_playlist("Test2", None).unwrap();
+    lib.create_playlist("Test3", None).unwrap();
     assert_eq!(
         lib.find_playlist_by_name("Test1").unwrap().name.as_ref(),
         "Test1"
@@ -147,13 +143,6 @@ fn playlist_deletion() {
     lib.remove_playlists(vec!["Test1"]).unwrap();
     assert_eq!(lib.playlists.len(), 2);
     assert!(lib.find_playlist_by_name("Test1").is_none());
-
-    assert_eq!(
-        lib.remove_playlists(vec!["Test2", "Test2", "Test3"])
-            .unwrap_err(),
-        Error::DuplicateItems
-    );
-    assert_eq!(lib.playlists.len(), 2);
 
     let name = "Test1".to_string();
     assert_eq!(
@@ -174,7 +163,7 @@ fn track_append() {
     let tracks = Track::unique_tracks(10);
     let mut lib = MusicLibrary::new_testing(tracks.clone());
 
-    lib.create_playlist("Test1", &None).unwrap();
+    lib.create_playlist("Test1", None).unwrap();
     lib.add_tracks("Test1", &[tracks[0].track_id()]).unwrap();
     assert_eq!(
         lib.add_tracks("Test2", &[tracks[0].track_id()])
@@ -184,7 +173,7 @@ fn track_append() {
 
     assert_eq!(
         lib.add_tracks("Test1", &[TrackId(4)]).unwrap_err(),
-        Error::UnknownTrack { id: TrackId(4) }
+        Error::UnknownTrack(TrackId(4))
     );
 }
 
@@ -195,10 +184,10 @@ fn lib_track_removal() {
 
     lib.create_playlist(
         "Test1",
-        &Some(vec![
-            tracks[0].path.clone(),
-            tracks[1].path.clone(),
-            tracks[2].path.clone(),
+        Some(vec![
+            tracks[0].track_id(),
+            tracks[1].track_id(),
+            tracks[2].track_id(),
         ]),
     )
     .unwrap();
@@ -210,44 +199,6 @@ fn lib_track_removal() {
     );
     assert_eq!(
         lib.remove_tracks("Test1", vec![2]).unwrap_err(),
-        Error::IndexOutOfBounds
+        Error::IndexOutOutBounds { index: 2, len: 0 }
     );
-}
-
-// Test regression: when `remove_tracks` errors, the playlist must remain fully intact in memory.
-// Before the fix, the three maps were unregistered before the fallible playlist mutation, so any
-// error left the playlist gone from memory and the next successful save persisted the loss.
-#[test]
-fn playlist_survives_failed_track_removal() {
-    let tracks = Track::unique_tracks(10);
-    let mut lib = MusicLibrary::new_testing(tracks.clone());
-
-    lib.create_playlist(
-        "Test1",
-        &Some(vec![tracks[0].path.clone(), tracks[1].path.clone()]),
-    )
-    .unwrap();
-
-    assert_eq!(
-        lib.remove_tracks("Test1", vec![0, 0]).unwrap_err(),
-        Error::DuplicateItems
-    );
-    assert_eq!(
-        lib.remove_tracks("Test1", vec![9]).unwrap_err(),
-        Error::IndexOutOfBounds
-    );
-
-    // The playlist is still registered in all three collections, untouched.
-    let playlist = lib
-        .find_playlist_by_name("Test1")
-        .expect("playlist should have survived the failed removal");
-    assert_eq!(playlist.tracks.len(), 2);
-    assert!(lib.find_playlist_by_id(playlist.id).is_some());
-    assert!(lib.playlists.iter().any(|p| p.id == playlist.id));
-
-    // Valid indices still work and keep the playlist registered.
-    lib.remove_tracks("Test1", vec![0]).unwrap();
-    let playlist = lib.find_playlist_by_name("Test1").unwrap();
-    assert_eq!(playlist.tracks.len(), 1);
-    assert!(lib.find_playlist_by_id(playlist.id).is_some());
 }

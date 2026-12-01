@@ -16,6 +16,7 @@ pub struct Config {
     pub mpris: mpris::Config,
 }
 
+#[derive(Debug)]
 pub struct ConfigCells {
     rewind_threshold: RwLock<Option<Duration>>,
 }

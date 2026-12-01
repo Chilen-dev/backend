@@ -33,6 +33,7 @@ pub struct Config {
     pub indexing_intensity: IndexingIntensity,
 }
 
+#[derive(Debug)]
 pub struct ConfigCells {
     indexing_intensity: RwLock<IndexingIntensity>,
 }

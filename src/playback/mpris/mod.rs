@@ -7,6 +7,7 @@
 mod config;
 
 use std::{
+    path::Path,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -16,7 +17,7 @@ use log::{error, info, trace};
 use mpris_server::{PlayerInterface, Property, RootInterface, Server, Time};
 
 use crate::{
-    Event,
+    Event, InitError,
     event_pipeline::EventPipeline,
     music_lib::{Lyrics, Track, covers::CoverCache},
     playback::{
@@ -29,11 +30,6 @@ pub use config::*;
 type MprisError = mpris_server::zbus::fdo::Error;
 type MprisResult<T> = mpris_server::zbus::fdo::Result<T>;
 
-#[derive(Debug)]
-pub enum InitError {
-    MprisLaunchFailed(String),
-}
-
 #[derive(Debug, Clone)]
 enum Command {
     PlaybackStatusChanged,
@@ -45,6 +41,7 @@ enum Command {
     Restart,
 }
 
+#[derive(Debug)]
 pub struct MprisConnection {
     pub(crate) dispatch: MprisDispatch,
     receiver: mpsc::Receiver<Command>,
@@ -93,6 +90,7 @@ impl MprisDispatch {
     }
 }
 
+#[derive(Debug)]
 pub struct MprisServer {
     pub config: Arc<ConfigCells>,
     dispatch: MprisDispatch,
@@ -275,7 +273,7 @@ fn mpris_loop(interface: MprisInterface, receiver: mpsc::Receiver<Command>) {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct MprisInterface {
     config: Arc<ConfigCells>,
     player: Arc<Player>,
@@ -497,7 +495,7 @@ impl PlayerInterface for MprisInterface {
     }
 
     async fn open_uri(&self, uri: String) -> MprisResult<()> {
-        match self.player.open_uri(uri.into()) {
+        match self.player.open_uri(Path::new(&uri)) {
             Ok(_) => Ok(()),
             Err(e) => Err(MprisError::Failed(e.to_string())),
         }

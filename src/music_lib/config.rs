@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::RwLock};
 use log::error;
 use serde::{Deserialize, Serialize};
 
-use crate::{indexer, music_lib::InitError, utils::init_dir};
+use crate::{InitError, indexer, utils::init_dir};
 
 #[cfg_attr(test, derive(Default))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,6 +29,7 @@ impl ValueSeparators {
     }
 }
 
+#[derive(Debug)]
 pub struct ConfigCells {
     value_separators: RwLock<ValueSeparators>,
     music_dir: RwLock<PathBuf>,

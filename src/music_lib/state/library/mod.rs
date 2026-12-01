@@ -4,7 +4,7 @@ mod tests;
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -14,10 +14,10 @@ use log::{error, trace, warn};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, Event,
+    Event,
     event_pipeline::EventPipeline,
     music_lib::{
-        PlaylistId,
+        Error, PathMatchingResult, PlaylistId,
         sorting::{Sorter, compare},
         state::{Playlist, PlaylistStored, Progress, Track, TrackId},
         tracks_from_m3u8,
@@ -108,7 +108,7 @@ pub struct MusicLibrary {
     pub genres: Vec<Arc<Genre>>,
     pub total_duration: Duration,
     playlist_id_counter: u64,
-    tracks_by_path: HashMap<Box<str>, Arc<Track>>,
+    tracks_by_path: HashMap<Box<Path>, Arc<Track>>,
     tracks_by_id: HashMap<TrackId, Arc<Track>>,
     /// Favorited items whose backing files/items are unavailable in the current source scope.
     ///
@@ -326,9 +326,9 @@ impl MusicLibrary {
 
         sorter.sort_genres(&mut genres);
 
-        let mut track_path_map: HashMap<Box<str>, _> = HashMap::with_capacity(tracks.len());
+        let mut track_path_map: HashMap<Box<Path>, _> = HashMap::with_capacity(tracks.len());
         for t in tracks.iter() {
-            track_path_map.insert(t.path.to_string_lossy().to_string().into(), t.clone());
+            track_path_map.insert(t.path.clone().into(), t.clone());
         }
 
         let mut track_id_map: HashMap<_, _> = HashMap::with_capacity(tracks.len());
@@ -460,11 +460,14 @@ impl MusicLibrary {
     fn check_name(&self, name: &str) -> Result<(), Error> {
         let name = name.trim();
         if name.is_empty() {
-            return Err(Error::EmptyName);
+            let msg = "The playlist name cannot be empty".to_string();
+            error!("{msg}");
+            return Err(Error::InvalidPlaylistName(msg));
         }
         if self.find_playlist_by_name(name).is_some() {
-            error!("A playlist with name \"{name}\" already exists");
-            return Err(Error::PlaylistExists);
+            let msg = format!("A playlist with name \"{name}\" already exists");
+            error!("{msg}");
+            return Err(Error::InvalidPlaylistName(msg));
         }
         Ok(())
     }
@@ -488,8 +491,24 @@ impl MusicLibrary {
         }
     }
 
-    pub fn find_track_by_path(&self, path: &str) -> Option<Arc<Track>> {
+    pub fn find_track_by_path(&self, path: &Path) -> Option<Arc<Track>> {
         self.tracks_by_path.get(path).cloned()
+    }
+
+    /// Retrieves tracks corresponding to a list of provided IDs.
+    pub fn find_tracks_by_paths(&self, paths: &[&Path]) -> PathMatchingResult {
+        // In most cases all tracks will match
+        let mut matched = Vec::with_capacity(paths.len());
+        let mut unmatched = Vec::new();
+        for path in paths {
+            if let Some(track) = self.find_track_by_path(path) {
+                matched.push(track.clone());
+            } else {
+                unmatched.push(path.to_path_buf());
+            }
+        }
+        matched.shrink_to_fit();
+        PathMatchingResult { matched, unmatched }
     }
 
     pub fn find_artist(&self, name: &str) -> Option<&Arc<Artist>> {
@@ -560,10 +579,8 @@ impl MusicLibrary {
     pub fn remove_playlists(&mut self, mut playlists: Vec<&str>) -> Result<(), Error> {
         playlists.sort();
         let mut unique = playlists.clone();
+        unique.sort_unstable();
         unique.dedup();
-        if unique != playlists {
-            return Err(Error::DuplicateItems);
-        }
 
         for name in &playlists {
             let index = self.playlist_index(name)?;
@@ -580,21 +597,20 @@ impl MusicLibrary {
     pub fn create_playlist(
         &mut self,
         name: &str,
-        track_paths: &Option<Vec<PathBuf>>,
+        track_ids: Option<Vec<TrackId>>,
     ) -> Result<(), Error> {
         trace!("Creating a new playlist \"{name}\" from a list of tracks");
 
         let name = name.trim();
         self.check_name(name)?;
 
-        let tracks = if let Some(tracks) = track_paths {
-            let mut out = Vec::with_capacity(tracks.len());
-            for path in tracks {
-                if let Some(track) = self.find_track_by_path(&path.to_string_lossy()) {
-                    out.push(track);
+        let tracks = if let Some(track_ids) = track_ids {
+            let mut out = Vec::with_capacity(track_ids.len());
+            for id in track_ids {
+                if let Some(track) = self.find_track_by_id(id) {
+                    out.push(track.clone());
                 } else {
-                    error!("The track {path:?} was not found in the music library");
-                    return Err(Error::UnknownTrackPath(path.to_path_buf()));
+                    return Err(Error::UnknownTrack(id));
                 }
             }
             out
@@ -642,7 +658,7 @@ impl MusicLibrary {
 
         let mut result = self.find_tracks_by_ids(tracks);
         if let Some(unmatched) = result.unmatched.first() {
-            return Err(Error::UnknownTrack { id: *unmatched });
+            return Err(Error::UnknownTrack(*unmatched));
         }
 
         let mut playlist = self.playlists[playlist_index].as_ref().clone();
@@ -675,13 +691,13 @@ impl MusicLibrary {
     // TODO: Partial importing when there are missing tracks (also should be reflected in the error
     // type) and complete failure when the playlist is unreadable
     // TEST: Check if importing M3U8 files works correctly
-    pub fn import_m3u8_playlist(
-        &mut self,
-        path: &PathBuf,
-        name: Option<String>,
-    ) -> Result<(), Error> {
+    pub fn import_m3u8_playlist(&mut self, path: &Path, name: Option<String>) -> Result<(), Error> {
         trace!("Importing a playlist from an M3U8 file at {path:?}");
-        let tracks = tracks_from_m3u8(path)?;
+        let track_paths = tracks_from_m3u8(path)?;
+        let result = self
+            .find_tracks_by_paths(&track_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+        let matched = result.matched.into_iter().map(|t| t.track_id()).collect();
+
         let name = match name {
             Some(n) => n,
             None => {
@@ -695,7 +711,7 @@ impl MusicLibrary {
                 }
             }
         };
-        self.create_playlist(&name, &Some(tracks))
+        self.create_playlist(&name, Some(matched))
     }
 
     /// Adds a new favorite item to the library.

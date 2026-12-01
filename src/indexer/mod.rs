@@ -19,8 +19,9 @@ use log::{error, info, trace, warn};
 use walkdir::WalkDir;
 
 use crate::{
+    InitError,
     event_pipeline::EventPipeline,
-    music_lib::{self, InitError, MusicLibrary, Track, save_library, sorting::Sorter},
+    music_lib::{self, MusicLibrary, Track, save_library, sorting::Sorter},
 };
 
 pub use config::*;
@@ -29,6 +30,7 @@ enum Task {
     IndexFiles,
 }
 
+#[derive(Debug)]
 pub struct Indexer {
     pub config: Arc<music_lib::ConfigCells>,
     handle: mpsc::Sender<Task>,
@@ -98,6 +100,7 @@ fn indexer_dispatch(
     info!("Task sender dropped, stopping dispatch");
 }
 
+#[derive(Debug)]
 pub enum Error {
     NoTagForFile(PathBuf),
     NoPrimaryTag,
@@ -206,10 +209,7 @@ fn index_files(
     tracks.into_inner().unwrap()
 }
 
-pub(crate) fn index(
-    config: Arc<music_lib::ConfigCells>,
-    events: EventPipeline,
-) -> Result<Vec<Track>, crate::Error> {
+pub(crate) fn index(config: Arc<music_lib::ConfigCells>, events: EventPipeline) -> Vec<Track> {
     #[cfg(debug_assertions)]
     {
         warn!(
@@ -229,7 +229,7 @@ pub(crate) fn index(
             let entry = match result {
                 Ok(entry) => entry,
                 Err(e) => {
-                    warn!("crate::Error while trying to access the file: {e}");
+                    warn!("Error while trying to access the file: {e}");
                     return None;
                 }
             };
@@ -250,5 +250,5 @@ pub(crate) fn index(
         })
         .collect();
 
-    Ok(index_files(files, config, events))
+    index_files(files, config, events)
 }

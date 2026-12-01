@@ -70,17 +70,13 @@ impl CoverState {
         events: EventPipeline,
     ) -> Result<Self, InitError> {
         let track_cover_cache_dir =
-            get_cache_dir(cache_dir.clone(), &["covers", "tracks", "hires"])
-                .map_err(InitError::DirectoryInitializationFailed)?;
+            get_cache_dir(cache_dir.clone(), &["covers", "tracks", "hires"])?;
         let track_thumbnail_cache_dir =
-            get_cache_dir(cache_dir.clone(), &["thumbnails", "tracks", "hires"])
-                .map_err(InitError::DirectoryInitializationFailed)?;
+            get_cache_dir(cache_dir.clone(), &["thumbnails", "tracks", "hires"])?;
         let playlist_cover_cache_dir =
-            get_cache_dir(cache_dir.clone(), &["covers", "playlists", "hires"])
-                .map_err(InitError::DirectoryInitializationFailed)?;
+            get_cache_dir(cache_dir.clone(), &["covers", "playlists", "hires"])?;
         let playlist_thumbnail_cache_dir =
-            get_cache_dir(cache_dir, &["thumbnails", "playlists", "hires"])
-                .map_err(InitError::DirectoryInitializationFailed)?;
+            get_cache_dir(cache_dir, &["thumbnails", "playlists", "hires"])?;
 
         Ok(Self {
             config: config.into(),

@@ -21,6 +21,7 @@ pub struct Config {
     pub restart_cooldown: Duration,
 }
 
+#[derive(Debug)]
 pub struct ConfigCells {
     identity: RwLock<String>,
     identifier: RwLock<String>,

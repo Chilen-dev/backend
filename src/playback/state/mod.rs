@@ -11,10 +11,10 @@ use log::{error, trace};
 use rand::seq::SliceRandom;
 
 use crate::{
-    Error, Event,
+    Event,
     event_pipeline::EventPipeline,
     music_lib::Track,
-    playback::{LoopState, PlaybackState, PlayerVolume, Queue, QueueSource, ShuffleState},
+    playback::{Error, LoopState, PlaybackState, PlayerVolume, Queue, QueueSource, ShuffleState},
 };
 
 #[cfg(feature = "mpris")]
@@ -22,7 +22,7 @@ use crate::playback::mpris::MprisDispatch;
 
 /// Data structure used to store playback state on the disc and in the RAM at runtime.
 #[derive(Debug, Clone)]
-pub struct PlayerState {
+pub(crate) struct PlayerState {
     /// The index of the current track.
     ///
     /// It can either point to the `tracks` variable or `shuffled_tracks` is shuffle is supported

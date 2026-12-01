@@ -7,9 +7,8 @@ use serde_json::{Deserializer, Serializer};
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::MprisDispatch;
 use crate::{
-    Error,
     event_pipeline::EventPipeline,
-    music_lib::{Library, Track, TrackId},
+    music_lib::{self, Library, Track, TrackId},
     playback::{LoopState, PlaybackState, PlayerState, PlayerVolume, QueueSource, ShuffleState},
 };
 
@@ -63,7 +62,7 @@ impl PlayerStateStored {
         library: &Library,
         events: EventPipeline,
         #[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch,
-    ) -> Result<PlayerState, Error> {
+    ) -> Result<PlayerState, music_lib::Error> {
         let (tracks, shuffled_track_indices) = {
             let result = library.find_tracks_by_ids(&self.track_ids)?;
             if !result.unmatched.is_empty() {

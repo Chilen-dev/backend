@@ -92,6 +92,7 @@ impl Default for Config {
     }
 }
 
+#[derive(Debug)]
 pub struct ConfigCells {
     format: RwLock<ImageFormat>,
     filter: RwLock<CoverFilter>,

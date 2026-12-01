@@ -1,11 +1,10 @@
-use std::{
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use crate::{
     music_lib::Track,
-    playback::{LoopState, PlaybackState, Queue, ShuffleState, SignedDuration, state::PlayerState},
+    playback::{
+        Error, LoopState, PlaybackState, Queue, ShuffleState, SignedDuration, state::PlayerState,
+    },
     tests::{setup_test_env, test_player, test_tracks},
 };
 
@@ -260,7 +259,7 @@ fn test_play_new_queue() {
 fn seek_zero_delta_is_rejected() {
     let _guard = setup_test_env();
     let result = test_player().seek(SignedDuration::Positive(Duration::ZERO));
-    assert!(matches!(result, Err(crate::Error::InvalidDuration)));
+    assert!(matches!(result, Err(Error::InvalidDuration)));
 }
 
 #[test]

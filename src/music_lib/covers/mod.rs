@@ -40,6 +40,7 @@ use log::{error, trace};
 
 pub use config::*;
 
+use crate::InitError;
 use crate::event_pipeline::EventPipeline;
 use crate::music_lib::covers::accessor::CoverAccessor;
 use crate::music_lib::covers::state::CoverState;
@@ -115,12 +116,6 @@ enum TaskKey {
     Playlist(String),
 }
 
-#[derive(Debug)]
-pub enum InitError {
-    DirectoryInitializationFailed(String),
-    DispatchFailed,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Cover {
     pub cover: PathBuf,
@@ -138,12 +133,19 @@ pub struct CoverCache {
     dispatch: DispatchHandle,
 }
 
+// Identity-only: the cache owns a dispatch thread and shared state tables.
+impl std::fmt::Debug for CoverCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoverCache").finish_non_exhaustive()
+    }
+}
+
 /// Resolves and creates a cover cache dir below the configured cache dir.
-fn get_cache_dir(mut dir: PathBuf, segments: &[&str]) -> Result<PathBuf, String> {
+fn get_cache_dir(mut dir: PathBuf, segments: &[&str]) -> Result<PathBuf, InitError> {
     for segment in segments {
         dir.push(segment);
     }
-    init_dir(&dir, false)?;
+    init_dir(&dir, false).map_err(InitError::CacheDirInaccessible)?;
     Ok(dir)
 }
 
@@ -177,7 +179,7 @@ impl CoverCache {
                 })
         } {
             error!("Couldn't spawn the dispatch thread: {e}");
-            return Err(InitError::DispatchFailed);
+            return Err(InitError::CoverLoopFailed(e.to_string()));
         }
 
         Ok(Self {

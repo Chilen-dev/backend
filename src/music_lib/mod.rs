@@ -20,19 +20,53 @@ use serde::Serialize;
 use serde_json::Serializer;
 
 use crate::{
-    Error, ResolvedPaths, event_pipeline::EventPipeline, indexer::Indexer,
+    InitError, ResolvedPaths, event_pipeline::EventPipeline, indexer::Indexer,
     music_lib::sorting::Sorter,
 };
 
 pub use config::*;
 pub use state::*;
 
-#[derive(Debug)]
-pub enum InitError {
-    LibrarySourceUnreadable(String),
-    IndexerFailed(String),
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PathMatchingResult {
+    pub matched: Vec<Arc<Track>>,
+    pub unmatched: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Error {
+    LibraryNotInitialized,
+    UnknownPlaylist(String),
+    PlaylistExportFailed(String),
+    PlaylistReadFailed(String),
+    PlaylistParseFailed(String),
+    UnknownTrack(TrackId),
+    InvalidPlaylistName(String),
+    StateWriteFailed(String),
+    StateNotReadable(String),
+    IndexOutOutBounds { index: usize, len: usize },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::LibraryNotInitialized => write!(f, "The music library is not initialized"),
+            Error::StateWriteFailed(e) => write!(f, "Could not flush the library state: {e}"),
+            Error::UnknownPlaylist(name) => {
+                write!(f, "The playlist \"{name}\" does not exist in the library")
+            }
+            Error::PlaylistExportFailed(_) => todo!(),
+            Error::PlaylistReadFailed(e) => write!(f, "Could not read the playlist file: {e}"),
+            Error::PlaylistParseFailed(_) => todo!(),
+            Error::UnknownTrack(_) => todo!(),
+            Error::InvalidPlaylistName(_) => todo!(),
+            Error::StateNotReadable(_) => todo!(),
+            Error::IndexOutOutBounds { index, len } => todo!(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Library {
     data: Arc<RwLock<Option<MusicLibrary>>>,
     indexer: Indexer,
@@ -155,41 +189,21 @@ impl Library {
         };
         let job = library_save_job(lib, self.paths.data_dir.clone());
         crate::persistence::write_atomic(&job.path, &job.bytes).map_err(|e| {
-            error!("Could not flush the library state: {e}");
-            Error::StateWriteFailed
+            let e = Error::StateWriteFailed(e.to_string());
+            error!("{e}");
+            e
         })
     }
 
-    /// Find indexed tracks in the music library by their paths.
-    ///
-    /// # Fails
-    /// The function will fail if any of the provided paths are not present in the music library, and
-    /// the `allow_failure` argument is set to `false`.
-    ///
-    /// If the `allow_failure` argument is `true`, the function will iterate over all the provided paths
-    /// and return only those that correspond to tracks in the music library. It might return an empty
-    /// vector if no paths could be matched.
-    ///
-    /// It might also fail if the music library is not initialized, so you should never run `unwrap`
-    /// on the result of this function.
-    pub(crate) fn tracks_from_paths(
-        &self,
-        track_paths: &[PathBuf],
-        // Whether nonexistent paths should result in a failure.
-        allow_failure: bool,
-    ) -> Result<Vec<Arc<Track>>, Error> {
+    pub fn track_from_path(&self, path: &Path) -> Result<Option<Arc<Track>>, Error> {
         let lib = self.library_ref()?;
-        let mut out = Vec::with_capacity(track_paths.len());
+        Ok(lib.find_track_by_path(path))
+    }
 
-        for path in track_paths {
-            if let Some(track) = lib.find_track_by_path(&path.to_string_lossy()) {
-                out.push(track);
-            } else if !allow_failure {
-                return Err(Error::UnknownTrackPath(path.to_path_buf()));
-            }
-        }
-
-        Ok(out)
+    /// Find indexed tracks in the music library by their paths.
+    pub fn tracks_from_paths(&self, paths: &[&Path]) -> Result<PathMatchingResult, Error> {
+        let lib = self.library_ref()?;
+        Ok(lib.find_tracks_by_paths(paths))
     }
 
     pub fn find_playlist_by_name(&self, name: &str) -> Result<Option<Arc<Playlist>>, Error> {
@@ -214,7 +228,11 @@ impl Library {
         let lib = self.library_ref()?;
         let pl = match lib.find_playlist_by_name(name) {
             Some(pl) => pl,
-            None => return Err(Error::UnknownPlaylist(name.to_string())),
+            None => {
+                let e = Error::UnknownPlaylist(name.to_string());
+                error!("{e}");
+                return Err(e);
+            }
         };
 
         let music_dir = self.config.music_dir().clone();
@@ -241,15 +259,17 @@ impl Library {
         let mut file = match File::create(path) {
             Ok(file) => file,
             Err(e) => {
-                error!("Could not open the m3u8 export file for writing: {e}");
-                return Err(Error::PlaylistExportFailed);
+                let msg = format!("Could not open the m3u8 export file for writing: {e}");
+                error!("{msg}");
+                return Err(Error::PlaylistExportFailed(msg));
             }
         };
         match file.write_all(media_playlist.serialize().as_bytes()) {
             Ok(_) => Ok(()),
             Err(e) => {
-                error!("Could not write the playlist contents to a file: {e}");
-                Err(Error::PlaylistExportFailed)
+                let msg = format!("Could not write the playlist contents to a file: {e}");
+                error!("{msg}");
+                Err(Error::PlaylistExportFailed(msg))
             }
         }
     }
@@ -257,7 +277,7 @@ impl Library {
     pub fn create_playlist(
         &self,
         name: &str,
-        track_paths: &Option<Vec<PathBuf>>,
+        track_ids: Option<Vec<TrackId>>,
     ) -> Result<(), Error> {
         let name = name.trim();
         let name = {
@@ -271,7 +291,7 @@ impl Library {
 
         {
             let mut lib = self.library_mut()?;
-            lib.create_playlist(&name, track_paths)?;
+            lib.create_playlist(&name, track_ids)?;
         }
 
         self.save()
@@ -289,7 +309,7 @@ impl Library {
     pub fn import_playlist_from_m3u8(
         &self,
         name: Option<String>,
-        file: &PathBuf,
+        file: &Path,
     ) -> Result<(), Error> {
         {
             let mut lib = self.library_mut()?;
@@ -485,13 +505,14 @@ impl AsGenre for &Genre {
 }
 
 // TEST: Check if import works correctly
-pub(crate) fn tracks_from_m3u8(path: &PathBuf) -> Result<Vec<PathBuf>, Error> {
+pub(crate) fn tracks_from_m3u8(path: &Path) -> Result<Vec<PathBuf>, Error> {
     trace!("Loading an M3U8 playlist from {path:?}");
     let data = match read(path) {
         Ok(data) => data,
         Err(e) => {
-            error!("Could not read the playlist file at {path:?}: {e}");
-            return Err(Error::PathDoesNotExist);
+            let e = Error::PlaylistReadFailed(e.to_string());
+            error!("{e}");
+            return Err(e);
         }
     };
     let content = String::from_utf8_lossy(&data);
@@ -510,8 +531,9 @@ pub(crate) fn tracks_from_m3u8(path: &PathBuf) -> Result<Vec<PathBuf>, Error> {
             Ok(track_paths)
         }
         Err(e) => {
-            error!("Could not parse the M3U playlist: {e}");
-            Err(Error::PlaylistParsingError)
+            let e = Error::PlaylistParseFailed(e.to_string());
+            error!("{e}");
+            Err(e)
         }
     }
 }

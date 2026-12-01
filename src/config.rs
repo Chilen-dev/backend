@@ -31,8 +31,8 @@ pub(crate) struct ResolvedPaths {
 
 impl ResolvedPaths {
     pub fn try_new(cache_dir: PathBuf, data_dir: PathBuf) -> Result<Self, InitError> {
-        init_dir(&cache_dir, false).map_err(InitError::CacheDirUnreadable)?;
-        init_dir(&data_dir, false).map_err(InitError::DataDirUnreadable)?;
+        init_dir(&cache_dir, false).map_err(InitError::CacheDirInaccessible)?;
+        init_dir(&data_dir, false).map_err(InitError::DataDirInaccessible)?;
 
         Ok(Self {
             cache_dir,

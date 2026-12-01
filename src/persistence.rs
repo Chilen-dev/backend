@@ -18,6 +18,7 @@ use std::{
 use log::error;
 
 /// A serialized state snapshot waiting to be written to its file.
+#[derive(Debug)]
 pub struct SaveJob {
     pub path: PathBuf,
     pub bytes: Vec<u8>,

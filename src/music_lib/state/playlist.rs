@@ -3,9 +3,9 @@ use std::{hash::Hash, sync::Arc, time::Duration};
 use log::warn;
 use serde::{Deserialize, Serialize};
 
-use crate::{
+use crate::music_lib::{
     Error,
-    music_lib::state::{MusicLibrary, Track, TrackId},
+    state::{MusicLibrary, Track, TrackId},
 };
 
 /// Unique ID for identifying the playlist in the library.
@@ -54,12 +54,13 @@ impl Playlist {
 
     pub(crate) fn remove_tracks(&mut self, mut ids: Vec<usize>) -> Result<(), Error> {
         ids.sort_unstable();
+        ids.dedup();
 
-        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(Error::DuplicateItems);
-        }
-        if ids.iter().any(|&i| i >= self.tracks.len()) {
-            return Err(Error::IndexOutOfBounds);
+        if let Some(index) = ids.iter().find(|&i| *i >= self.tracks.len()) {
+            return Err(Error::IndexOutOutBounds {
+                index: *index,
+                len: self.tracks.len(),
+            });
         }
 
         let mut ids = ids.into_iter().peekable();

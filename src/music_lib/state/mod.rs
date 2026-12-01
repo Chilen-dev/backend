@@ -14,10 +14,10 @@ use serde::Deserialize;
 use serde_json::Deserializer;
 
 use crate::{
-    Error, Event,
+    Event,
     event_pipeline::EventPipeline,
     indexer,
-    music_lib::{self, library_file, sorting::Sorter},
+    music_lib::{self, Error, library_file, sorting::Sorter},
 };
 
 pub use library::*;
@@ -80,13 +80,7 @@ pub(crate) fn load(
 
     let time_start = SystemTime::now();
 
-    let tracks = match indexer::index(config, events.clone()) {
-        Ok(tracks) => tracks,
-        Err(e) => {
-            events.emit(Event::LibraryLoadFailed(e.to_string()));
-            return Err(e);
-        }
-    };
+    let tracks = indexer::index(config, events.clone());
 
     let time_elapsed = time_start.elapsed().unwrap_or(Duration::from_secs(0));
     trace!(
@@ -102,9 +96,10 @@ pub(crate) fn load(
     let exists = match library_state.try_exists() {
         Ok(exists) => exists,
         Err(e) => {
-            error!("Could not check if the library exists: {e}");
-            events.emit(Event::LibraryLoadFailed(e.to_string()));
-            return Err(Error::StateNotReadable);
+            let msg = format!("Could not check if the library exists: {e}");
+            error!("{msg}");
+            events.emit(Event::LibraryLoadFailed(msg.clone()));
+            return Err(Error::StateNotReadable(msg));
         }
     };
 
@@ -112,19 +107,18 @@ pub(crate) fn load(
         trace!("Restoring the library state");
 
         if !library_state.is_file() {
-            error!("The item at {library_state:?} must be a file!");
-            events.emit(Event::LibraryLoadFailed(format!(
-                "The item at {library_state:?} must be a file!"
-            )));
-            return Err(Error::StateNotAFile);
+            let msg = format!("The item at {library_state:?} must be a file!");
+            error!("{msg}");
+            events.emit(Event::LibraryLoadFailed(msg.clone()));
+            return Err(Error::StateNotReadable(msg));
         }
 
         let data = match read(&library_state) {
             Ok(data) => data,
             Err(e) => {
-                error!("Could not read the library: {e}");
-                events.emit(Event::LibraryLoadFailed(e.to_string()));
-                return Err(Error::StateNotReadable);
+                let msg = format!("Could not read the library: {e}");
+                events.emit(Event::LibraryLoadFailed(msg.clone()));
+                return Err(Error::StateNotReadable(msg));
             }
         };
 
