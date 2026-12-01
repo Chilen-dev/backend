@@ -8,16 +8,9 @@ use std::num::NonZero;
 use std::sync::RwLock;
 use std::thread::available_parallelism;
 
-use log::trace;
 use serde::{Deserialize, Serialize};
 
 pub use image::imageops::FilterType as CoverFilter;
-
-static MAX_EXTRACTION_THREADS: RwLock<Option<NonZero<usize>>> = RwLock::new(None);
-static COVER_FORMAT: RwLock<Option<ImageFormat>> = RwLock::new(None);
-static COVER_FILTER: RwLock<Option<CoverFilter>> = RwLock::new(None);
-static THUMBNAIL_RESOLUTION: RwLock<Option<NonZero<u32>>> = RwLock::new(None);
-static COVER_RESOLUTION: RwLock<Option<CoverResolution>> = RwLock::new(None);
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ImageFormat {
@@ -163,86 +156,4 @@ impl ConfigCells {
         *self.max_extraction_threads.write().unwrap() =
             threads.min(available_parallelism().unwrap_or(NonZero::new(1).unwrap()));
     }
-}
-
-/// Seeds every property from the config handed to `init`. Individual editable properties may
-/// be changed at runtime afterwards.
-pub(crate) fn seed(config: Config) {
-    apply_config(config);
-    trace!("Seeded the cover config properties");
-}
-
-/// The maximum number of cover extraction threads that can run concurrently, clamped to
-/// what the host can supply. Unseeded, the host cap is used.
-pub(crate) fn max_extraction_threads() -> NonZero<usize> {
-    let cap = available_parallelism().unwrap_or(NonZero::new(1).unwrap());
-    MAX_EXTRACTION_THREADS
-        .read()
-        .unwrap()
-        .map(|value| value.min(cap))
-        .unwrap_or(cap)
-}
-
-/// Sets the maximum number of cover extraction threads, clamped into `[1, host cap]`.
-pub fn set_max_extraction_threads(count: NonZero<usize>) {
-    let one = NonZero::new(1).unwrap();
-    let clamped = count.clamp(one, available_parallelism().unwrap_or(one));
-    trace!("Setting the maximum number of cover extraction threads to {clamped}");
-    *MAX_EXTRACTION_THREADS.write().unwrap() = Some(clamped);
-}
-
-pub(crate) fn cover_format() -> ImageFormat {
-    COVER_FORMAT.read().unwrap().unwrap_or_default()
-}
-
-/// Sets a new output format.
-pub fn set_cover_format(format: ImageFormat) {
-    trace!("Setting the output cover format to {format:?}");
-    *COVER_FORMAT.write().unwrap() = Some(format);
-}
-
-pub(crate) fn cover_filter() -> CoverFilter {
-    COVER_FILTER
-        .read()
-        .unwrap()
-        .unwrap_or_else(|| Config::default().filter)
-}
-
-/// Sets a new resize filter.
-pub fn set_cover_filter(filter: CoverFilter) {
-    trace!("Setting the cover filter to {filter:?}");
-    *COVER_FILTER.write().unwrap() = Some(filter);
-}
-
-pub(crate) fn thumbnail_resolution() -> NonZero<u32> {
-    THUMBNAIL_RESOLUTION
-        .read()
-        .unwrap()
-        .unwrap_or(Config::default().thumbnail_resolution)
-}
-
-/// Sets a new thumbnail resolution.
-pub fn set_thumbnail_resolution(resolution: NonZero<u32>) {
-    trace!("Setting the thumbnail resolution to {resolution}px");
-    *THUMBNAIL_RESOLUTION.write().unwrap() = Some(resolution);
-}
-
-pub(crate) fn cover_resolution() -> CoverResolution {
-    COVER_RESOLUTION.read().unwrap().unwrap_or_default()
-}
-
-/// Sets a new cover resolution.
-pub fn set_cover_resolution(resolution: CoverResolution) {
-    trace!("Setting the cover resolution to {resolution:?}");
-    *COVER_RESOLUTION.write().unwrap() = Some(resolution);
-}
-
-/// Applies a whole cover config through the individual property cells.
-pub(crate) fn apply_config(config: Config) {
-    trace!("Applying the cover configuration");
-    *COVER_FORMAT.write().unwrap() = Some(config.format);
-    *COVER_FILTER.write().unwrap() = Some(config.filter);
-    *THUMBNAIL_RESOLUTION.write().unwrap() = Some(config.thumbnail_resolution);
-    *COVER_RESOLUTION.write().unwrap() = Some(config.cover_resolution);
-    *MAX_EXTRACTION_THREADS.write().unwrap() = Some(config.max_extraction_threads);
 }

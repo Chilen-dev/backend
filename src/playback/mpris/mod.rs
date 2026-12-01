@@ -17,7 +17,7 @@ use mpris_server::{PlayerInterface, Property, RootInterface, Server, Time};
 
 use crate::{
     Event, event_pipeline,
-    music_lib::{Lyrics, Track, covers::CoverAccessor},
+    music_lib::{Lyrics, Track},
     playback::{
         self, Error, LoopState, PlaybackState, PlayerVolume, ShuffleState, SignedDuration,
         open_uri,

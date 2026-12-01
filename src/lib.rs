@@ -52,7 +52,7 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn new(
+    pub fn run(
         config: Config,
         handle_event: impl Fn(Event) + Send + 'static,
     ) -> Result<Self, InitError> {
@@ -262,8 +262,6 @@ pub fn init(config: Config) -> Result<mpsc::Receiver<Event>, Error> {
                     None
                 }
             };
-
-        covers::config::seed(config.covers);
 
         if let Err(e) = set_dirs(config.data_dir, config.cache_dir, config.music_dir) {
             error!("Could not set the initial directories: {e}");
