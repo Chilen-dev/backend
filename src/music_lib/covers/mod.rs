@@ -133,7 +133,7 @@ impl Cover {
     }
 }
 
-pub(crate) struct CoverCache {
+pub struct CoverCache {
     state: Arc<CoverState>,
     dispatch: DispatchHandle,
 }
@@ -157,7 +157,7 @@ impl CoverCache {
     /// new ones. Already running tasks are untouched, only the queued ones are affected.
     const QUEUED_TASK_COUNT_CAP: usize = 32;
 
-    pub fn try_new(
+    pub(crate) fn try_new(
         config: Config,
         cache_dir: PathBuf,
         library: Arc<Library>,
@@ -186,12 +186,6 @@ impl CoverCache {
         })
     }
 
-    /// Reads the availability table once, splitting a playlist's tracks into the distinct covers
-    /// among the extracted ones and the tracks still awaiting extraction.
-    pub fn schedule_task(&self, task: Task) {
-        self.dispatch.schedule_task(task);
-    }
-
     /// Requests the cache to be purged by the dispatcher.
     ///
     /// The dispatcher waits for all tasks to finish before proceeding with the purge to avoid all sorts
@@ -200,6 +194,8 @@ impl CoverCache {
         self.dispatch.request_cache_purge();
     }
 
+    /// Fetches a library item's cover, scheduling extraction if it isn't cached yet.
+    #[allow(private_bounds)]
     pub fn fetch(&self, accessor: impl CoverAccessor) -> Option<Cover> {
         let key = accessor.fetch_cover(&self.state, self.dispatch.clone());
         key.and_then(|k| self.state.fetch_cover(self.dispatch.clone(), k))
@@ -207,7 +203,7 @@ impl CoverCache {
 }
 
 #[derive(Clone)]
-struct DispatchHandle {
+pub(crate) struct DispatchHandle {
     dispatch: Arc<mpsc::Sender<DispatcherEvent>>,
 }
 

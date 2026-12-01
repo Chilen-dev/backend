@@ -87,6 +87,7 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
         let paths = test_paths();
         let library = test_library().clone();
 
+        #[cfg(feature = "mpris")]
         let covers = crate::music_lib::covers::CoverCache::try_new(
             crate::music_lib::covers::Config::default(),
             paths.cache_dir.clone(),
@@ -126,7 +127,6 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
         let player = Player::try_new(
             playback_config,
             library,
-            Arc::new(covers),
             EventPipeline::mock(),
             paths,
         )

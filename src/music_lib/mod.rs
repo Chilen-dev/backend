@@ -139,6 +139,27 @@ impl Library {
         save_library(lib, self.paths.data_dir.clone())
     }
 
+    /// Flush the library state to disk synchronously.
+    ///
+    /// Unlike [`Library::save`], this bypasses the background saver: queued snapshots may
+    /// not survive process exit, so `Backend::shutdown` writes the current state directly.
+    /// A library that never finished loading has nothing to flush.
+    pub(crate) fn save_now(&self) -> Result<(), Error> {
+        let lib = match self.library_ref() {
+            Ok(lib) => lib.clone(),
+            Err(Error::LibraryNotInitialized) => {
+                trace!("The library never loaded; nothing to flush");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let job = library_save_job(lib, self.paths.data_dir.clone());
+        crate::persistence::write_atomic(&job.path, &job.bytes).map_err(|e| {
+            error!("Could not flush the library state: {e}");
+            Error::StateWriteFailed
+        })
+    }
+
     /// Find indexed tracks in the music library by their paths.
     ///
     /// # Fails
@@ -500,22 +521,22 @@ pub(crate) fn library_file(mut data_dir: PathBuf) -> PathBuf {
     data_dir
 }
 
-/// Save the library state to a file.
+/// Serializes the library state into a save job for either save path.
+fn library_save_job(lib: MusicLibrary, data_dir: PathBuf) -> crate::persistence::SaveJob {
+    let stored = MusicLibraryStored::from(lib);
+
+    let mut bytes = Vec::new();
+    stored.serialize(&mut Serializer::new(&mut bytes)).unwrap();
+
+    crate::persistence::SaveJob {
+        path: library_file(data_dir),
+        bytes,
+    }
+}
+
+/// Queue the library state for the background saver.
 pub(crate) fn save_library(lib: MusicLibrary, data_dir: PathBuf) -> Result<(), Error> {
     trace!("Saving the library state");
-
-    let data = {
-        let stored = MusicLibraryStored::from(lib);
-
-        let mut data = Vec::new();
-        stored.serialize(&mut Serializer::new(&mut data)).unwrap();
-        data
-    };
-
-    crate::persistence::queue_save(crate::persistence::SaveJob {
-        path: library_file(data_dir),
-        bytes: data,
-    });
-
+    crate::persistence::queue_save(library_save_job(lib, data_dir));
     Ok(())
 }

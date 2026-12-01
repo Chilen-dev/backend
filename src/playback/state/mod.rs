@@ -42,7 +42,7 @@ pub struct PlayerState {
 }
 
 impl PlayerState {
-    pub fn empty(
+    pub(crate) fn empty(
         events: EventPipeline,
         #[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch,
     ) -> Self {
@@ -66,10 +66,10 @@ impl PlayerState {
     pub fn mock() -> Self {
         #[cfg(feature = "mpris")]
         {
-            return Self::empty(
+            Self::empty(
                 EventPipeline::mock(),
                 crate::playback::mpris::MprisConnection::new().dispatch,
-            );
+            )
         }
         #[cfg(not(feature = "mpris"))]
         {

@@ -31,7 +31,7 @@ pub(crate) enum CoverKey {
 /// A fetch resolves through the backend's coverage tables. When the cover isn't cached yet,
 /// the backend enqueues extraction and this method returns `None`; once it lands, a
 /// [`Event::CoverExtracted`](super::Event::CoverExtracted) event lets the frontend re-render.
-pub(crate) trait CoverAccessor {
+pub(super) trait CoverAccessor {
     fn fetch_cover(&self, cache: &CoverState, dispatch: DispatchHandle) -> Option<CoverKey>;
 }
 

@@ -29,8 +29,8 @@ enum Task {
     IndexFiles,
 }
 
-pub(crate) struct Indexer {
-    config: Arc<music_lib::ConfigCells>,
+pub struct Indexer {
+    pub config: Arc<music_lib::ConfigCells>,
     handle: mpsc::Sender<Task>,
 }
 

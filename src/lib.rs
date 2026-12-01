@@ -10,6 +10,8 @@ pub(crate) mod utils;
 
 use std::{path::PathBuf, sync::Arc};
 
+use log::{error, info};
+
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::{self, MprisConnection, MprisServer};
 use crate::{
@@ -42,8 +44,7 @@ pub struct Backend {
     pub mpris: mpris::MprisServer,
     pub player: Arc<Player>,
     pub sorter: Sorter,
-    covers: Arc<CoverCache>,
-    events: EventPipeline,
+    pub covers: Arc<CoverCache>,
 }
 
 impl Backend {
@@ -99,7 +100,6 @@ impl Backend {
             Player::try_new(
                 config.playback.clone(),
                 library.clone(),
-                covers.clone(),
                 events.clone(),
                 paths.clone(),
             )
@@ -110,7 +110,6 @@ impl Backend {
             library: library.clone(),
             player: player.clone(),
             covers: covers.clone(),
-            events: events.clone(),
             #[cfg(feature = "mpris")]
             mpris: MprisServer::try_new(
                 config.playback.mpris,
@@ -124,8 +123,29 @@ impl Backend {
         })
     }
 
-    pub(crate) fn emit_event(&self, event: Event) {
-        self.events.emit(event);
+    /// Flush all persistent state to disk before the process exits.
+    ///
+    /// Consumes the backend. The threads it spawned are not joined - they exit with the
+    /// process, and anything the saver writes afterwards is a duplicate of (or newer
+    /// than) what is flushed here, so it cannot regress these writes.
+    pub fn shutdown(self) -> Result<(), String> {
+        info!("Flushing the backend state to disk");
+
+        let mut errors: Vec<String> = Vec::new();
+        if let Err(e) = self.player.save_state_now() {
+            error!("Could not flush the player state: {e}");
+            errors.push(format!("player state: {e}"));
+        }
+        if let Err(e) = self.library.save_now() {
+            error!("Could not flush the library state: {e}");
+            errors.push(format!("library: {e}"));
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 }
 

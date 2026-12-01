@@ -94,7 +94,7 @@ impl MprisDispatch {
 }
 
 pub struct MprisServer {
-    config: Arc<ConfigCells>,
+    pub config: Arc<ConfigCells>,
     dispatch: MprisDispatch,
 }
 
@@ -536,7 +536,7 @@ impl PlayerInterface for MprisInterface {
             true => ShuffleState::On,
             false => ShuffleState::Off,
         };
-        self.player.set_shuffle_state(shuffle_state);
+        let _ = self.player.set_shuffle_state(shuffle_state);
         Ok(())
     }
 

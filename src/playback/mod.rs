@@ -19,11 +19,15 @@ use walkdir::WalkDir;
 
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::{MprisConnection, MprisDispatch};
+#[cfg(feature = "mpris")]
+use crate::music_lib::covers::CoverCache;
 use crate::{
     Error, Event, ResolvedPaths,
     event_pipeline::EventPipeline,
-    music_lib::{Library, Track, covers::CoverCache, tracks_from_m3u8},
-    playback::state::persistence::{RestoreError, background_save_state, restore_state_from_cache},
+    music_lib::{Library, Track, tracks_from_m3u8},
+    playback::state::persistence::{
+        RestoreError, background_save_state, restore_state_from_cache, save_state,
+    },
 };
 
 pub use config::*;
@@ -159,6 +163,8 @@ pub struct Player {
     library: Arc<Library>,
     state: Arc<RwLock<PlayerState>>,
     config: ConfigCells,
+    /// Only read by the mpris metadata path (`current_meta`), so it exists for that feature alone.
+    #[cfg(feature = "mpris")]
     cover_cache: Arc<CoverCache>,
     paths: ResolvedPaths,
     #[cfg(feature = "mpris")]
@@ -192,6 +198,15 @@ impl Player {
         self.state.write().unwrap()
     }
 
+    /// Flush the player state to disk synchronously.
+    ///
+    /// The background saver's queue may not be drained before process exit, so
+    /// `Backend::shutdown` writes the current state directly through [`save_state`].
+    pub(crate) fn save_state_now(&self) -> Result<(), String> {
+        let state = self.player_state_ref().clone();
+        save_state(state, self.paths.cache_dir.clone())
+    }
+
     /// Test-only: reset to a fresh, muted state with a stopped sink.
     #[cfg(test)]
     pub(crate) fn reset_for_tests(&self) {
@@ -205,6 +220,7 @@ impl Player {
     pub(crate) fn try_new(
         config: Config,
         library: Arc<Library>,
+        #[cfg(feature = "mpris")]
         cover_cache: Arc<CoverCache>,
         events: EventPipeline,
         paths: ResolvedPaths,
@@ -310,6 +326,7 @@ impl Player {
             library,
             state,
             config,
+            #[cfg(feature = "mpris")]
             cover_cache,
             paths,
             #[cfg(feature = "mpris")]
