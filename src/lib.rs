@@ -10,8 +10,6 @@ pub(crate) mod utils;
 
 use std::{path::PathBuf, sync::Arc};
 
-use icu::collator::{Collator, options::CollatorOptions};
-
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::{self, MprisConnection, MprisServer};
 use crate::{
@@ -19,7 +17,7 @@ use crate::{
     music_lib::{
         Library, TrackId,
         covers::{self, CoverCache},
-        sorting::COLLATOR,
+        sorting::Sorter,
     },
     playback::Player,
 };
@@ -39,11 +37,11 @@ pub enum InitError {
 }
 
 pub struct Backend {
-    collator: Option<Collator>,
     pub library: Arc<Library>,
     #[cfg(feature = "mpris")]
     pub mpris: mpris::MprisServer,
     pub player: Arc<Player>,
+    pub sorter: Sorter,
     covers: Arc<CoverCache>,
     events: EventPipeline,
 }
@@ -55,15 +53,18 @@ impl Backend {
     ) -> Result<Self, InitError> {
         let paths = ResolvedPaths::try_new(config.cache_dir.clone(), config.data_dir.clone())?;
 
-        let collator = Collator::try_new(config.locale.clone().into(), CollatorOptions::default())
-            .map(|c| c.static_to_owned())
-            .ok();
-
         let events = EventPipeline::new(handle_event);
 
+        let sorter = Sorter::new(config.locale);
+
         let library = Arc::new(
-            Library::try_new(config.library, paths.clone(), events.clone())
-                .map_err(InitError::Library)?,
+            Library::try_new(
+                config.library,
+                paths.clone(),
+                events.clone(),
+                sorter.clone(),
+            )
+            .map_err(InitError::Library)?,
         );
 
         let covers = Arc::new(
@@ -106,7 +107,6 @@ impl Backend {
         );
 
         Ok(Self {
-            collator,
             library: library.clone(),
             player: player.clone(),
             covers: covers.clone(),
@@ -120,6 +120,7 @@ impl Backend {
                 mpris_connection,
             )
             .map_err(InitError::Mpris)?,
+            sorter,
         })
     }
 

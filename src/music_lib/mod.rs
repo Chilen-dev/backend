@@ -19,7 +19,10 @@ use m3u8_rs::{MediaPlaylist, MediaSegment};
 use serde::Serialize;
 use serde_json::Serializer;
 
-use crate::{Error, ResolvedPaths, event_pipeline::EventPipeline, indexer::Indexer};
+use crate::{
+    Error, ResolvedPaths, event_pipeline::EventPipeline, indexer::Indexer,
+    music_lib::sorting::Sorter,
+};
 
 pub use config::*;
 pub use state::*;
@@ -79,13 +82,20 @@ impl Library {
         config: Config,
         paths: ResolvedPaths,
         events: EventPipeline,
+        sorter: Sorter,
     ) -> Result<Self, InitError> {
         let data = Arc::new(RwLock::new(None));
         let config = Arc::new(ConfigCells::try_new(config)?);
 
         Ok(Self {
             data: data.clone(),
-            indexer: Indexer::try_new(config.clone(), data, events, paths.data_dir.clone())?,
+            indexer: Indexer::try_new(
+                config.clone(),
+                data,
+                events,
+                sorter,
+                paths.data_dir.clone(),
+            )?,
             config,
             paths,
         })

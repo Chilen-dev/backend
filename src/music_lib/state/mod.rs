@@ -17,7 +17,7 @@ use crate::{
     Error, Event,
     event_pipeline::EventPipeline,
     indexer,
-    music_lib::{self, library_file},
+    music_lib::{self, library_file, sorting::Sorter},
 };
 
 pub use library::*;
@@ -74,6 +74,7 @@ pub(crate) fn load(
     config: Arc<music_lib::ConfigCells>,
     data_dir: PathBuf,
     events: EventPipeline,
+    sorter: Sorter,
 ) -> Result<MusicLibrary, Error> {
     trace!("Loading the music library");
 
@@ -127,10 +128,13 @@ pub(crate) fn load(
             }
         };
 
-        let lib = match MusicLibraryStored::deserialize(&mut Deserializer::from_slice(&data)) {
-            Ok(lib) => {
-                MusicLibrary::load(lib, tracks.clone().into_iter().collect(), events.clone())
-            }
+        match MusicLibraryStored::deserialize(&mut Deserializer::from_slice(&data)) {
+            Ok(lib) => MusicLibrary::load(
+                lib,
+                tracks.clone().into_iter().collect(),
+                events.clone(),
+                sorter,
+            ),
             Err(e) => {
                 // The contents are corrupt. Quarantine the file next to the original instead of
                 // silently dropping user data, then start fresh.
@@ -143,14 +147,12 @@ pub(crate) fn load(
                     quarantine_path
                 );
                 trace!("Creating a new library");
-                MusicLibrary::new(tracks.into_iter().collect(), events.clone())
+                MusicLibrary::new(tracks.into_iter().collect(), events.clone(), sorter)
             }
-        };
-
-        lib
+        }
     } else {
         trace!("The library file does not exist, creating a new library");
-        MusicLibrary::new(tracks, events.clone())
+        MusicLibrary::new(tracks, events.clone(), sorter)
     };
 
     // TODO: Don't actually send the entire struct

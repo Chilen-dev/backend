@@ -14,14 +14,11 @@ use log::{error, trace, warn};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    COLLATOR, Error, Event,
+    Error, Event,
     event_pipeline::EventPipeline,
     music_lib::{
         PlaylistId,
-        sorting::{
-            sort_albums, sort_albums_chronologically, sort_artists, sort_genres, sort_playlists,
-            sort_tracks, sort_tracks_chronologically, sort_tracks_in_album,
-        },
+        sorting::{Sorter, compare},
         state::{Playlist, PlaylistStored, Progress, Track, TrackId},
         tracks_from_m3u8,
     },
@@ -101,6 +98,7 @@ impl From<Arc<Genre>> for LibraryItem {
 #[derive(Debug, Clone)]
 pub struct MusicLibrary {
     events: EventPipeline,
+    sorter: Sorter,
 
     pub playlists: Vec<Arc<Playlist>>,
     pub favorites: HashSet<LibraryItem>,
@@ -126,15 +124,15 @@ pub struct MusicLibrary {
 }
 
 impl MusicLibrary {
-    pub(super) fn new(tracks: Vec<Track>, events: EventPipeline) -> Self {
+    pub(super) fn new(tracks: Vec<Track>, events: EventPipeline, sorter: Sorter) -> Self {
         events.emit(Event::LoadProgressChanged(Progress::RebuildingLibrary));
 
         let mut tracks: Vec<_> = tracks.into_iter().map(Arc::new).collect();
 
-        let collator = COLLATOR.read().unwrap().clone();
-        let collator = collator.as_ref();
+        let collator = sorter.collator();
+        let collator = collator.as_deref();
 
-        sort_tracks(&mut tracks);
+        sorter.sort_tracks(&mut tracks);
 
         let album_titles: HashSet<_> = tracks.iter().flat_map(|t| &t.album).collect();
         let artist_names: HashSet<_> = tracks
@@ -185,7 +183,7 @@ impl MusicLibrary {
             .into_iter()
             .map(|title| {
                 let mut tracks: Vec<_> = tracks_by_album[title].clone().into_iter().collect();
-                sort_tracks_in_album(&mut tracks);
+                sorter.sort_tracks_in_album(&mut tracks);
 
                 let mut artists: Vec<_> = tracks
                     .iter()
@@ -193,14 +191,7 @@ impl MusicLibrary {
                     .collect::<HashSet<Box<str>>>()
                     .into_iter()
                     .collect();
-                match &collator {
-                    Some(collator) => {
-                        artists.sort_by(|a1, a2| collator.compare(a1, a2));
-                    }
-                    None => {
-                        artists.sort();
-                    }
-                }
+                artists.sort_by(|a1, a2| compare(collator, a1, a2));
 
                 let date = tracks.iter().filter_map(|t| t.date).max();
                 let duration = tracks.iter().map(|t| t.duration).sum();
@@ -214,7 +205,7 @@ impl MusicLibrary {
                 })
             })
             .collect();
-        sort_albums(&mut albums);
+        sorter.sort_albums(&mut albums);
 
         let albums_by_title: HashMap<Box<str>, Arc<Album>> = albums
             .iter()
@@ -237,14 +228,14 @@ impl MusicLibrary {
             .into_iter()
             .map(|name| {
                 let mut tracks: Vec<_> = tracks_by_artist[name].clone().into_iter().collect();
-                sort_tracks_chronologically(&mut tracks);
+                sorter.sort_tracks_chronologically(&mut tracks);
 
                 let mut albums = if let Some(albums) = albums_by_artist.get(name) {
                     albums.iter().cloned().collect()
                 } else {
                     Vec::new()
                 };
-                sort_albums_chronologically(&mut albums);
+                sorter.sort_albums_chronologically(&mut albums);
 
                 Arc::new(Artist {
                     name: name.to_string().into(),
@@ -253,7 +244,7 @@ impl MusicLibrary {
                 })
             })
             .collect();
-        sort_artists(&mut artists);
+        sorter.sort_artists(&mut artists);
 
         let mut artists_by_album: HashMap<&Box<str>, HashSet<Arc<Artist>>> =
             HashMap::with_capacity(albums.len());
@@ -303,7 +294,7 @@ impl MusicLibrary {
             .into_iter()
             .map(|name| {
                 let mut tracks: Vec<_> = tracks_by_genre[name].clone().into_iter().collect();
-                sort_tracks(&mut tracks);
+                sorter.sort_tracks(&mut tracks);
 
                 let mut artists: Vec<_> = artists_by_genre
                     .get(name)
@@ -311,7 +302,7 @@ impl MusicLibrary {
                     .into_iter()
                     .flatten()
                     .collect();
-                sort_artists(&mut artists);
+                sorter.sort_artists(&mut artists);
 
                 let mut albums: Vec<_> = albums_by_genre
                     .get(name)
@@ -319,7 +310,7 @@ impl MusicLibrary {
                     .into_iter()
                     .flatten()
                     .collect();
-                sort_albums(&mut albums);
+                sorter.sort_albums(&mut albums);
 
                 Arc::new(Genre {
                     name: name.to_string().into(),
@@ -333,7 +324,7 @@ impl MusicLibrary {
         let genres_by_name: HashMap<Box<str>, Arc<Genre>> =
             genres.iter().map(|g| (g.name.clone(), g.clone())).collect();
 
-        sort_genres(&mut genres);
+        sorter.sort_genres(&mut genres);
 
         let mut track_path_map: HashMap<Box<str>, _> = HashMap::with_capacity(tracks.len());
         for t in tracks.iter() {
@@ -354,6 +345,7 @@ impl MusicLibrary {
 
         Self {
             events,
+            sorter,
             playlists: Vec::new(),
             favorites: HashSet::new(),
             tracks,
@@ -377,10 +369,11 @@ impl MusicLibrary {
         loaded: MusicLibraryStored,
         tracks: Vec<Track>,
         events: EventPipeline,
+        sorter: Sorter,
     ) -> Self {
         events.emit(Event::LoadProgressChanged(Progress::RestoringState));
 
-        let mut lib = Self::new(tracks, events);
+        let mut lib = Self::new(tracks, events, sorter.clone());
 
         let mut playlists = Vec::with_capacity(loaded.playlists.len());
         lib.playlists_by_name = HashMap::with_capacity(loaded.playlists.len());
@@ -449,14 +442,14 @@ impl MusicLibrary {
         lib.unavailable_favorites = unavailable_favorites;
         lib.playlists = playlists;
 
-        sort_playlists(&mut lib.playlists);
+        sorter.sort_playlists(&mut lib.playlists);
 
         lib
     }
 
     #[cfg(test)]
     pub(crate) fn new_testing(tracks: Vec<Track>) -> Self {
-        Self::new(tracks, EventPipeline::mock())
+        Self::new(tracks, EventPipeline::mock(), Sorter::none())
     }
 
     pub(super) fn get_playlist_id(&mut self) -> PlaylistId {
@@ -491,7 +484,7 @@ impl MusicLibrary {
             .insert(playlist.name.clone(), playlist.clone());
         self.playlists_by_id.insert(playlist.id, playlist);
         if old_name != new_name {
-            sort_playlists(&mut self.playlists);
+            self.sorter.sort_playlists(&mut self.playlists);
         }
     }
 
@@ -621,7 +614,7 @@ impl MusicLibrary {
         self.playlists.push(playlist.clone());
         self.playlists_by_name.insert(name.into(), playlist.clone());
         self.playlists_by_id.insert(playlist.id, playlist);
-        sort_playlists(&mut self.playlists);
+        self.sorter.sort_playlists(&mut self.playlists);
         self.events.emit(Event::LibraryChanged);
         Ok(())
     }

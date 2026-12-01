@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::{
     config::ResolvedPaths,
     event_pipeline::EventPipeline,
-    music_lib::{self, Config as MusicLibConfig, ConfigCells, Library, Track},
+    music_lib::{self, Config as MusicLibConfig, ConfigCells, Library, Track, sorting::Sorter},
     playback::{Config as PlaybackConfig, Player},
 };
 
@@ -50,12 +50,22 @@ pub(crate) fn test_library() -> &'static Arc<Library> {
         };
 
         let paths = test_paths();
-        let library = Library::try_new(config.clone(), paths.clone(), EventPipeline::mock())
-            .expect("Couldn't create the test library");
+        let library = Library::try_new(
+            config.clone(),
+            paths.clone(),
+            EventPipeline::mock(),
+            Sorter::none(),
+        )
+        .expect("Couldn't create the test library");
 
         let cells = Arc::new(ConfigCells::try_new(config).expect("Couldn't create the config"));
-        let loaded = music_lib::load(cells, paths.data_dir.clone(), EventPipeline::mock())
-            .expect("Couldn't load the audio assets");
+        let loaded = music_lib::load(
+            cells,
+            paths.data_dir.clone(),
+            EventPipeline::mock(),
+            Sorter::none(),
+        )
+        .expect("Couldn't load the audio assets");
         library.install_for_tests(loaded);
 
         Arc::new(library)

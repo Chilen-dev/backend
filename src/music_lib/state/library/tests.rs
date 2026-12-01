@@ -1,15 +1,12 @@
 use std::sync::Arc;
 
-use icu::collator::{Collator, options::CollatorOptions};
-
 use crate::{
     event_pipeline::EventPipeline,
     music_lib::{
         MusicLibrary, TrackId,
-        sorting::{COLLATOR, sort_tracks_in_album},
+        sorting::Sorter,
         state::{LibraryItemStored, MusicLibraryStored, Track},
     },
-    testing_config,
 };
 
 #[test]
@@ -27,7 +24,12 @@ fn favorites_are_parked_on_narrowing_and_remapped_on_widening() {
             LibraryItemStored::Track(dropped.track_id()),
         ],
     };
-    let lib = MusicLibrary::load(narrowed, vec![kept.clone()], EventPipeline::mock());
+    let lib = MusicLibrary::load(
+        narrowed,
+        vec![kept.clone()],
+        EventPipeline::mock(),
+        Sorter::none(),
+    );
     assert_eq!(lib.favorites.len(), 1);
     assert_eq!(lib.unavailable_favorite_count(), 2);
 
@@ -40,7 +42,12 @@ fn favorites_are_parked_on_narrowing_and_remapped_on_widening() {
             LibraryItemStored::Track(dropped.track_id()),
         ],
     };
-    let mut lib = MusicLibrary::load(widened, vec![kept, dropped], EventPipeline::mock());
+    let mut lib = MusicLibrary::load(
+        widened,
+        vec![kept, dropped],
+        EventPipeline::mock(),
+        Sorter::none(),
+    );
     assert_eq!(lib.favorites.len(), 2);
     assert_eq!(lib.unavailable_favorite_count(), 1);
 
@@ -61,13 +68,9 @@ fn album_track_sorting() {
     let mut tracks: Vec<_> = tracks.into_iter().map(Arc::new).collect();
     let tracks_unsorted = tracks.clone();
 
-    let config = testing_config();
-    let collator = Arc::new(
-        Collator::try_new(config.locale.clone().into(), CollatorOptions::default()).unwrap(),
-    );
-    *COLLATOR.write().unwrap() = Some(collator);
+    let sorter = Sorter::new("en-US".parse().unwrap());
 
-    sort_tracks_in_album(&mut tracks);
+    sorter.sort_tracks_in_album(&mut tracks);
     assert_eq!(
         &tracks,
         &[

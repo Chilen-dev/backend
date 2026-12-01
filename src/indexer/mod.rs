@@ -20,7 +20,7 @@ use walkdir::WalkDir;
 
 use crate::{
     event_pipeline::EventPipeline,
-    music_lib::{self, InitError, MusicLibrary, Track, save_library},
+    music_lib::{self, InitError, MusicLibrary, Track, save_library, sorting::Sorter},
 };
 
 pub use config::*;
@@ -39,6 +39,7 @@ impl Indexer {
         config: Arc<music_lib::ConfigCells>,
         library: Arc<RwLock<Option<MusicLibrary>>>,
         events: EventPipeline,
+        sorter: Sorter,
         data_dir: PathBuf,
     ) -> Result<Self, InitError> {
         let (handle, receiver) = mpsc::channel();
@@ -47,7 +48,9 @@ impl Indexer {
             let config = config.clone();
             thread::Builder::new()
                 .name("indexer_dispatch".to_owned())
-                .spawn(move || indexer_dispatch(receiver, config, library, events, data_dir))
+                .spawn(move || {
+                    indexer_dispatch(receiver, config, library, events, sorter, data_dir)
+                })
         } {
             error!("Couldn't start the indexer: {e}");
             return Err(InitError::IndexerFailed(e.to_string()));
@@ -66,6 +69,7 @@ fn indexer_dispatch(
     config: Arc<music_lib::ConfigCells>,
     library: Arc<RwLock<Option<MusicLibrary>>>,
     events: EventPipeline,
+    sorter: Sorter,
     data_dir: PathBuf,
 ) {
     while let Ok(task) = receiver.recv() {
@@ -73,7 +77,12 @@ fn indexer_dispatch(
 
         match task {
             Task::IndexFiles => {
-                match music_lib::load(config.clone(), data_dir.clone(), events.clone()) {
+                match music_lib::load(
+                    config.clone(),
+                    data_dir.clone(),
+                    events.clone(),
+                    sorter.clone(),
+                ) {
                     Ok(new_lib) => {
                         *library.write().unwrap() = Some(new_lib.clone());
                         let _ = save_library(new_lib, data_dir.clone());

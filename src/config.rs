@@ -22,45 +22,6 @@ pub struct Config {
     pub covers: covers::Config,
 }
 
-#[cfg(test)]
-pub(crate) fn testing_config() -> Config {
-    use std::num::NonZero;
-    #[cfg(feature = "mpris")]
-    use std::time::Duration;
-
-    use crate::{indexer, music_lib::ValueSeparators};
-
-    #[cfg(feature = "mpris")]
-    use crate::playback::mpris;
-
-    Config {
-        cache_dir: PathBuf::new(),
-        data_dir: PathBuf::new(),
-        locale: "en-US".parse().unwrap(),
-        playback: playback::Config {
-            rewind_threshold: None,
-            #[cfg(feature = "mpris")]
-            mpris: mpris::Config {
-                identity: "chilen_backend_test".to_string(),
-                identifier: "com.tpaau.chilen_backend_test".to_string(),
-                restart_cooldown: Duration::from_secs(5),
-            },
-        },
-        library: music_lib::Config {
-            value_separators: ValueSeparators::default(),
-            music_dir: PathBuf::new(),
-            indexer: indexer::Config::default(),
-        },
-        covers: covers::Config {
-            format: covers::ImageFormat::Png,
-            filter: image::imageops::FilterType::Nearest,
-            thumbnail_resolution: NonZero::new(20).unwrap(),
-            cover_resolution: covers::CoverResolution::Low,
-            max_extraction_threads: NonZero::new(1).unwrap(),
-        },
-    }
-}
-
 /// Resolved data and cache paths, immutable while the backend is running.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ResolvedPaths {
