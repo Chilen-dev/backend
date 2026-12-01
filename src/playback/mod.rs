@@ -36,6 +36,7 @@ pub(crate) use state::PlayerState;
 
 const MIN_SEEK_DELTA: Duration = Duration::from_secs(1);
 
+/// Why a playback operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Error {
     NoTrackAtIndex(usize),
@@ -62,12 +63,12 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::NoTrackAtIndex(_) => todo!(),
+            Error::NoTrackAtIndex(i) => write!(f, "There is no track at index {i}"),
             Error::SourceError(e) => write!(f, "Could not open the audio source: {e}"),
-            Error::PlayerPlaying => todo!(),
-            Error::PlayerPaused => todo!(),
-            Error::PlayerStopped => todo!(),
-            Error::QueueEmpty => todo!(),
+            Error::PlayerPlaying => write!(f, "The player is already playing"),
+            Error::PlayerPaused => write!(f, "The player is already paused"),
+            Error::PlayerStopped => write!(f, "The player is already stopped"),
+            Error::QueueEmpty => write!(f, "The queue is empty"),
             Error::PathInaccessible(path) => {
                 write!(f, "The path {path:?} is inaccessible or does not exist")
             }
@@ -85,9 +86,9 @@ impl std::fmt::Display for Error {
             Error::UnknownTrackPath(path) => {
                 write!(f, "No track found for path {path:?} in the library")
             }
-            Error::CannotGoNext => todo!(),
-            Error::CannotGoPrevious => todo!(),
-            Error::SeekNotSupported => todo!(),
+            Error::CannotGoNext => write!(f, "Cannot skip to the next track"),
+            Error::CannotGoPrevious => write!(f, "Cannot go to the previous track"),
+            Error::SeekNotSupported => write!(f, "Seeking is not supported"),
             Error::InvalidDuration => {
                 write!(f, "The duration has to be greater than {MIN_SEEK_DELTA:?}")
             }

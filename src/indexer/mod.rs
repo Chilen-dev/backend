@@ -100,6 +100,7 @@ fn indexer_dispatch(
     info!("Task sender dropped, stopping dispatch");
 }
 
+/// Why reading tags from an audio file failed.
 #[derive(Debug)]
 pub enum Error {
     NoTagForFile(PathBuf),
@@ -114,6 +115,8 @@ impl std::fmt::Display for Error {
         }
     }
 }
+
+impl std::error::Error for Error {}
 
 pub(crate) fn read_track_tag(path: &Path) -> Result<TaggedFile, Error> {
     match lofty::read_from_path(path) {

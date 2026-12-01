@@ -135,14 +135,22 @@ pub(crate) fn background_save_state(state: PlayerState, cache_dir: PathBuf) {
 }
 
 /// Why restoring the player state from cache failed.
-///
-/// Distinguishes I/O failures from corrupt data: a corrupt cache file is replaced with a fresh
-/// state on the next save, while an I/O failure leaves the existing file untouched.
 #[derive(Debug)]
 pub(crate) enum RestoreError {
     Unreadable(String),
     Corrupt(String),
 }
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(e) => write!(f, "The player state cache is unreadable: {e}"),
+            Self::Corrupt(e) => write!(f, "The player state cache is corrupt: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RestoreError {}
 
 pub(crate) fn restore_state_from_cache(
     cache_dir: PathBuf,

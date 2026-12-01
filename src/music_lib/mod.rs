@@ -33,6 +33,7 @@ pub struct PathMatchingResult {
     pub unmatched: Vec<PathBuf>,
 }
 
+/// Why a music library operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Error {
     LibraryNotInitialized,
@@ -55,16 +56,22 @@ impl std::fmt::Display for Error {
             Error::UnknownPlaylist(name) => {
                 write!(f, "The playlist \"{name}\" does not exist in the library")
             }
-            Error::PlaylistExportFailed(_) => todo!(),
+            Error::PlaylistExportFailed(e) => write!(f, "Could not export the playlist: {e}"),
             Error::PlaylistReadFailed(e) => write!(f, "Could not read the playlist file: {e}"),
-            Error::PlaylistParseFailed(_) => todo!(),
-            Error::UnknownTrack(_) => todo!(),
-            Error::InvalidPlaylistName(_) => todo!(),
-            Error::StateNotReadable(_) => todo!(),
-            Error::IndexOutOutBounds { index, len } => todo!(),
+            Error::PlaylistParseFailed(e) => write!(f, "Could not parse the playlist file: {e}"),
+            Error::UnknownTrack(id) => write!(f, "No track with id {id:?} in the library"),
+            Error::InvalidPlaylistName(name) => {
+                write!(f, "The playlist name \"{name}\" is invalid")
+            }
+            Error::StateNotReadable(e) => write!(f, "Could not read the library state: {e}"),
+            Error::IndexOutOutBounds { index, len } => {
+                write!(f, "Index {index} is out of bounds for {len} items")
+            }
         }
     }
 }
+
+impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct Library {
