@@ -2,6 +2,7 @@
 use std::time::Duration;
 use std::{path::PathBuf, sync::Arc};
 
+use crate::music_lib::TrackId;
 #[cfg(test)]
 use crate::{
     Error,
@@ -10,7 +11,6 @@ use crate::{
         state::{MusicLibrary, Playlist},
     },
 };
-use crate::{music_lib::TrackId, testing_init_config};
 
 #[cfg(test)]
 fn unique_playlists(count: usize) -> Vec<Playlist> {
@@ -49,7 +49,6 @@ fn playlist_track_removal() {
 
 #[test]
 fn playlist_removal() {
-    testing_init_config();
     let playlists = unique_playlists(10);
     let mut lib = MusicLibrary::new_testing(Vec::new());
     for p in playlists.iter() {
@@ -87,7 +86,6 @@ fn playlist_removal() {
 
 #[test]
 fn playlist_creation() {
-    testing_init_config();
     let tracks = Track::unique_tracks(10);
     let mut lib = MusicLibrary::new_testing(tracks.clone());
 
@@ -126,7 +124,6 @@ fn playlist_creation() {
 
 #[test]
 fn playlist_deletion() {
-    testing_init_config();
     let mut lib = MusicLibrary::new_testing(Track::unique_tracks(10));
 
     assert!(lib.find_playlist_by_name("Test1").is_none());
@@ -174,7 +171,6 @@ fn playlist_deletion() {
 
 #[test]
 fn track_append() {
-    testing_init_config();
     let tracks = Track::unique_tracks(10);
     let mut lib = MusicLibrary::new_testing(tracks.clone());
 
@@ -194,7 +190,6 @@ fn track_append() {
 
 #[test]
 fn lib_track_removal() {
-    testing_init_config();
     let tracks = Track::unique_tracks(10);
     let mut lib = MusicLibrary::new_testing(tracks.clone());
 
@@ -224,7 +219,6 @@ fn lib_track_removal() {
 // error left the playlist gone from memory and the next successful save persisted the loss.
 #[test]
 fn playlist_survives_failed_track_removal() {
-    testing_init_config();
     let tracks = Track::unique_tracks(10);
     let mut lib = MusicLibrary::new_testing(tracks.clone());
 

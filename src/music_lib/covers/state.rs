@@ -15,19 +15,19 @@ use crate::{
     event_pipeline,
     indexer::{get_primary_tag, read_track_tag},
     music_lib::{
-        Playlist, Track, TrackId,
+        Library, Playlist, Track, TrackId,
         covers::{
             Config, ConfigCells, Cover, CoverCache, CoverId, DispatchHandle, Event, InitError,
             Task, TaskKey,
             accessor::{CoverKey, DerivedCoverKey},
             encode_cover_to_path, get_cache_dir, needs_resize, pick_front_cover_or_replacement,
         },
-        find_playlist_by_name, find_track_by_id,
     },
 };
 
 pub(crate) struct CoverState {
     pub config: ConfigCells,
+    library: Arc<Library>,
     track_cover_cache_dir: PathBuf,
     track_thumbnail_cache_dir: PathBuf,
     playlist_cover_cache_dir: PathBuf,
@@ -62,7 +62,11 @@ impl CoverState {
     /// bounded until the pending-extraction queue cap limits total queue growth.
     const DERIVED_SEED_BATCH: usize = 4;
 
-    pub fn try_new(config: Config, cache_dir: PathBuf) -> Result<Self, InitError> {
+    pub fn try_new(
+        config: Config,
+        cache_dir: PathBuf,
+        library: Arc<Library>,
+    ) -> Result<Self, InitError> {
         let track_cover_cache_dir =
             get_cache_dir(cache_dir.clone(), &["covers", "tracks", "hires"])
                 .map_err(InitError::DirectoryInitializationFailed)?;
@@ -77,6 +81,7 @@ impl CoverState {
                 .map_err(InitError::DirectoryInitializationFailed)?;
 
         Ok(Self {
+            library,
             config: config.into(),
             track_cover_cache_dir,
             track_thumbnail_cache_dir,
@@ -589,7 +594,7 @@ impl CoverState {
                 {
                     Some(self.track_cover(cover_id))
                 } else {
-                    let track = match find_track_by_id(id) {
+                    let track = match self.library.find_track_by_id(id) {
                         Ok(result) => {
                             if let Some(track) = result {
                                 track
@@ -612,7 +617,7 @@ impl CoverState {
                 }
             }
             CoverKey::Playlist(name) => {
-                let playlist = match find_playlist_by_name(&name) {
+                let playlist = match self.library.find_playlist_by_name(&name) {
                     Ok(result) => {
                         if let Some(playlist) = result {
                             playlist

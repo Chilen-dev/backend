@@ -4,9 +4,11 @@ use std::{
     num::NonZero,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
 };
 
 use lofty::{
@@ -18,10 +20,73 @@ use walkdir::WalkDir;
 
 use crate::{
     event_pipeline,
-    music_lib::{self, MUSIC_DIR, Track},
+    music_lib::{self, InitError, MusicLibrary, Track, save_library},
 };
 
 pub use config::*;
+
+enum Task {
+    IndexFiles,
+}
+
+pub(crate) struct Indexer {
+    config: Arc<music_lib::ConfigCells>,
+    handle: mpsc::Sender<Task>,
+}
+
+impl Indexer {
+    pub(crate) fn try_new(
+        config: Arc<music_lib::ConfigCells>,
+        library: Arc<RwLock<Option<MusicLibrary>>>,
+        data_dir: PathBuf,
+    ) -> Result<Self, InitError> {
+        let (handle, receiver) = mpsc::channel();
+
+        if let Err(e) = {
+            let config = config.clone();
+            thread::Builder::new()
+                .name("indexer_dispatch".to_owned())
+                .spawn(move || indexer_dispatch(receiver, config, library, data_dir))
+        } {
+            error!("Couldn't start the indexer: {e}");
+            return Err(InitError::IndexerFailed(e.to_string()));
+        }
+
+        Ok(Self {
+            config: config.into(),
+            handle,
+        })
+    }
+
+    pub(crate) fn request_reindex(&self) {
+        let _ = self.handle.send(Task::IndexFiles);
+    }
+}
+
+fn indexer_dispatch(
+    receiver: mpsc::Receiver<Task>,
+    config: Arc<music_lib::ConfigCells>,
+    library: Arc<RwLock<Option<MusicLibrary>>>,
+    data_dir: PathBuf,
+) {
+    while let Ok(task) = receiver.recv() {
+        while receiver.try_recv().is_ok() {}
+
+        match task {
+            Task::IndexFiles => match music_lib::load(config.clone(), data_dir.clone()) {
+                Ok(new_lib) => {
+                    *library.write().unwrap() = Some(new_lib.clone());
+                    let _ = save_library(new_lib, data_dir.clone());
+                }
+                Err(e) => {
+                    error!("Couldn't finish the indexing: {e}");
+                }
+            },
+        }
+    }
+
+    info!("Task sender dropped, stopping dispatch");
+}
 
 pub enum Error {
     NoTagForFile(PathBuf),
@@ -58,11 +123,7 @@ pub(crate) fn get_primary_tag(tagged_file: TaggedFile) -> Result<Tag, Error> {
     }
 }
 
-fn index_files(
-    files: Vec<PathBuf>,
-    library_config: music_lib::Config,
-    indexer_config: Config,
-) -> Vec<Track> {
+fn index_files(files: Vec<PathBuf>, config: Arc<music_lib::ConfigCells>) -> Vec<Track> {
     let total = files.len();
     let mut tracks = Mutex::new(Vec::with_capacity(files.len()));
     let next_index = AtomicUsize::new(0);
@@ -76,7 +137,7 @@ fn index_files(
     ));
 
     std::thread::scope(|s| {
-        let mult = indexer_config.indexing_intensity.multiplier();
+        let mult = config.indexer.indexing_intensity().multiplier();
         let available_threads = std::thread::available_parallelism().map_or(1, |v| {
             (NonZero::get(v) as f32 * mult)
                 .max(1.0)
@@ -94,7 +155,7 @@ fn index_files(
                         }
                     };
 
-                    let track = match Track::new(file.clone(), &tagged_file, &library_config) {
+                    let track = match Track::new(file.clone(), &tagged_file, config.clone()) {
                         Ok(track) => track,
                         Err(e) => {
                             warn!("Could not create a track struct: {e}");
@@ -131,10 +192,7 @@ fn index_files(
     tracks.into_inner().unwrap()
 }
 
-pub(crate) fn index(
-    library_config: music_lib::Config,
-    indexer_config: Config,
-) -> Result<Vec<Track>, crate::Error> {
+pub(crate) fn index(config: Arc<music_lib::ConfigCells>) -> Result<Vec<Track>, crate::Error> {
     #[cfg(debug_assertions)]
     {
         warn!(
@@ -142,20 +200,7 @@ pub(crate) fn index(
         );
     }
 
-    let music_dir = match MUSIC_DIR.read().unwrap().clone() {
-        Some(dir) => dir,
-        None => return Err(crate::Error::LibraryPathUnset),
-    };
-
-    match music_dir.is_dir() {
-        true => {
-            trace!("Indexing directory: {music_dir:?}");
-        }
-        false => {
-            error!("Music library path is not a directory!");
-            return Err(crate::Error::NotADirectory(music_dir));
-        }
-    }
+    let music_dir = config.music_dir().clone();
 
     event_pipeline::emit(crate::Event::LoadProgressChanged(
         music_lib::Progress::FindingTracks,
@@ -188,5 +233,5 @@ pub(crate) fn index(
         })
         .collect();
 
-    Ok(index_files(files, library_config, indexer_config))
+    Ok(index_files(files, config))
 }

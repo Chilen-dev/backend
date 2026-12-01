@@ -5,17 +5,17 @@ mod track;
 use std::{
     fs::{read, rename},
     path::PathBuf,
-    sync::{LazyLock, RwLock},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use log::{error, trace};
-use serde::{Deserialize, Serialize};
-use serde_json::{Deserializer, Serializer};
+use serde::Deserialize;
+use serde_json::Deserializer;
 
 use crate::{
     Error, Event, event_pipeline, indexer,
-    music_lib::{self, DATA_DIR},
+    music_lib::{self, library_file},
 };
 
 pub use library::*;
@@ -66,87 +66,17 @@ pub enum Progress {
     Failed(Error),
 }
 
-static LIBRARY_FILE: LazyLock<PathBuf> = LazyLock::new(|| {
-    let mut data = DATA_DIR.read().unwrap().clone().unwrap();
-    data.push("library");
-    data
-});
-
-pub(crate) static MUSIC_LIBRARY: RwLock<Option<MusicLibrary>> = RwLock::new(None);
-
-pub(crate) fn unwrap_lib_ref(maybe_lib: Option<&MusicLibrary>) -> Result<&MusicLibrary, Error> {
-    match maybe_lib {
-        Some(lib) => Ok(lib),
-        None => Err(Error::LibraryNotInitialized),
-    }
-}
-
-pub(crate) fn unwrap_lib_mut(
-    maybe_lib: Option<&mut MusicLibrary>,
-) -> Result<&mut MusicLibrary, Error> {
-    match maybe_lib {
-        Some(lib) => Ok(lib),
-        None => Err(Error::LibraryNotInitialized),
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn get_library() -> MusicLibrary {
-    MUSIC_LIBRARY
-        .read()
-        .unwrap()
-        .as_ref()
-        .expect("Couldn't get the music library")
-        .clone()
-}
-
-/// Save the library state to a file.
-///
-/// Serializes the current state while the read lock is held, so the bytes always represent one
-/// coherent state, and queues them for the persistence thread, which performs the atomic write.
-pub(crate) fn save_library() -> Result<(), Error> {
-    trace!("Saving the library state");
-
-    let data = {
-        let lib = MUSIC_LIBRARY.read().unwrap();
-        match lib.as_ref() {
-            Some(lib) => {
-                let stored = MusicLibraryStored::from(lib.clone());
-
-                let mut data = Vec::new();
-                stored.serialize(&mut Serializer::new(&mut data)).unwrap();
-                data
-            }
-            None => {
-                error!("Cannot save the library since it is uninitialized!");
-                return Err(Error::LibraryNotInitialized);
-            }
-        }
-    };
-
-    if DATA_DIR.read().unwrap().is_none() {
-        error!("Cannot save the library, the data directory is not set!");
-        return Err(Error::LibraryNotInitialized);
-    }
-
-    crate::persistence::queue_save(crate::persistence::SaveJob {
-        path: LIBRARY_FILE.clone(),
-        bytes: data,
-    });
-    Ok(())
-}
-
 // FIX: This function hangs if if the `MusicLibrary` struct changes (and can't be deserialized)
 /// Load the music library from the playlists file.
 pub(crate) fn load(
-    library_config: music_lib::Config,
-    indexer_config: indexer::Config,
-) -> Result<(), Error> {
+    config: Arc<music_lib::ConfigCells>,
+    data_dir: PathBuf,
+) -> Result<MusicLibrary, Error> {
     trace!("Loading the music library");
 
     let time_start = SystemTime::now();
 
-    let tracks = match indexer::index(library_config, indexer_config) {
+    let tracks = match indexer::index(config) {
         Ok(tracks) => tracks,
         Err(e) => {
             event_pipeline::emit(Event::LibraryLoadFailed(e.to_string()));
@@ -161,7 +91,7 @@ pub(crate) fn load(
         tracks.len()
     );
 
-    let library_state = LIBRARY_FILE.clone();
+    let library_state = library_file(data_dir);
 
     trace!("Loading the library state from {library_state:?}");
 
@@ -174,7 +104,7 @@ pub(crate) fn load(
         }
     };
 
-    if exists {
+    let lib = if exists {
         trace!("Restoring the library state");
 
         if !library_state.is_file() {
@@ -212,15 +142,14 @@ pub(crate) fn load(
             }
         };
 
-        *MUSIC_LIBRARY.write().unwrap() = Some(lib);
+        lib
     } else {
         trace!("The library file does not exist, creating a new library");
-        *MUSIC_LIBRARY.write().unwrap() = Some(MusicLibrary::new(tracks));
-    }
-    event_pipeline::emit(Event::LibraryChanged(Box::new(
-        MUSIC_LIBRARY.read().unwrap().as_ref().unwrap().clone(),
-    )));
-    save_library()?;
+        MusicLibrary::new(tracks)
+    };
+
+    // TODO: Don't actually send the entire struct
+    event_pipeline::emit(Event::LibraryChanged(Box::new(lib.clone())));
 
     let time_elapsed = time_start.elapsed().unwrap_or(Duration::from_secs(0));
     trace!(
@@ -230,5 +159,5 @@ pub(crate) fn load(
 
     event_pipeline::emit(Event::LoadProgressChanged(Progress::Done));
 
-    Ok(())
+    Ok(lib)
 }

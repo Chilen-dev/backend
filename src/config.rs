@@ -1,13 +1,10 @@
-use std::{path::PathBuf, sync::RwLock};
+use std::path::PathBuf;
 
-use icu::{
-    collator::{Collator, options::CollatorOptions},
-    locale::Locale,
-};
+use icu::locale::Locale;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    InitError, indexer,
+    InitError,
     music_lib::{self, covers},
     playback,
     utils::init_dir,
@@ -31,30 +28,26 @@ pub struct Config {
     #[cfg(feature = "mpris")]
     pub identifier: String,
     pub cache_dir: PathBuf,
-    // TODO: Support for multiple music library directories
-    pub music_dir: PathBuf,
     pub data_dir: PathBuf,
     pub locale: Locale,
     pub playback: playback::Config,
     pub library: music_lib::Config,
-    pub indexer: indexer::Config,
     /// Runtime-editable cover configuration. See [`covers::Config`].
     #[serde(default)]
     pub covers: covers::Config,
 }
 
 #[cfg(test)]
-pub(crate) fn testing_init_config() {
-    use std::{num::NonZero, sync::Arc};
+pub(crate) fn testing_config() -> Config {
+    use std::num::NonZero;
 
     use crate::{indexer, music_lib::ValueSeparators};
 
-    *crate::CONFIG.write().unwrap() = Some(Arc::new(Config {
-        identity: "Chilen".to_string(),
+    Config {
+        identity: "chilen_backend_test".to_string(),
         #[cfg(feature = "mpris")]
-        identifier: "com.tpaau.Chilen".to_string(),
+        identifier: "com.tpaau.chilen_backend_test".to_string(),
         cache_dir: PathBuf::new(),
-        music_dir: PathBuf::new(),
         data_dir: PathBuf::new(),
         locale: "en-US".parse().unwrap(),
         playback: playback::Config {
@@ -62,8 +55,9 @@ pub(crate) fn testing_init_config() {
         },
         library: music_lib::Config {
             value_separators: ValueSeparators::default(),
+            music_dir: PathBuf::new(),
+            indexer: indexer::Config::default(),
         },
-        indexer: indexer::Config::default(),
         covers: covers::Config {
             format: covers::ImageFormat::Png,
             filter: image::imageops::FilterType::Nearest,
@@ -71,13 +65,14 @@ pub(crate) fn testing_init_config() {
             cover_resolution: covers::CoverResolution::Low,
             max_extraction_threads: NonZero::new(1).unwrap(),
         },
-    }))
+    }
 }
 
+/// Resolved data and cache paths, immutable while the backend is running.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ResolvedPaths {
-    cache_dir: PathBuf,
-    data_dir: PathBuf,
+    pub(crate) cache_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
 }
 
 impl ResolvedPaths {
@@ -88,31 +83,6 @@ impl ResolvedPaths {
         Ok(Self {
             cache_dir,
             data_dir,
-        })
-    }
-}
-
-/// Runtime-editable config properties.
-pub struct ConfigCells {
-    collator: Option<Collator>,
-    music_dir: RwLock<PathBuf>,
-    pub library: music_lib::ConfigCells,
-    pub indexer: indexer::ConfigCells,
-}
-
-impl ConfigCells {
-    pub fn try_new(config: Config) -> Result<Self, InitError> {
-        init_dir(&config.music_dir, true).map_err(InitError::LibrarySourceUnreadable)?;
-
-        let collator = Collator::try_new(config.locale.clone().into(), CollatorOptions::default())
-            .map(|c| c.static_to_owned())
-            .ok();
-
-        Ok(Self {
-            collator,
-            music_dir: config.music_dir.into(),
-            library: config.library.into(),
-            indexer: config.indexer.into(),
         })
     }
 }

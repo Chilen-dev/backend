@@ -8,44 +8,36 @@ pub mod playback;
 mod tests;
 pub(crate) mod utils;
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, RwLock, mpsc},
-    thread,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use icu::collator::{Collator, options::CollatorOptions};
-use log::{error, info, warn};
 
 use crate::{
     event_pipeline::EventPipeline,
     music_lib::{
-        MusicLibrary, TrackId,
+        Library, TrackId,
         covers::{self, CoverCache},
-        set_dirs,
         sorting::COLLATOR,
     },
     playback::Player,
 };
 
-use crate::event_pipeline::EVENT_SENDER;
-
 pub use config::*;
 pub use event_pipeline::Event;
 
 pub enum InitError {
-    LibrarySourceUnreadable(String),
     DataDirUnreadable(String),
     CacheDirUnreadable(String),
     Covers(covers::InitError),
     Playback(playback::InitError),
+    Library(music_lib::InitError),
 }
 
 pub struct Backend {
     resolved_paths: ResolvedPaths,
-    config: ConfigCells,
 
-    library: RwLock<Option<MusicLibrary>>,
+    collator: Option<Collator>,
+    library: Arc<Library>,
     player: Player,
     covers: CoverCache,
     events: EventPipeline,
@@ -58,12 +50,20 @@ impl Backend {
     ) -> Result<Self, InitError> {
         let paths = ResolvedPaths::try_new(config.cache_dir.clone(), config.data_dir.clone())?;
 
+        let collator = Collator::try_new(config.locale.clone().into(), CollatorOptions::default())
+            .map(|c| c.static_to_owned())
+            .ok();
+
+        let library =
+            Arc::new(Library::try_new(config.library, paths.clone()).map_err(InitError::Library)?);
+
         Ok(Self {
             resolved_paths: paths.clone(),
-            config: ConfigCells::try_new(config.clone())?,
-            library: RwLock::new(None),
+
+            collator,
+            library: library.clone(),
             player: Player::try_new(config.playback, paths).map_err(InitError::Playback)?,
-            covers: CoverCache::try_new(config.covers, config.cache_dir)
+            covers: CoverCache::try_new(config.covers, config.cache_dir, library)
                 .map_err(InitError::Covers)?,
             events: EventPipeline::new(handle_event),
         })
@@ -239,67 +239,71 @@ impl std::fmt::Display for Error {
     }
 }
 
-static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
+// static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
 
-#[cfg(test)]
-pub(crate) fn get_config() -> Arc<Config> {
-    let guard = CONFIG.read().unwrap();
-    guard.as_ref().unwrap().clone()
-}
+// #[cfg(test)]
+// pub(crate) fn get_config() -> Arc<Config> {
+//     let guard = CONFIG.read().unwrap();
+//     guard.as_ref().unwrap().clone()
+// }
 
-// TODO: Unused cached cover art cleanup here somewhere
-pub fn init(config: Config) -> Result<mpsc::Receiver<Event>, Error> {
-    let (sender, receiver) = mpsc::channel();
-    *EVENT_SENDER.write().unwrap() = Some(sender);
+// // TODO: Unused cached cover art cleanup here somewhere
+// pub fn init(config: Config) -> Result<mpsc::Receiver<Event>, Error> {
+//     let (sender, receiver) = mpsc::channel();
+//     *EVENT_SENDER.write().unwrap() = Some(sender);
 
-    thread::spawn(|| {
-        *CONFIG.write().unwrap() = Some(Arc::new(config.clone()));
-        *COLLATOR.write().unwrap() =
-            match Collator::try_new(config.locale.clone().into(), CollatorOptions::default()) {
-                Ok(c) => Some(Arc::new(c)),
-                Err(e) => {
-                    error!("Could not initialize the collator, things will be unordered: {e}");
-                    None
-                }
-            };
+//     thread::spawn(|| {
+//         *CONFIG.write().unwrap() = Some(Arc::new(config.clone()));
+//         *COLLATOR.write().unwrap() =
+//             match Collator::try_new(config.locale.clone().into(), CollatorOptions::default()) {
+//                 Ok(c) => Some(Arc::new(c)),
+//                 Err(e) => {
+//                     error!("Could not initialize the collator, things will be unordered: {e}");
+//                     None
+//                 }
+//             };
 
-        if let Err(e) = set_dirs(config.data_dir, config.cache_dir, config.music_dir) {
-            error!("Could not set the initial directories: {e}");
-            event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
-            return;
-        }
-        if let Err(e) = music_lib::load(config.library, config.indexer) {
-            error!("Could not load the music library: {e}");
-            event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
-            return;
-        }
-        playback::init(
-            #[cfg(feature = "mpris")]
-            config.identity,
-            #[cfg(feature = "mpris")]
-            config.identifier,
-        )
-    });
+//         if let Err(e) = set_dirs(
+//             config.data_dir,
+//             config.cache_dir,
+//             config.library.music_dir.clone(),
+//         ) {
+//             error!("Could not set the initial directories: {e}");
+//             event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
+//             return;
+//         }
+//         if let Err(e) = music_lib::load(config.library.clone(), config.library.indexer) {
+//             error!("Could not load the music library: {e}");
+//             event_pipeline::emit(Event::LoadProgressChanged(music_lib::Progress::Failed(e)));
+//             return;
+//         }
+//         playback::init(
+//             #[cfg(feature = "mpris")]
+//             config.identity,
+//             #[cfg(feature = "mpris")]
+//             config.identifier,
+//         )
+//     });
 
-    Ok(receiver)
-}
+//     Ok(receiver)
+// }
 
-// TODO: Should also acquire read locks to all important resources (eg. library) to make sure no
-// threads are writing anything to the drive.
-// It should also use a best-effort approach and close as much as possible
-/// Shut the daemon down gracefully.
-pub fn shutdown() -> Result<(), String> {
-    info!("Cleaning up on shutdown...");
-    let guard = playback::state::PLAYER_STATE.read().unwrap();
-    match guard.as_ref().cloned() {
-        Some(state) => {
-            if let Err(e) = playback::state::persistence::save_state(state) {
-                error!("Couldn't save playback state on quit: {e}");
-                return Err(e);
-            }
-        }
-        None => warn!("Player state is not initialized, maybe the daemon was closed too soon?"),
-    }
-    info!("Clean up completed");
-    Ok(())
-}
+// // TODO: Should also acquire read locks to all important resources (eg. library) to make sure no
+// // threads are writing anything to the drive.
+// // It should also use a best-effort approach and close as much as possible
+// /// Shut the daemon down gracefully.
+// pub fn shutdown() -> Result<(), String> {
+//     info!("Cleaning up on shutdown...");
+//     let guard = playback::state::PLAYER_STATE.read().unwrap();
+//     match guard.as_ref().cloned() {
+//         Some(state) => {
+//             if let Err(e) = playback::state::persistence::save_state(state) {
+//                 error!("Couldn't save playback state on quit: {e}");
+//                 return Err(e);
+//             }
+//         }
+//         None => warn!("Player state is not initialized, maybe the daemon was closed too soon?"),
+//     }
+//     info!("Clean up completed");
+//     Ok(())
+// }

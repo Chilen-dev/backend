@@ -4,6 +4,7 @@ use std::{
     io::BufReader,
     ops::Deref,
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
@@ -83,7 +84,7 @@ impl Track {
     pub(crate) fn new(
         path: PathBuf,
         tagged_file: &TaggedFile,
-        config: &music_lib::Config,
+        config: Arc<music_lib::ConfigCells>,
     ) -> Result<Self, String> {
         let tag = match tagged_file.primary_tag() {
             Some(tag) => tag,
@@ -128,7 +129,7 @@ impl Track {
                 tag.artist().map(|a| {
                     a.split(|c| {
                         config
-                            .value_separators
+                            .value_separators()
                             .artist
                             .iter()
                             .any(|s| s.chars().any(|sc| sc == c))
@@ -151,7 +152,7 @@ impl Track {
             genre
                 .split(|c| {
                     config
-                        .value_separators
+                        .value_separators()
                         .genre
                         .iter()
                         .any(|s| s.chars().any(|sc| sc == c))

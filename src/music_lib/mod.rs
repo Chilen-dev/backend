@@ -7,23 +7,341 @@ mod state;
 mod tests;
 
 use std::{
-    fs::{File, create_dir_all, read},
+    fs::{File, read},
     io::Write,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use log::{error, trace, warn};
+use log::{error, trace};
 use m3u8_rs::{MediaPlaylist, MediaSegment};
+use serde::Serialize;
+use serde_json::Serializer;
 
-use crate::{CONFIG, Error};
+use crate::{Error, ResolvedPaths, indexer::Indexer};
 
 pub use config::*;
 pub use state::*;
 
-pub(crate) static DATA_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
-pub(crate) static MUSIC_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
-pub(crate) static CACHE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+pub enum InitError {
+    LibrarySourceUnreadable(String),
+    IndexerFailed(String),
+}
+
+pub struct Library {
+    data: Arc<RwLock<Option<MusicLibrary>>>,
+    indexer: Indexer,
+    config: Arc<ConfigCells>,
+    paths: ResolvedPaths,
+}
+
+/// A read-locked view of the [`MusicLibrary`], guaranteed to be initialized by [`Library::library_ref`].
+pub(crate) struct MusicLibraryRef<'a>(RwLockReadGuard<'a, Option<MusicLibrary>>);
+
+impl Deref for MusicLibraryRef<'_> {
+    type Target = MusicLibrary;
+
+    fn deref(&self) -> &Self::Target {
+        // Guaranteed to be `Some` by the acquiring function.
+        self.0
+            .as_ref()
+            .expect("music library should be initialized")
+    }
+}
+
+/// A write-locked view of the [`MusicLibrary`], guaranteed to be initialized by [`Library::library_mut`].
+pub(crate) struct MusicLibraryMut<'a>(RwLockWriteGuard<'a, Option<MusicLibrary>>);
+
+impl Deref for MusicLibraryMut<'_> {
+    type Target = MusicLibrary;
+
+    fn deref(&self) -> &Self::Target {
+        // Guaranteed to be `Some` by the acquiring function.
+        self.0
+            .as_ref()
+            .expect("music library should be initialized")
+    }
+}
+
+impl DerefMut for MusicLibraryMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // Guaranteed to be `Some` by the acquiring function.
+        self.0
+            .as_mut()
+            .expect("music library should be initialized")
+    }
+}
+
+impl Library {
+    pub(crate) fn try_new(config: Config, paths: ResolvedPaths) -> Result<Self, InitError> {
+        let data = Arc::new(RwLock::new(None));
+        let config = Arc::new(ConfigCells::try_new(config)?);
+
+        Ok(Self {
+            data: data.clone(),
+            indexer: Indexer::try_new(config.clone(), data, paths.data_dir.clone())?,
+            config,
+            paths,
+        })
+    }
+
+    pub fn request_reindex(&self) {
+        self.indexer.request_reindex();
+    }
+
+    /// Reads the [`MusicLibrary`], acquiring the lock here so call sites cannot forget it.
+    ///
+    /// Fails with [`Error::LibraryNotInitialized`] if the library was not initialized yet.
+    pub(crate) fn library_ref(&self) -> Result<MusicLibraryRef<'_>, Error> {
+        let guard = self.data.read().unwrap();
+        if guard.is_some() {
+            Ok(MusicLibraryRef(guard))
+        } else {
+            Err(Error::LibraryNotInitialized)
+        }
+    }
+
+    /// The mutable counterpart of [`Library::library_ref`].
+    pub(crate) fn library_mut(&self) -> Result<MusicLibraryMut<'_>, Error> {
+        let guard = self.data.write().unwrap();
+        if guard.is_some() {
+            Ok(MusicLibraryMut(guard))
+        } else {
+            Err(Error::LibraryNotInitialized)
+        }
+    }
+
+    pub(crate) fn save(&self) -> Result<(), Error> {
+        let lib = self.library_ref()?.clone();
+        save_library(lib, self.paths.data_dir.clone())
+    }
+
+    /// Find indexed tracks in the music library by their paths.
+    ///
+    /// # Fails
+    /// The function will fail if any of the provided paths are not present in the music library, and
+    /// the `allow_failure` argument is set to `false`.
+    ///
+    /// If the `allow_failure` argument is `true`, the function will iterate over all the provided paths
+    /// and return only those that correspond to tracks in the music library. It might return an empty
+    /// vector if no paths could be matched.
+    ///
+    /// It might also fail if the music library is not initialized, so you should never run `unwrap`
+    /// on the result of this function.
+    pub(crate) fn tracks_from_paths(
+        &self,
+        track_paths: &[PathBuf],
+        // Whether nonexistent paths should result in a failure.
+        allow_failure: bool,
+    ) -> Result<Vec<Arc<Track>>, Error> {
+        let lib = self.library_ref()?;
+        let mut out = Vec::with_capacity(track_paths.len());
+
+        for path in track_paths {
+            if let Some(track) = lib.find_track_by_path(&path.to_string_lossy()) {
+                out.push(track);
+            } else if !allow_failure {
+                return Err(Error::UnknownTrackPath(path.to_path_buf()));
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub fn find_playlist_by_name(&self, name: &str) -> Result<Option<Arc<Playlist>>, Error> {
+        let lib = self.library_ref()?;
+        Ok(lib.find_playlist_by_name(name).cloned())
+    }
+
+    pub fn find_track_by_id(&self, id: TrackId) -> Result<Option<Arc<Track>>, Error> {
+        let lib = self.library_ref()?;
+        Ok(lib.find_track_by_id(id).cloned())
+    }
+
+    pub fn find_tracks_by_ids(&self, tracks: &[TrackId]) -> Result<IdMatchingResult, Error> {
+        let lib = self.library_ref()?;
+        Ok(lib.find_tracks_by_ids(tracks))
+    }
+
+    // TODO: Reject empty playlists
+    // TEST: Check if export work correctly
+    pub fn export_playlist_to_m3u8(&self, name: &str, path: &Path) -> Result<(), Error> {
+        trace!("Exporting a playlist to an M3U8 file in {path:?}");
+        let lib = self.library_ref()?;
+        let pl = match lib.find_playlist_by_name(name) {
+            Some(pl) => pl,
+            None => return Err(Error::UnknownPlaylist(name.to_string())),
+        };
+
+        let music_dir = self.config.music_dir().clone();
+        let segments = pl
+            .tracks
+            .iter()
+            .map(|t| MediaSegment {
+                uri: {
+                    if path.parent() == Some(&music_dir) {
+                        match t.path.strip_prefix(music_dir.clone()) {
+                            Ok(path) => path.to_path_buf(),
+                            Err(_) => path.to_path_buf(),
+                        }
+                    } else {
+                        t.path.clone()
+                    }
+                },
+                duration: t.duration,
+                title: t.title.clone().map(|t| t.into_string()),
+            })
+            .collect();
+        drop(lib);
+        let media_playlist = MediaPlaylist { segments };
+        let mut file = match File::create(path) {
+            Ok(file) => file,
+            Err(e) => {
+                error!("Could not open the m3u8 export file for writing: {e}");
+                return Err(Error::PlaylistExportFailed);
+            }
+        };
+        match file.write_all(media_playlist.serialize().as_bytes()) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                error!("Could not write the playlist contents to a file: {e}");
+                Err(Error::PlaylistExportFailed)
+            }
+        }
+    }
+
+    pub fn create_playlist(
+        &self,
+        name: &str,
+        track_paths: &Option<Vec<PathBuf>>,
+    ) -> Result<(), Error> {
+        let name = name.trim();
+        let name = {
+            let lib = self.library_ref()?;
+            if name.is_empty() {
+                lib.get_default_playlist_name()
+            } else {
+                name.to_string()
+            }
+        };
+
+        {
+            let mut lib = self.library_mut()?;
+            lib.create_playlist(&name, track_paths)?;
+        }
+
+        self.save()
+    }
+
+    pub fn rename_playlist(&self, source: &str, target: &str) -> Result<(), Error> {
+        {
+            let mut lib = self.library_mut()?;
+            lib.rename_playlist(source, target)?;
+        }
+
+        self.save()
+    }
+
+    pub fn import_playlist_from_m3u8(
+        &self,
+        name: Option<String>,
+        file: &PathBuf,
+    ) -> Result<(), Error> {
+        {
+            let mut lib = self.library_mut()?;
+            lib.import_m3u8_playlist(file, name)?;
+        }
+
+        self.save()
+    }
+
+    pub fn delete_playlists(&self, playlists: Vec<&str>) -> Result<(), Error> {
+        {
+            let mut lib = self.library_mut()?;
+            lib.remove_playlists(playlists)?;
+        }
+
+        self.save()
+    }
+
+    pub fn add_tracks(&self, playlist: &str, tracks: &[TrackId]) -> Result<(), Error> {
+        {
+            let mut lib = self.library_mut()?;
+            lib.add_tracks(playlist, tracks)?;
+        }
+
+        self.save()
+    }
+
+    /// Remove tracks by indices from a playlist.
+    pub fn remove_tracks_by_indices(
+        &self,
+        playlist: &str,
+        tracks: Vec<usize>,
+    ) -> Result<(), Error> {
+        {
+            let mut lib = self.library_mut()?;
+            lib.remove_tracks(playlist, tracks)?;
+        }
+
+        self.save()
+    }
+
+    /// Adds a new favorite item to the library.
+    ///
+    /// Fails if the library is not initialized.
+    pub fn add_favorite(&self, item: impl Into<LibraryItem>) -> Result<(), Error> {
+        trace!("Adding an item to favorites");
+
+        {
+            let mut lib = self.library_mut()?;
+            lib.add_favorite(item.into())?;
+        }
+
+        self.save()
+    }
+
+    /// Removes an item from the favorites list.
+    ///
+    /// Fails if the library is not initialized.
+    pub fn remove_favorite(&self, item: &LibraryItem) -> Result<(), Error> {
+        trace!("Removing an item from favorites");
+
+        {
+            let mut lib = self.library_mut()?;
+            lib.remove_favorite(item)?;
+        }
+
+        self.save()
+    }
+
+    /// Adds an item to the favorites list if it's not present there, or removes it if it is.
+    ///
+    /// Fails if the library is not initialized.
+    pub fn toggle_favorite(&self, item: impl Into<LibraryItem>) -> Result<(), Error> {
+        let item = item.into();
+
+        {
+            let mut lib = self.library_mut()?;
+            if lib.favorites.contains(&item) {
+                lib.remove_favorite(&item)?;
+            } else {
+                lib.add_favorite(item)?;
+            }
+        }
+
+        self.save()
+    }
+
+    /// Checks whether the given item is in the favorites list.
+    ///
+    /// Fails if the library is not initialized.
+    pub fn is_favorite(&self, item: &LibraryItem) -> Result<bool, Error> {
+        let lib = self.library_ref()?;
+        Ok(lib.favorites.contains(item))
+    }
+}
 
 pub trait AsTrack {
     fn as_track(&self) -> &Track;
@@ -123,127 +441,6 @@ impl AsGenre for &Genre {
     }
 }
 
-fn init_dir(dir: &PathBuf) -> Result<(), Error> {
-    if dir.is_dir() {
-        let perms = match dir.metadata() {
-            Ok(md) => md.permissions(),
-            Err(e) => {
-                error!("Could not read the metadata of {dir:?}: {e}");
-                return Err(Error::PathInaccessible(dir.to_path_buf()));
-            }
-        };
-        if perms.readonly() {
-            error!("The directory {dir:?} is readonly");
-            return Err(Error::PathReadonly(dir.to_path_buf()));
-        }
-        Ok(())
-    } else {
-        let exists = match dir.try_exists() {
-            Ok(exists) => exists,
-            Err(e) => {
-                error!("Can't check whether {dir:?} exists: {e}");
-                return Err(Error::PathInaccessible(dir.to_path_buf()));
-            }
-        };
-        if exists {
-            error!("The path is not a directory: {dir:?}");
-            Err(Error::NotADirectory(dir.to_path_buf()))
-        } else {
-            trace!("The directory at {dir:?} does not exist. Attempting to create a new one");
-            if let Err(e) = create_dir_all(dir) {
-                error!("Could not create the directory: {e}");
-                return Err(Error::DirectoryCreationFailed(
-                    dir.to_path_buf(),
-                    e.to_string(),
-                ));
-            }
-            trace!("Created a new directory at {dir:?}");
-            Ok(())
-        }
-    }
-}
-
-pub(crate) fn set_dirs(
-    data_dir: PathBuf,
-    cache_dir: PathBuf,
-    music_dir: PathBuf,
-) -> Result<(), Error> {
-    init_dir(&cache_dir)?;
-    init_dir(&data_dir)?;
-    let dir_ok = if music_dir.is_dir() {
-        if let Err(e) = music_dir.metadata() {
-            error!("Could not read the metadata of {:?}: {e}", music_dir);
-            false
-        } else {
-            true
-        }
-    } else {
-        error!("The music library is not a directory or does not exist: {music_dir:?}");
-        false
-    };
-    *DATA_DIR.write().unwrap() = Some(data_dir);
-    *CACHE_DIR.write().unwrap() = Some(cache_dir);
-    if dir_ok {
-        *MUSIC_DIR.write().unwrap() = Some(music_dir);
-    } else {
-        warn!("The music library will be inaccessible");
-    }
-
-    trace!("Successfully set paths");
-
-    Ok(())
-}
-
-/// Find indexed tracks in the music library by their paths.
-///
-/// # Fails
-/// The function will fail if any of the provided paths are not present in the music library, and
-/// the `allow_failure` argument is set to `false`.
-///
-/// If the `allow_failure` argument is `true`, the function will iterate over all the provided paths
-/// and return only those that correspond to tracks in the music library. It might return an empty
-/// vector if no paths could be matched.
-///
-/// It might also fail if the music library is not initialized, so you should never run `unwrap`
-/// on the result of this function.
-pub(crate) fn tracks_from_paths(
-    track_paths: &[PathBuf],
-    // Whether nonexistent paths should result in a failure.
-    allow_failure: bool,
-) -> Result<Vec<Arc<Track>>, Error> {
-    let guard = MUSIC_LIBRARY.read().unwrap();
-    let lib = unwrap_lib_ref(guard.as_ref())?;
-    let mut out = Vec::with_capacity(track_paths.len());
-
-    for path in track_paths {
-        if let Some(track) = lib.find_track_by_path(&path.to_string_lossy()) {
-            out.push(track);
-        } else if !allow_failure {
-            return Err(Error::UnknownTrackPath(path.to_path_buf()));
-        }
-    }
-
-    Ok(out)
-}
-
-pub(crate) fn find_playlist_by_name(name: &str) -> Result<Option<Arc<Playlist>>, Error> {
-    let guard = MUSIC_LIBRARY.read().unwrap();
-    let lib = unwrap_lib_ref(guard.as_ref())?;
-    Ok(lib.find_playlist_by_name(name).cloned())
-}
-
-pub(crate) fn find_track_by_id(id: TrackId) -> Result<Option<Arc<Track>>, Error> {
-    let guard = MUSIC_LIBRARY.read().unwrap();
-    let lib = unwrap_lib_ref(guard.as_ref())?;
-    Ok(lib.find_track_by_id(id).cloned())
-}
-
-pub(crate) fn find_tracks_by_ids(tracks: &[TrackId]) -> Result<IdMatchingResult, Error> {
-    let guard = MUSIC_LIBRARY.read().unwrap();
-    let lib = unwrap_lib_ref(guard.as_ref())?;
-    Ok(lib.find_tracks_by_ids(tracks))
-}
-
 // TEST: Check if import works correctly
 pub(crate) fn tracks_from_m3u8(path: &PathBuf) -> Result<Vec<PathBuf>, Error> {
     trace!("Loading an M3U8 playlist from {path:?}");
@@ -276,180 +473,27 @@ pub(crate) fn tracks_from_m3u8(path: &PathBuf) -> Result<Vec<PathBuf>, Error> {
     }
 }
 
-// TODO: Reject empty playlists
-// TEST: Check if export work correctly
-pub fn export_playlist_to_m3u8(name: &str, path: &Path) -> Result<(), Error> {
-    trace!("Exporting a playlist to an M3U8 file in {path:?}");
-    let guard = MUSIC_LIBRARY.read().unwrap();
-    let lib = unwrap_lib_ref(guard.as_ref())?;
-    let pl = match lib.find_playlist_by_name(name) {
-        Some(pl) => pl,
-        None => return Err(Error::UnknownPlaylist(name.to_string())),
+pub(crate) fn library_file(mut data_dir: PathBuf) -> PathBuf {
+    data_dir.push("library");
+    data_dir
+}
+
+/// Save the library state to a file.
+pub(crate) fn save_library(lib: MusicLibrary, data_dir: PathBuf) -> Result<(), Error> {
+    trace!("Saving the library state");
+
+    let data = {
+        let stored = MusicLibraryStored::from(lib);
+
+        let mut data = Vec::new();
+        stored.serialize(&mut Serializer::new(&mut data)).unwrap();
+        data
     };
-    let music_dir = {
-        match MUSIC_DIR.read().unwrap().clone() {
-            Some(dir) => dir,
-            None => todo!(),
-        }
-    };
 
-    let segments = pl
-        .tracks
-        .iter()
-        .map(|t| MediaSegment {
-            uri: {
-                if path.parent() == Some(&music_dir) {
-                    match t.path.strip_prefix(music_dir.clone()) {
-                        Ok(path) => path.to_path_buf(),
-                        Err(_) => path.to_path_buf(),
-                    }
-                } else {
-                    t.path.clone()
-                }
-            },
-            duration: t.duration,
-            title: t.title.clone().map(|t| t.into_string()),
-        })
-        .collect();
-    drop(guard);
-    let media_playlist = MediaPlaylist { segments };
-    let mut file = match File::create(path) {
-        Ok(file) => file,
-        Err(e) => {
-            error!("Could not open the m3u8 export file for writing: {e}");
-            return Err(Error::PlaylistExportFailed);
-        }
-    };
-    match file.write_all(media_playlist.serialize().as_bytes()) {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            error!("Could not write the playlist contents to a file: {e}");
-            Err(Error::PlaylistExportFailed)
-        }
-    }
-}
+    crate::persistence::queue_save(crate::persistence::SaveJob {
+        path: library_file(data_dir),
+        bytes: data,
+    });
 
-pub fn create_playlist(name: &str, track_paths: &Option<Vec<PathBuf>>) -> Result<(), Error> {
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-    let name = name.trim();
-    let name = if name.is_empty() {
-        lib.get_default_playlist_name()
-    } else {
-        name.to_string()
-    };
-    lib.create_playlist(&name, track_paths)?;
-
-    drop(guard);
-    save_library()
-}
-
-pub fn rename_playlist(source: &str, target: &str) -> Result<(), Error> {
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-    lib.rename_playlist(source, target)?;
-    drop(guard);
-    save_library()
-}
-
-pub fn import_playlist_from_m3u8(name: Option<String>, file: &PathBuf) -> Result<(), Error> {
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-    lib.import_m3u8_playlist(file, name)?;
-
-    drop(guard);
-    save_library()
-}
-
-pub fn delete_playlists(playlists: Vec<&str>) -> Result<(), Error> {
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-    lib.remove_playlists(playlists)?;
-
-    drop(guard);
-    save_library()
-}
-
-pub fn add_tracks(playlist: &str, tracks: &[TrackId]) -> Result<(), Error> {
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-    lib.add_tracks(playlist, tracks)?;
-
-    drop(guard);
-    save_library()
-}
-
-/// Remove tracks by indices from a playlist.
-pub fn remove_tracks_by_indices(playlist: &str, tracks: Vec<usize>) -> Result<(), Error> {
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-    lib.remove_tracks(playlist, tracks)?;
-
-    drop(guard);
-    save_library()?;
     Ok(())
-}
-
-/// Adds a new favorite item to the library.
-///
-/// Fails if the library is not initialized.
-pub fn add_favorite(item: impl Into<LibraryItem>) -> Result<(), Error> {
-    trace!("Adding an item to favorites");
-
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-    lib.add_favorite(item.into())?;
-    drop(guard);
-    save_library()
-}
-
-/// Removes an item from the favorites list.
-///
-/// Fails if the library is not initialized.
-pub fn remove_favorite(item: &LibraryItem) -> Result<(), Error> {
-    trace!("Removing an item from favorites");
-
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-    lib.remove_favorite(item)?;
-
-    drop(guard);
-    save_library()
-}
-
-/// Adds an item to the favorites list if it's not present there, or removes it if it is.
-///
-/// Fails if the library is not initialized.
-pub fn toggle_favorite(item: impl Into<LibraryItem>) -> Result<(), Error> {
-    let item = item.into();
-
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-
-    if lib.favorites.contains(&item) {
-        lib.remove_favorite(&item)?;
-    } else {
-        lib.add_favorite(item)?;
-    }
-
-    drop(guard);
-    save_library()
-}
-
-/// Checks whether the given item is in the favorites list.
-///
-/// Fails if the library is not initialized.
-pub fn is_favorite(item: &LibraryItem) -> Result<bool, Error> {
-    let mut guard = MUSIC_LIBRARY.write().unwrap();
-    let lib = unwrap_lib_mut(guard.as_mut())?;
-    Ok(lib.favorites.contains(item))
-}
-
-pub fn reindex() -> Result<(), Error> {
-    let (library_config, indexer_config) = match CONFIG.read().unwrap().clone() {
-        Some(config) => (config.library.clone(), config.indexer),
-        None => return Err(Error::ConfigNotInitialized),
-    };
-
-    state::load(library_config, indexer_config)
 }

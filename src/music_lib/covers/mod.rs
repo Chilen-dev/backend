@@ -43,7 +43,7 @@ pub use config::*;
 use crate::event_pipeline;
 use crate::music_lib::covers::accessor::CoverAccessor;
 use crate::music_lib::covers::state::CoverState;
-use crate::music_lib::{Playlist, Track, TrackId};
+use crate::music_lib::{Library, Playlist, Track, TrackId};
 use crate::utils::init_dir;
 
 /// Event related to cover image extraction.
@@ -156,8 +156,12 @@ impl CoverCache {
     /// new ones. Already running tasks are untouched, only the queued ones are affected.
     const QUEUED_TASK_COUNT_CAP: usize = 32;
 
-    pub fn try_new(config: Config, cache_dir: PathBuf) -> Result<Self, InitError> {
-        let state = Arc::new(CoverState::try_new(config, cache_dir)?);
+    pub fn try_new(
+        config: Config,
+        cache_dir: PathBuf,
+        library: Arc<Library>,
+    ) -> Result<Self, InitError> {
+        let state = Arc::new(CoverState::try_new(config, cache_dir, library)?);
         let (sender, receiver) = mpsc::channel();
         let handle = DispatchHandle::new(sender);
         let weak_sender = Arc::downgrade(&handle.dispatch);

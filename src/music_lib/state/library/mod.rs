@@ -756,7 +756,7 @@ impl From<LibraryItem> for LibraryItemStored {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct MusicLibraryStored {
+pub(crate) struct MusicLibraryStored {
     playlists: Vec<PlaylistStored>,
     favorites: Vec<LibraryItemStored>,
 }
