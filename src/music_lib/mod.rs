@@ -24,6 +24,7 @@ use crate::{Error, ResolvedPaths, indexer::Indexer};
 pub use config::*;
 pub use state::*;
 
+#[derive(Debug)]
 pub enum InitError {
     LibrarySourceUnreadable(String),
     IndexerFailed(String),
@@ -88,6 +89,13 @@ impl Library {
 
     pub fn request_reindex(&self) {
         self.indexer.request_reindex();
+    }
+
+    /// Test-only: install a synchronously-loaded library, bypassing the indexer worker so
+    /// tests never race the async load.
+    #[cfg(test)]
+    pub(crate) fn install_for_tests(&self, library: MusicLibrary) {
+        *self.data.write().unwrap() = Some(library);
     }
 
     /// Reads the [`MusicLibrary`], acquiring the lock here so call sites cannot forget it.

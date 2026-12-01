@@ -13,26 +13,11 @@ use crate::{
 /// Backend configuration passed to [`Backend::new`](crate::Backend::new).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
-    /// A friendly name to identify the media player to users (eg: “VLC media player”).
-    pub identity: String,
-    /// The bus name suffix to be used with MPRIS.
-    ///
-    /// The resulting bus name will be `org.mpris.MediaPlayer2.<bus_name_suffix>`, where
-    /// `<bus_name_suffix>` must be a unique identifier, such as one based on a UNIX process id.
-    /// For example, this could be:
-    ///
-    /// - `org.mpris.MediaPlayer2.vlc.instance7389`
-    ///
-    /// **Note:** According to the D-Bus specification, the unique identifier “must only contain
-    /// the ASCII characters \[A-Z\]\[a-z\]\[0-9\]_-” and “must not begin with a digit”.
-    #[cfg(feature = "mpris")]
-    pub identifier: String,
     pub cache_dir: PathBuf,
     pub data_dir: PathBuf,
     pub locale: Locale,
     pub playback: playback::Config,
     pub library: music_lib::Config,
-    /// Runtime-editable cover configuration. See [`covers::Config`].
     #[serde(default)]
     pub covers: covers::Config,
 }
@@ -40,18 +25,26 @@ pub struct Config {
 #[cfg(test)]
 pub(crate) fn testing_config() -> Config {
     use std::num::NonZero;
+    #[cfg(feature = "mpris")]
+    use std::time::Duration;
 
     use crate::{indexer, music_lib::ValueSeparators};
 
+    #[cfg(feature = "mpris")]
+    use crate::playback::mpris;
+
     Config {
-        identity: "chilen_backend_test".to_string(),
-        #[cfg(feature = "mpris")]
-        identifier: "com.tpaau.chilen_backend_test".to_string(),
         cache_dir: PathBuf::new(),
         data_dir: PathBuf::new(),
         locale: "en-US".parse().unwrap(),
         playback: playback::Config {
             rewind_threshold: None,
+            #[cfg(feature = "mpris")]
+            mpris: mpris::Config {
+                identity: "chilen_backend_test".to_string(),
+                identifier: "com.tpaau.chilen_backend_test".to_string(),
+                restart_cooldown: Duration::from_secs(5),
+            },
         },
         library: music_lib::Config {
             value_separators: ValueSeparators::default(),

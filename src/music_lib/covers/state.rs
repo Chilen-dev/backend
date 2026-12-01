@@ -35,24 +35,24 @@ pub(crate) struct CoverState {
     /// This isn't like the [`PLAYLIST_COVER_AVAILABILITY`] value, where we just store playlist names
     /// that have available covers, because tracks can have the same cover images. Those are saved based
     /// on the **image hash**, not the [`TrackId`] to avoid duplication.
-    pub track_cover_lookup_table: RwLock<HashMap<TrackId, CoverId>>,
+    track_cover_lookup_table: RwLock<HashMap<TrackId, CoverId>>,
     /// Errors that have a chance at resolving when re-running the task at a later time.
     ///
     /// Stored with an [`Instant`] of when the task was last retried. When the queue thread receives a
     /// task that has resulted in a transient error before, it first checks whether it was last ran
     /// before the [`TRANSIENT_ERROR_COOLDOWN`]. Tasks that have a more recent timestamp are filtered
     /// out.
-    pub transient_errors: RwLock<HashMap<TaskKey, Instant>>,
+    pub(crate) transient_errors: RwLock<HashMap<TaskKey, Instant>>,
     /// List of tasks that error out with permanent errors, that are extremely unlikely resolved by
     /// retrying the task. Those are to be filtered out from the task queue until the cache is purged.
-    pub permanent_errors: RwLock<HashSet<TaskKey>>,
-    pub playlist_cover_availablility: RwLock<HashSet<String>>,
-    pub playlist_cover_mirror: RwLock<HashMap<String, CoverId>>,
-    pub cached_cover_paths: RwLock<HashMap<CoverKey, Cover>>,
+    pub(crate) permanent_errors: RwLock<HashSet<TaskKey>>,
+    playlist_cover_availablility: RwLock<HashSet<String>>,
+    playlist_cover_mirror: RwLock<HashMap<String, CoverId>>,
+    cached_cover_paths: RwLock<HashMap<CoverKey, Cover>>,
     /// Memoizes the chosen cover for derived views (albums, artists, genres): the most common cover
     /// among the members' extracted covers, computed once on first eligible fetch and then served
     /// from this table. Keyed by the view's identity (title/name) since those merge by title/name.
-    pub derived_cover_choices: RwLock<HashMap<DerivedCoverKey, CoverKey>>,
+    derived_cover_choices: RwLock<HashMap<DerivedCoverKey, CoverKey>>,
 }
 
 impl CoverState {

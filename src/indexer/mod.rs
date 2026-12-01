@@ -52,10 +52,7 @@ impl Indexer {
             return Err(InitError::IndexerFailed(e.to_string()));
         }
 
-        Ok(Self {
-            config: config.into(),
-            handle,
-        })
+        Ok(Self { config, handle })
     }
 
     pub(crate) fn request_reindex(&self) {

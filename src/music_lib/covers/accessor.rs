@@ -7,6 +7,8 @@
 //! the first eligible fetch and memoized in [`DERIVED_COVER_CHOICES`]. A fetch that finds no
 //! extracted member seeds a bounded batch of member-track extractions first.
 
+use std::sync::Arc;
+
 use crate::music_lib::covers::{CoverState, DispatchHandle};
 use crate::music_lib::{Album, Artist, Genre, LibraryItem, Playlist, Track, TrackId};
 
@@ -84,5 +86,17 @@ impl CoverAccessor for LibraryItem {
             LibraryItem::Artist(artist) => artist.fetch_cover(cache, dispatch),
             LibraryItem::Genre(genre) => genre.fetch_cover(cache, dispatch),
         }
+    }
+}
+
+impl<T: CoverAccessor + ?Sized> CoverAccessor for &T {
+    fn fetch_cover(&self, cache: &CoverState, dispatch: DispatchHandle) -> Option<CoverKey> {
+        (**self).fetch_cover(cache, dispatch)
+    }
+}
+
+impl<T: CoverAccessor + ?Sized> CoverAccessor for Arc<T> {
+    fn fetch_cover(&self, cache: &CoverState, dispatch: DispatchHandle) -> Option<CoverKey> {
+        (**self).fetch_cover(cache, dispatch)
     }
 }

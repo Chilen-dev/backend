@@ -7,7 +7,7 @@
 mod config;
 
 use std::{
-    sync::{Arc, LazyLock, Mutex, RwLock},
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -17,11 +17,9 @@ use mpris_server::{PlayerInterface, Property, RootInterface, Server, Time};
 
 use crate::{
     Event, event_pipeline,
-    music_lib::{Lyrics, Track},
+    music_lib::{Lyrics, Track, covers::CoverCache},
     playback::{
-        self, Error, LoopState, PlaybackState, PlayerVolume, ShuffleState, SignedDuration,
-        open_uri,
-        state::{self, player_state_ref},
+        Error, LoopState, PlaybackState, Player, PlayerVolume, ShuffleState, SignedDuration,
     },
 };
 
@@ -30,21 +28,248 @@ pub use config::*;
 type MprisError = mpris_server::zbus::fdo::Error;
 type MprisResult<T> = mpris_server::zbus::fdo::Result<T>;
 
+#[derive(Debug)]
+pub enum InitError {
+    MprisLaunchFailed(String),
+}
+
+#[derive(Debug, Clone)]
+enum Command {
+    PlaybackStatusChanged,
+    ShuffleChanged,
+    LoopChanged,
+    VolumeChanged,
+    RefreshMetadata,
+    Seeked,
+    Restart,
+}
+
+pub struct MprisConnection {
+    pub(crate) dispatch: MprisDispatch,
+    receiver: mpsc::Receiver<Command>,
+}
+
+impl MprisConnection {
+    pub fn new() -> Self {
+        let (dispatch, receiver) = mpsc::channel();
+        Self {
+            dispatch: MprisDispatch(Arc::new(dispatch)),
+            receiver,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MprisDispatch(Arc<mpsc::Sender<Command>>);
+
+impl MprisDispatch {
+    pub fn playback_status_changed(&self) {
+        let _ = self.0.send(Command::PlaybackStatusChanged);
+    }
+
+    pub fn shuffle_changed(&self) {
+        let _ = self.0.send(Command::ShuffleChanged);
+    }
+
+    pub fn loop_changed(&self) {
+        let _ = self.0.send(Command::LoopChanged);
+    }
+
+    pub fn volume_changed(&self) {
+        let _ = self.0.send(Command::VolumeChanged);
+    }
+
+    pub fn refresh_metadata(&self) {
+        let _ = self.0.send(Command::RefreshMetadata);
+    }
+
+    pub fn seeked(&self) {
+        let _ = self.0.send(Command::Seeked);
+    }
+
+    pub fn restart(&self) {
+        let _ = self.0.send(Command::Restart);
+    }
+}
+
 pub struct MprisServer {
-    interface: Option<Server<MprisInterface>>,
-    config: ServerConfig,
-    last_restart: Option<Instant>,
-    restart_cooldown: Duration,
+    config: Arc<ConfigCells>,
+    dispatch: MprisDispatch,
 }
 
 impl MprisServer {
-    /// `update_properties` fires every 100 ms during playback and keeps hitting a dead
-    /// server, so without a cooldown the restart would re-grab the bus name 10x/second.
-    const RESTART_COOLDOWN: Duration = Duration::from_secs(5);
+    pub(crate) fn try_new(
+        config: Config,
+        player: Arc<Player>,
+        cover_cache: Arc<CoverCache>,
+        connection: MprisConnection,
+    ) -> Result<Self, InitError> {
+        let config: Arc<ConfigCells> = Arc::new(config.into());
+
+        start_mpris(config.clone(), player, cover_cache, connection.receiver)?;
+
+        Ok(Self {
+            config,
+            dispatch: connection.dispatch,
+        })
+    }
+
+    pub fn restart(&self) {
+        self.dispatch.restart();
+    }
+
+    pub fn seeked(&self) {
+        self.dispatch.seeked();
+    }
 }
 
+fn start_mpris(
+    config: Arc<ConfigCells>,
+    player: Arc<Player>,
+    cover_cache: Arc<CoverCache>,
+    receiver: mpsc::Receiver<Command>,
+) -> Result<(), InitError> {
+    let interface = MprisInterface {
+        config,
+        player,
+        cover_cache,
+    };
+
+    if let Err(e) = {
+        thread::Builder::new()
+            .name("mpris_server".to_owned())
+            .spawn(move || mpris_loop(interface, receiver))
+    } {
+        error!("Failed to start the MPRIS server thread: {e}");
+        return Err(InitError::MprisLaunchFailed(e.to_string()));
+    }
+    Ok(())
+}
+
+/// Serves MPRIS commands until every [`Command`] sender is dropped.
+fn mpris_loop(interface: MprisInterface, receiver: mpsc::Receiver<Command>) {
+    trace!("Starting the MPRIS server");
+
+    let mut last_restart: Option<Instant> = None;
+
+    loop {
+        if let Some(last) = last_restart {
+            loop {
+                let remaining = interface
+                    .config
+                    .restart_cooldown()
+                    .saturating_sub(last.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                trace!("MPRIS restart cooldown: waiting {remaining:?}");
+                match receiver.recv_timeout(remaining) {
+                    Ok(command) => trace!("Dropping {command:?} during the restart cooldown"),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        info!("All MPRIS command senders dropped, stopping the server");
+                        return;
+                    }
+                }
+            }
+        }
+
+        last_restart = Some(Instant::now());
+        let server = match pollster::block_on(start_server(interface.clone())) {
+            Ok(server) => server,
+            Err(e) => {
+                error!("Cannot start the MPRIS server: {e}; retrying after the cooldown");
+                continue;
+            }
+        };
+
+        loop {
+            let command = match receiver.recv() {
+                Ok(command) => command,
+                Err(_) => {
+                    info!("All MPRIS command senders dropped, stopping the server");
+                    return;
+                }
+            };
+
+            // Every command names *what* changed; the values are read fresh here, from the
+            // one place that holds both the state and the cover cache.
+            let properties = match command {
+                Command::PlaybackStatusChanged => {
+                    let state = interface.player.player_state_ref();
+                    vec![
+                        Property::PlaybackStatus(state.playback_state.into()),
+                        Property::CanPlay(state.can_play()),
+                        Property::CanPause(state.can_pause()),
+                        Property::CanSeek(state.can_seek()),
+                    ]
+                }
+                Command::ShuffleChanged => {
+                    let state = interface.player.player_state_ref();
+                    vec![
+                        Property::Shuffle(state.shuffle_enabled()),
+                        Property::CanGoPrevious(state.can_go_previous()),
+                        Property::CanGoNext(state.can_go_next()),
+                    ]
+                }
+                Command::LoopChanged => {
+                    let state = interface.player.player_state_ref();
+                    vec![
+                        Property::LoopStatus(state.loop_state.into()),
+                        Property::CanGoPrevious(state.can_go_previous()),
+                        Property::CanGoNext(state.can_go_next()),
+                    ]
+                }
+                Command::VolumeChanged => {
+                    vec![Property::Volume(
+                        interface.player.player_state_ref().player_volume.get(),
+                    )]
+                }
+                Command::RefreshMetadata => {
+                    let state = interface.player.player_state_ref();
+                    let meta = match state.current() {
+                        Some(track) => get_meta(&interface.cover_cache, track, state.position),
+                        None => mpris_server::Metadata::new(),
+                    };
+                    vec![Property::Metadata(meta)]
+                }
+                Command::Seeked => {
+                    let position = interface.player.player_state_ref().player_position;
+                    if let Err(e) = pollster::block_on(server.emit(mpris_server::Signal::Seeked {
+                        position: Time::from_nanos(
+                            position.as_nanos().try_into().unwrap_or(i64::MAX),
+                        ),
+                    })) {
+                        error!("Could not update player position: {e}");
+                        if needs_restart(&e) {
+                            break;
+                        }
+                        info!("Not a connection error - not attempting a server restart");
+                    }
+                    continue;
+                }
+                Command::Restart => {
+                    info!("MPRIS server restart requested");
+                    break;
+                }
+            };
+
+            if let Err(e) = pollster::block_on(server.properties_changed(properties)) {
+                error!("Cannot update MPRIS properties: {e}");
+                if needs_restart(&e) {
+                    break;
+                }
+                info!("Not a connection error - not attempting a server restart");
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct MprisInterface {
-    pub(crate) identity: String,
+    config: Arc<ConfigCells>,
+    player: Arc<Player>,
+    cover_cache: Arc<CoverCache>,
 }
 
 /// Mime types the backend can open via `open_uri`, reported as the MPRIS `SupportedMimeType`s
@@ -86,37 +311,33 @@ fn supported_mime_types() -> Vec<String> {
     mime_types.into_iter().map(String::from).collect()
 }
 
-static SERVER: LazyLock<Arc<RwLock<Option<Server<MprisInterface>>>>> =
-    LazyLock::new(|| Arc::new(RwLock::new(None)));
-
-static SERVER_CONFIG: LazyLock<Arc<Mutex<Option<ServerConfig>>>> =
-    LazyLock::new(|| Arc::new(Mutex::new(None)));
-
-static LAST_RESTART: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
-
-pub(crate) fn playback_state_2_mpris(
-    playback_state: &PlaybackState,
-) -> mpris_server::PlaybackStatus {
-    match playback_state {
-        PlaybackState::Playing => mpris_server::PlaybackStatus::Playing,
-        PlaybackState::Paused => mpris_server::PlaybackStatus::Paused,
-        PlaybackState::Stopped => mpris_server::PlaybackStatus::Stopped,
+impl From<PlaybackState> for mpris_server::PlaybackStatus {
+    fn from(value: PlaybackState) -> Self {
+        match value {
+            PlaybackState::Playing => Self::Playing,
+            PlaybackState::Paused => Self::Paused,
+            PlaybackState::Stopped => Self::Stopped,
+        }
     }
 }
 
-pub(crate) fn loop_state_2_mpris(loop_state: &LoopState) -> mpris_server::LoopStatus {
-    match loop_state {
-        LoopState::Off => mpris_server::LoopStatus::None,
-        LoopState::Track => mpris_server::LoopStatus::Track,
-        LoopState::Playlist => mpris_server::LoopStatus::Playlist,
+impl From<LoopState> for mpris_server::LoopStatus {
+    fn from(value: LoopState) -> Self {
+        match value {
+            LoopState::Off => Self::None,
+            LoopState::Track => Self::Track,
+            LoopState::Playlist => Self::Playlist,
+        }
     }
 }
 
-pub(crate) fn loop_state_from_mpris(loop_state: &mpris_server::LoopStatus) -> LoopState {
-    match loop_state {
-        mpris_server::LoopStatus::None => LoopState::Off,
-        mpris_server::LoopStatus::Track => LoopState::Track,
-        mpris_server::LoopStatus::Playlist => LoopState::Playlist,
+impl From<mpris_server::LoopStatus> for LoopState {
+    fn from(value: mpris_server::LoopStatus) -> Self {
+        match value {
+            mpris_server::LoopStatus::None => Self::Off,
+            mpris_server::LoopStatus::Track => Self::Track,
+            mpris_server::LoopStatus::Playlist => Self::Playlist,
+        }
     }
 }
 
@@ -141,61 +362,6 @@ fn sanitize_mpris_string(s: &str) -> String {
 
 fn sanitize_mpris_strings(s: &[Box<str>]) -> Vec<String> {
     s.iter().map(|s| sanitize_mpris_string(s)).collect()
-}
-
-pub(crate) fn get_meta(track: &Track, position: usize) -> mpris_server::Metadata {
-    use mpris_server::{Time, builder::MetadataBuilder};
-
-    let builder = MetadataBuilder::default()
-        .length(Time::from_nanos(
-            track.duration.as_nanos().try_into().unwrap_or(i64::MAX),
-        ))
-        .url(track.path.to_string_lossy())
-        .artist(
-            track
-                .artists
-                .as_ref()
-                .map(|a| sanitize_mpris_strings(a))
-                .unwrap_or(vec!["Unknown artist".to_string()]),
-        )
-        .title(sanitize_mpris_string(
-            &track.title.clone().unwrap_or_default(),
-        ))
-        .album(sanitize_mpris_string(
-            &track.album.clone().unwrap_or_default(),
-        ))
-        .genre(
-            track
-                .genres
-                .as_ref()
-                .map(|g| sanitize_mpris_strings(g))
-                .unwrap_or(vec!["Unknown genre".to_string()]),
-        )
-        .comment(track.comment.as_ref().map(|c| sanitize_mpris_string(c)))
-        .track_number(track.track.unwrap_or(0).try_into().unwrap_or(0))
-        .disc_number(track.disc.unwrap_or(0).try_into().unwrap_or(0))
-        .lyrics(sanitize_mpris_string(&match &track.lyrics {
-            Some(lyrics) => {
-                use lrc_rs::LyricsAccess;
-
-                match lyrics {
-                    Lyrics::Synced(synced) => synced.clone().to_unsynced(),
-                    Lyrics::Unsynced { lyrics, reason: _ } => lyrics.to_string(),
-                }
-            }
-            None => String::new(),
-        }))
-        .trackid(track.dbus_track_id(position));
-
-    let builder = if let Some(handle) = track.fetch_cover()
-        && let Some(path) = handle.cover()
-    {
-        builder.art_url(path.to_string_lossy().to_string())
-    } else {
-        builder
-    };
-
-    builder.build()
 }
 
 impl RootInterface for MprisInterface {
@@ -239,7 +405,7 @@ impl RootInterface for MprisInterface {
     }
 
     async fn identity(&self) -> mpris_server::zbus::fdo::Result<String> {
-        Ok(self.identity.clone())
+        Ok(self.config.identity().clone())
     }
 
     async fn desktop_entry(&self) -> mpris_server::zbus::fdo::Result<String> {
@@ -260,31 +426,34 @@ impl RootInterface for MprisInterface {
 
 impl PlayerInterface for MprisInterface {
     async fn next(&self) -> MprisResult<()> {
-        get_response(playback::skip_next())
+        get_response(self.player.skip_next())
     }
 
     async fn previous(&self) -> MprisResult<()> {
-        get_response(playback::skip_previous())
+        get_response(self.player.skip_previous())
     }
 
     async fn pause(&self) -> MprisResult<()> {
-        get_response(playback::pause())
+        get_response(self.player.pause())
     }
 
     async fn play_pause(&self) -> MprisResult<()> {
-        get_response(playback::toggle_playing())
+        get_response(self.player.toggle_playing())
     }
 
     async fn stop(&self) -> MprisResult<()> {
-        get_response(playback::stop())
+        get_response(self.player.stop())
     }
 
     async fn play(&self) -> MprisResult<()> {
-        get_response(playback::play(None))
+        get_response(self.player.play(None))
     }
 
     async fn seek(&self, offset: mpris_server::Time) -> MprisResult<()> {
-        get_response(playback::seek(SignedDuration::from_secs(offset.as_secs())))
+        get_response(
+            self.player
+                .seek(SignedDuration::from_secs(offset.as_secs())),
+        )
     }
 
     async fn set_position(
@@ -305,50 +474,38 @@ impl PlayerInterface for MprisInterface {
                 "The track id provided doesn't match with the current track id".to_string(),
             ));
         }
-        get_response(playback::set_player_position(Duration::from_millis(
-            position
-                .as_millis()
-                .clamp(0, u32::MAX.into())
-                .try_into()
-                .unwrap(),
-        )))
+        get_response(
+            self.player.set_position(Duration::from_millis(
+                position
+                    .as_millis()
+                    .clamp(0, u32::MAX.into())
+                    .try_into()
+                    .unwrap(),
+            )),
+        )
     }
 
     async fn open_uri(&self, uri: String) -> MprisResult<()> {
-        match open_uri(uri.into()) {
+        match self.player.open_uri(uri.into()) {
             Ok(_) => Ok(()),
             Err(e) => Err(MprisError::Failed(e.to_string())),
         }
     }
 
     async fn playback_status(&self) -> MprisResult<mpris_server::PlaybackStatus> {
-        match playback::get_playback_state() {
-            Ok(state) => Ok(playback_state_2_mpris(&state)),
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot get the playback state: {e}"
-            ))),
-        }
+        Ok(self.player.playback_state().into())
     }
 
     async fn loop_status(&self) -> MprisResult<mpris_server::LoopStatus> {
-        match playback::get_loop_state() {
-            Ok(state) => Ok(loop_state_2_mpris(&state)),
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot get the loop state: {e}"
-            ))),
-        }
+        Ok(self.player.loop_state().into())
     }
 
     async fn set_loop_status(
         &self,
         loop_status: mpris_server::LoopStatus,
     ) -> mpris_server::zbus::Result<()> {
-        match playback::set_loop_state(loop_state_from_mpris(&loop_status)) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(mpris_server::zbus::Error::Failure(format!(
-                "Cannot set the loop state: {e}"
-            ))),
-        }
+        self.player.set_loop_state(loop_status.into());
+        Ok(())
     }
 
     async fn rate(&self) -> MprisResult<mpris_server::PlaybackRate> {
@@ -360,12 +517,7 @@ impl PlayerInterface for MprisInterface {
     }
 
     async fn shuffle(&self) -> MprisResult<bool> {
-        match playback::get_shuffle_state() {
-            Ok(state) => Ok(state.enabled()),
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot get the shuffle state: {e}"
-            ))),
-        }
+        Ok(self.player.shuffle_state().enabled())
     }
 
     async fn set_shuffle(&self, shuffle: bool) -> mpris_server::zbus::Result<()> {
@@ -373,53 +525,34 @@ impl PlayerInterface for MprisInterface {
             true => ShuffleState::On,
             false => ShuffleState::Off,
         };
-        match playback::set_shuffle_state(shuffle_state) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(mpris_server::zbus::Error::Failure(format!(
-                "Cannot set the shuffle state: {e}"
-            ))),
-        }
+        self.player.set_shuffle_state(shuffle_state);
+        Ok(())
     }
 
     async fn metadata(&self) -> MprisResult<mpris_server::Metadata> {
-        match playback::get_current_meta() {
-            Ok(maybe_meta) => match maybe_meta {
-                Some(meta) => Ok(meta),
-                None => Ok(mpris_server::Metadata::new()),
-            },
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot get the current metadata: {e}"
-            ))),
+        match self.player.current_meta() {
+            Some(meta) => Ok(meta),
+            None => Ok(mpris_server::Metadata::new()),
         }
     }
 
     async fn volume(&self) -> MprisResult<mpris_server::Volume> {
-        match playback::get_player_volume() {
-            Ok(volume) => Ok(mpris_server::Volume::from(volume.get())),
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot get the player volume: {e}"
-            ))),
-        }
+        Ok(self.player.volume().get())
     }
 
     async fn set_volume(&self, volume: mpris_server::Volume) -> mpris_server::zbus::Result<()> {
-        match playback::set_player_volume(PlayerVolume::new(volume)) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(mpris_server::zbus::Error::Failure(format!(
-                "Cannot set the player volume: {e}"
-            ))),
-        }
+        self.player.set_volume(PlayerVolume::new(volume));
+        Ok(())
     }
 
     async fn position(&self) -> MprisResult<mpris_server::Time> {
-        match playback::get_player_position() {
-            Ok(pos) => Ok(mpris_server::Time::from_nanos(
-                pos.as_nanos().try_into().unwrap_or(i64::MAX),
-            )),
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot get the player position: {e}"
-            ))),
-        }
+        Ok(mpris_server::Time::from_nanos(
+            self.player
+                .position()
+                .as_nanos()
+                .try_into()
+                .unwrap_or(i64::MAX),
+        ))
     }
 
     async fn minimum_rate(&self) -> MprisResult<mpris_server::PlaybackRate> {
@@ -431,49 +564,23 @@ impl PlayerInterface for MprisInterface {
     }
 
     async fn can_go_next(&self) -> MprisResult<bool> {
-        match playback::can_go_next() {
-            Ok(can_go_next) => Ok(can_go_next),
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot check whether the player can skip to the next track: {e}"
-            ))),
-        }
+        Ok(self.player.can_go_next())
     }
 
     async fn can_go_previous(&self) -> MprisResult<bool> {
-        match playback::can_go_previous() {
-            Ok(can_go_previous) => Ok(can_go_previous),
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot check whether the player can skip to the previous track: {e}"
-            ))),
-        }
+        Ok(self.player.can_go_previous())
     }
 
     async fn can_play(&self) -> MprisResult<bool> {
-        match playback::can_play() {
-            Ok(can_play) => Ok(can_play),
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot check whether the player can play: {e}"
-            ))),
-        }
+        Ok(self.player.can_play())
     }
 
     async fn can_pause(&self) -> MprisResult<bool> {
-        match playback::can_pause() {
-            Ok(can_pause) => Ok(can_pause),
-            Err(e) => Err(MprisError::Failed(format!(
-                "Cannot check whether the player can pause: {e}"
-            ))),
-        }
+        Ok(self.player.can_pause())
     }
 
     async fn can_seek(&self) -> mpris_server::zbus::fdo::Result<bool> {
-        match player_state_ref() {
-            Ok(state) => Ok(state.can_seek()),
-            Err(e) => {
-                error!("Could not check if the player can seek: {e}");
-                Ok(false)
-            }
-        }
+        Ok(self.player.can_seek())
     }
 
     async fn can_control(&self) -> MprisResult<bool> {
@@ -498,11 +605,12 @@ fn needs_restart(error: &mpris_server::zbus::Error) -> bool {
     }
 }
 
-/// Builds a fresh server, pushes the current playback state as the initial properties,
-/// and swaps it into `SERVER`.
-async fn start_server(identity: String, identifier: &str) -> Result<(), mpris_server::zbus::Error> {
+async fn start_server(
+    interface: MprisInterface,
+) -> Result<Server<MprisInterface>, mpris_server::zbus::Error> {
     trace!("Starting the MPRIS server");
-    let server = match Server::new(identifier, MprisInterface { identity }).await {
+    let identifier = interface.config.identifier();
+    let server = match Server::new(&identifier, interface.clone()).await {
         Ok(server) => server,
         Err(e) => {
             error!("Failed to start the MPRIS server: {e}");
@@ -510,119 +618,86 @@ async fn start_server(identity: String, identifier: &str) -> Result<(), mpris_se
         }
     };
 
-    let state = match player_state_ref() {
-        Ok(state) => state.clone(),
-        Err(e) => {
-            error!("Could not get the initial server properties: {e}");
-            state::PlayerState::default()
-        }
-    };
+    let state = interface.player.player_state_ref().clone();
 
-    if let Err(e) = server
-        .properties_changed(state.get_mpris_properties())
-        .await
-    {
+    let properties = vec![
+        Property::PlaybackStatus(state.playback_state.into()),
+        Property::LoopStatus(state.loop_state.into()),
+        Property::Shuffle(state.shuffle_enabled()),
+        Property::Volume(state.player_volume.get()),
+        Property::CanGoNext(state.can_go_next()),
+        Property::CanGoPrevious(state.can_go_previous()),
+        Property::CanPlay(state.can_play()),
+        Property::CanPause(state.can_pause()),
+        Property::CanSeek(state.can_seek()),
+        Property::Metadata(match state.current() {
+            Some(track) => get_meta(&interface.cover_cache, track, state.position),
+            None => mpris_server::Metadata::new(),
+        }),
+    ];
+
+    if let Err(e) = server.properties_changed(properties).await {
         error!("Could not set the initial server properties: {e}");
     } else {
         trace!("Successfully set the initial server properties");
     }
 
-    let mut server_guard = SERVER.write().unwrap();
-    *server_guard = Some(server);
-    Ok(())
+    Ok(server)
 }
 
-/// Restarts the MPRIS server after a fatal connection error.
-fn restart_server() {
-    let now = Instant::now();
-    {
-        let mut last_guard = LAST_RESTART.lock().unwrap();
-        if let Some(last) = *last_guard
-            && now.duration_since(last) < MprisServer::RESTART_COOLDOWN
-        {
-            trace!("MPRIS server restart suppressed by cooldown");
-            return;
-        }
-        *last_guard = Some(now);
-    }
+pub(crate) fn get_meta(
+    cover_cache: &Arc<CoverCache>,
+    track: &Track,
+    position: usize,
+) -> mpris_server::Metadata {
+    use mpris_server::{Time, builder::MetadataBuilder};
 
-    let config = match SERVER_CONFIG.lock().unwrap().clone() {
-        Some(config) => config,
-        None => {
-            error!("Cannot restart the MPRIS server as it was never launched");
-            return;
-        }
+    let builder = MetadataBuilder::default()
+        .length(Time::from_nanos(
+            track.duration.as_nanos().try_into().unwrap_or(i64::MAX),
+        ))
+        .url(track.path.to_string_lossy())
+        .artist(
+            track
+                .artists
+                .as_ref()
+                .map(|a| sanitize_mpris_strings(a))
+                .unwrap_or(vec!["Unknown artist".to_string()]),
+        )
+        .title(sanitize_mpris_string(
+            &track.title.clone().unwrap_or_default(),
+        ))
+        .album(sanitize_mpris_string(
+            &track.album.clone().unwrap_or_default(),
+        ))
+        .genre(
+            track
+                .genres
+                .as_ref()
+                .map(|g| sanitize_mpris_strings(g))
+                .unwrap_or(vec!["Unknown genre".to_string()]),
+        )
+        .comment(track.comment.as_ref().map(|c| sanitize_mpris_string(c)))
+        .track_number(track.track.unwrap_or(0).try_into().unwrap_or(0))
+        .disc_number(track.disc.unwrap_or(0).try_into().unwrap_or(0))
+        .lyrics(sanitize_mpris_string(&match &track.lyrics {
+            Some(lyrics) => {
+                use lrc_rs::LyricsAccess;
+
+                match lyrics {
+                    Lyrics::Synced(synced) => synced.clone().to_unsynced(),
+                    Lyrics::Unsynced { lyrics, reason: _ } => lyrics.to_string(),
+                }
+            }
+            None => String::new(),
+        }))
+        .trackid(track.dbus_track_id(position));
+
+    let builder = if let Some(cover) = cover_cache.fetch(track) {
+        builder.art_url(cover.cover.to_string_lossy().to_string())
+    } else {
+        builder
     };
 
-    info!("Attempting a restart of the MPRIS server");
-    thread::spawn(move || {
-        pollster::block_on(async {
-            if let Err(e) = start_server(config.identity, &config.identifier).await {
-                error!("Cannot restart the MPRIS server: {e}");
-            }
-        });
-    });
-}
-
-pub(crate) fn launch_server(identity: String, identifier: String) {
-    *SERVER_CONFIG.lock().unwrap() = Some(ServerConfig {
-        identity: identity.clone(),
-        identifier: identifier.clone(),
-    });
-    thread::spawn(move || {
-        trace!("Starting the MPRIS server");
-        pollster::block_on(async {
-            if let Err(e) = start_server(identity, &identifier).await {
-                error!("Cannot start the MPRIS server: {e}");
-            }
-        });
-    });
-}
-
-pub(crate) fn update_properties(properties: Vec<Property>) {
-    thread::spawn(move || {
-        let result = {
-            let mut server_guard = SERVER.write().unwrap();
-            match server_guard.as_mut() {
-                Some(server) => pollster::block_on(server.properties_changed(properties)),
-                None => {
-                    error!("Cannot update MPRIS properties, the server is not initialized");
-                    return;
-                }
-            }
-        };
-        if let Err(e) = result {
-            error!("Cannot update MPRIS properties: {e}");
-            if needs_restart(&e) {
-                restart_server();
-            } else {
-                info!("Not a connection error - not attempting a server restart");
-            }
-        }
-    });
-}
-
-pub(crate) fn set_position(position: Duration) {
-    thread::spawn(move || {
-        let result = {
-            let server_guard = SERVER.read().unwrap();
-            match server_guard.as_ref() {
-                Some(server) => pollster::block_on(server.emit(mpris_server::Signal::Seeked {
-                    position: Time::from_nanos(position.as_nanos().try_into().unwrap_or(i64::MAX)),
-                })),
-                None => {
-                    error!("Cannot update player position, the server is not initialized");
-                    return;
-                }
-            }
-        };
-        if let Err(e) = result {
-            error!("Could not update player position: {e}");
-            if needs_restart(&e) {
-                restart_server();
-            } else {
-                info!("Not a connection error - not attempting a server restart");
-            }
-        }
-    });
+    builder.build()
 }

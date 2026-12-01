@@ -1,20 +1,21 @@
-use std::{fs::read, path::PathBuf, sync::LazyLock, time::Duration};
+use std::{fs::read, path::PathBuf, time::Duration};
 
 use log::{error, trace, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Serializer};
 
+#[cfg(feature = "mpris")]
+use crate::playback::mpris::MprisDispatch;
 use crate::{
     Error,
-    music_lib::{CACHE_DIR, Track, TrackId, find_tracks_by_ids},
+    music_lib::{Library, Track, TrackId},
     playback::{LoopState, PlaybackState, PlayerState, PlayerVolume, QueueSource, ShuffleState},
 };
 
-static STATE_FILE: LazyLock<PathBuf> = LazyLock::new(|| {
-    let mut data = CACHE_DIR.read().unwrap().clone().unwrap();
-    data.push("player_state");
-    data
-});
+fn state_file(mut cache_dir: PathBuf) -> PathBuf {
+    cache_dir.push("player_state");
+    cache_dir
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PlayerStateStored {
@@ -55,17 +56,20 @@ impl PlayerStateStored {
     }
 }
 
-impl TryFrom<PlayerStateStored> for PlayerState {
-    type Error = Error;
-    fn try_from(value: PlayerStateStored) -> Result<Self, Self::Error> {
+impl PlayerStateStored {
+    pub fn restore(
+        self,
+        library: &Library,
+        #[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch,
+    ) -> Result<PlayerState, Error> {
         let (tracks, shuffled_track_indices) = {
-            let result = find_tracks_by_ids(&value.track_ids)?;
+            let result = library.find_tracks_by_ids(&self.track_ids)?;
             if !result.unmatched.is_empty() {
                 warn!("{} missing tracks in the queue", result.unmatched.len());
                 let indices = result.matched.iter().enumerate().map(|(i, _)| i).collect();
                 (result.matched, indices)
             } else {
-                let mut indices_deduped = value.shuffled_track_indices;
+                let mut indices_deduped = self.shuffled_track_indices;
                 indices_deduped.dedup();
                 if result.matched.len() == indices_deduped.len()
                     && indices_deduped.iter().max().unwrap_or(&0) < &result.matched.len()
@@ -82,27 +86,29 @@ impl TryFrom<PlayerStateStored> for PlayerState {
         } else {
             PlaybackState::Paused
         };
-        let position = value.position.min(tracks.len().saturating_sub(1));
-        Ok(Self {
+        let position = self.position.min(tracks.len().saturating_sub(1));
+        Ok(PlayerState {
             position,
-            player_position: value.player_position,
-            player_volume: value.player_volume,
+            player_position: self.player_position,
+            player_volume: self.player_volume,
             playback_state,
             tracks,
             shuffled_track_indices,
-            queue_source: value.queue_source,
-            shuffle_state: value.shuffle_state,
-            loop_state: value.loop_state,
+            queue_source: self.queue_source,
+            shuffle_state: self.shuffle_state,
+            loop_state: self.loop_state,
+            #[cfg(feature = "mpris")]
+            mpris_dispatch,
         })
     }
 }
 
-pub(crate) fn save_state(state: PlayerState) -> Result<(), String> {
+pub(crate) fn save_state(state: PlayerState, cache_dir: PathBuf) -> Result<(), String> {
     let state_stored: PlayerStateStored = state.into();
     let bytes = state_stored.serialize_to_bytes()?;
 
     // Synchronous so `shutdown` can rely on the save being flushed when this returns.
-    crate::persistence::write_atomic(&STATE_FILE.clone(), &bytes).map_err(|e| {
+    crate::persistence::write_atomic(&state_file(cache_dir), &bytes).map_err(|e| {
         error!("Could not save the player state to cache: {e}");
         e.to_string()
     })
@@ -112,12 +118,7 @@ pub(crate) fn save_state(state: PlayerState) -> Result<(), String> {
 ///
 /// Does nothing when the cache directory is not configured (e.g. in tests without config), since
 /// there would be nowhere to persist to.
-pub(crate) fn background_save_state(state: PlayerState) {
-    if CACHE_DIR.read().unwrap().is_none() {
-        warn!("The cache directory is not set - this is expected in a testing environment");
-        return;
-    }
-
+pub(crate) fn background_save_state(state: PlayerState, cache_dir: PathBuf) {
     let state_stored: PlayerStateStored = state.into();
     let bytes = if let Ok(bytes) = state_stored.serialize_to_bytes() {
         bytes
@@ -126,7 +127,7 @@ pub(crate) fn background_save_state(state: PlayerState) {
     };
 
     crate::persistence::queue_save(crate::persistence::SaveJob {
-        path: STATE_FILE.clone(),
+        path: state_file(cache_dir),
         bytes,
     });
 }
@@ -141,8 +142,12 @@ pub(crate) enum RestoreError {
     Corrupt(String),
 }
 
-pub(crate) fn restore_state_from_cache() -> Result<PlayerState, RestoreError> {
-    let state_file = STATE_FILE.clone();
+pub(crate) fn restore_state_from_cache(
+    cache_dir: PathBuf,
+    library: &Library,
+    #[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch,
+) -> Result<PlayerState, RestoreError> {
+    let state_file = state_file(cache_dir);
 
     trace!("Restoring player state from {state_file:?}");
 
@@ -171,7 +176,12 @@ pub(crate) fn restore_state_from_cache() -> Result<PlayerState, RestoreError> {
             }
         };
 
-        match PlayerState::try_from(state_raw) {
+        #[cfg(feature = "mpris")]
+        let result = state_raw.restore(library, mpris_dispatch);
+        #[cfg(not(feature = "mpris"))]
+        let result = state_raw.restore(library);
+
+        match result {
             Ok(state) => Ok(state),
             Err(e) => {
                 error!("Could not restore player state from cache: {e}");
@@ -179,6 +189,13 @@ pub(crate) fn restore_state_from_cache() -> Result<PlayerState, RestoreError> {
             }
         }
     } else {
-        Ok(PlayerState::default())
+        #[cfg(feature = "mpris")]
+        {
+            Ok(PlayerState::empty(mpris_dispatch))
+        }
+        #[cfg(not(feature = "mpris"))]
+        {
+            Ok(PlayerState::empty())
+        }
     }
 }

@@ -115,6 +115,7 @@ enum TaskKey {
     Playlist(String),
 }
 
+#[derive(Debug)]
 pub enum InitError {
     DirectoryInitializationFailed(String),
     DispatchFailed,
@@ -187,7 +188,7 @@ impl CoverCache {
     /// Reads the availability table once, splitting a playlist's tracks into the distinct covers
     /// among the extracted ones and the tracks still awaiting extraction.
     pub fn schedule_task(&self, task: Task) {
-        let _ = self.dispatch.schedule_task(task);
+        self.dispatch.schedule_task(task);
     }
 
     /// Requests the cache to be purged by the dispatcher.

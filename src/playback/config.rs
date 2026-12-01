@@ -2,6 +2,9 @@ use std::{sync::RwLock, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "mpris")]
+use crate::playback::mpris;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
     /// Minimum allowed player position where skipping to the previous track doesn't rewind the
@@ -9,6 +12,8 @@ pub struct Config {
     ///
     /// Setting this to [`None`] disables the behavior completely.
     pub rewind_threshold: Option<Duration>,
+    #[cfg(feature = "mpris")]
+    pub mpris: mpris::Config,
 }
 
 pub struct ConfigCells {

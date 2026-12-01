@@ -36,7 +36,7 @@ use crate::{
     playback::{self},
 };
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Event {
     Raise,
     Quit,

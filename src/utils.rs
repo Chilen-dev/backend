@@ -4,7 +4,7 @@ use log::error;
 
 pub fn init_dir(dir: &Path, readonly_ok: bool) -> Result<(), String> {
     if !dir.is_dir()
-        && let Err(e) = create_dir_all(&dir)
+        && let Err(e) = create_dir_all(dir)
     {
         let msg = format!("Could not create directory at {dir:?}: {e}");
         error!("{msg}");
