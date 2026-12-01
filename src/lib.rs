@@ -39,13 +39,11 @@ pub enum InitError {
 }
 
 pub struct Backend {
-    resolved_paths: ResolvedPaths,
-
     collator: Option<Collator>,
-    library: Arc<Library>,
+    pub library: Arc<Library>,
     #[cfg(feature = "mpris")]
-    mpris: mpris::MprisServer,
-    player: Arc<Player>,
+    pub mpris: mpris::MprisServer,
+    pub player: Arc<Player>,
     covers: Arc<CoverCache>,
     events: EventPipeline,
 }
@@ -61,12 +59,21 @@ impl Backend {
             .map(|c| c.static_to_owned())
             .ok();
 
-        let library =
-            Arc::new(Library::try_new(config.library, paths.clone()).map_err(InitError::Library)?);
+        let events = EventPipeline::new(handle_event);
+
+        let library = Arc::new(
+            Library::try_new(config.library, paths.clone(), events.clone())
+                .map_err(InitError::Library)?,
+        );
 
         let covers = Arc::new(
-            CoverCache::try_new(config.covers, config.cache_dir, library.clone())
-                .map_err(InitError::Covers)?,
+            CoverCache::try_new(
+                config.covers,
+                config.cache_dir,
+                library.clone(),
+                events.clone(),
+            )
+            .map_err(InitError::Covers)?,
         );
 
         #[cfg(feature = "mpris")]
@@ -77,6 +84,7 @@ impl Backend {
                     config.playback.clone(),
                     library.clone(),
                     covers.clone(),
+                    events.clone(),
                     paths.clone(),
                     &mpris_connection,
                 )
@@ -91,24 +99,24 @@ impl Backend {
                 config.playback.clone(),
                 library.clone(),
                 covers.clone(),
+                events.clone(),
                 paths.clone(),
             )
             .map_err(InitError::Playback)?,
         );
 
         Ok(Self {
-            resolved_paths: paths.clone(),
-
             collator,
             library: library.clone(),
             player: player.clone(),
             covers: covers.clone(),
-            events: EventPipeline::new(handle_event),
+            events: events.clone(),
             #[cfg(feature = "mpris")]
             mpris: MprisServer::try_new(
                 config.playback.mpris,
                 player.clone(),
                 covers.clone(),
+                events,
                 mpris_connection,
             )
             .map_err(InitError::Mpris)?,

@@ -19,7 +19,7 @@ use m3u8_rs::{MediaPlaylist, MediaSegment};
 use serde::Serialize;
 use serde_json::Serializer;
 
-use crate::{Error, ResolvedPaths, indexer::Indexer};
+use crate::{Error, ResolvedPaths, event_pipeline::EventPipeline, indexer::Indexer};
 
 pub use config::*;
 pub use state::*;
@@ -75,13 +75,17 @@ impl DerefMut for MusicLibraryMut<'_> {
 }
 
 impl Library {
-    pub(crate) fn try_new(config: Config, paths: ResolvedPaths) -> Result<Self, InitError> {
+    pub(crate) fn try_new(
+        config: Config,
+        paths: ResolvedPaths,
+        events: EventPipeline,
+    ) -> Result<Self, InitError> {
         let data = Arc::new(RwLock::new(None));
         let config = Arc::new(ConfigCells::try_new(config)?);
 
         Ok(Self {
             data: data.clone(),
-            indexer: Indexer::try_new(config.clone(), data, paths.data_dir.clone())?,
+            indexer: Indexer::try_new(config.clone(), data, events, paths.data_dir.clone())?,
             config,
             paths,
         })

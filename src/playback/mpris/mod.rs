@@ -16,7 +16,8 @@ use log::{error, info, trace};
 use mpris_server::{PlayerInterface, Property, RootInterface, Server, Time};
 
 use crate::{
-    Event, event_pipeline,
+    Event,
+    event_pipeline::EventPipeline,
     music_lib::{Lyrics, Track, covers::CoverCache},
     playback::{
         Error, LoopState, PlaybackState, Player, PlayerVolume, ShuffleState, SignedDuration,
@@ -102,11 +103,18 @@ impl MprisServer {
         config: Config,
         player: Arc<Player>,
         cover_cache: Arc<CoverCache>,
+        events: EventPipeline,
         connection: MprisConnection,
     ) -> Result<Self, InitError> {
         let config: Arc<ConfigCells> = Arc::new(config.into());
 
-        start_mpris(config.clone(), player, cover_cache, connection.receiver)?;
+        start_mpris(
+            config.clone(),
+            player,
+            cover_cache,
+            events,
+            connection.receiver,
+        )?;
 
         Ok(Self {
             config,
@@ -127,12 +135,14 @@ fn start_mpris(
     config: Arc<ConfigCells>,
     player: Arc<Player>,
     cover_cache: Arc<CoverCache>,
+    events: EventPipeline,
     receiver: mpsc::Receiver<Command>,
 ) -> Result<(), InitError> {
     let interface = MprisInterface {
         config,
         player,
         cover_cache,
+        events,
     };
 
     if let Err(e) = {
@@ -270,6 +280,7 @@ pub struct MprisInterface {
     config: Arc<ConfigCells>,
     player: Arc<Player>,
     cover_cache: Arc<CoverCache>,
+    events: EventPipeline,
 }
 
 /// Mime types the backend can open via `open_uri`, reported as the MPRIS `SupportedMimeType`s
@@ -366,12 +377,12 @@ fn sanitize_mpris_strings(s: &[Box<str>]) -> Vec<String> {
 
 impl RootInterface for MprisInterface {
     async fn raise(&self) -> MprisResult<()> {
-        event_pipeline::emit(Event::Raise);
+        self.events.emit(Event::Raise);
         Ok(())
     }
 
     async fn quit(&self) -> MprisResult<()> {
-        event_pipeline::emit(Event::Quit);
+        self.events.emit(Event::Quit);
         Ok(())
     }
 
@@ -391,7 +402,7 @@ impl RootInterface for MprisInterface {
     }
 
     async fn set_fullscreen(&self, fullscreen: bool) -> mpris_server::zbus::Result<()> {
-        event_pipeline::emit(Event::SetFullscreen(fullscreen));
+        self.events.emit(Event::SetFullscreen(fullscreen));
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use crate::{
 #[test]
 fn play_new_queue_clamps_oob_index_with_shuffle() {
     let tracks: Vec<_> = Track::unique_tracks(3).into_iter().map(Arc::new).collect();
-    let mut state = PlayerState::default();
+    let mut state = PlayerState::mock();
     assert!(!state.set_shuffle_state(ShuffleState::On));
 
     state.play_new_queue(
@@ -29,7 +29,7 @@ fn play_new_queue_clamps_oob_index_with_shuffle() {
 
 #[test]
 fn play_new_queue_empty_queue_with_index_is_safe() {
-    let mut state = PlayerState::default();
+    let mut state = PlayerState::mock();
 
     state.play_new_queue(
         crate::playback::Queue::Custom {

@@ -23,7 +23,7 @@
 
 use std::{
     sync::{
-        Arc, LazyLock, RwLock,
+        Arc,
         mpsc::{self, Receiver},
     },
     thread,
@@ -31,31 +31,38 @@ use std::{
 
 use log::error;
 
-use crate::{
-    music_lib::{self, MusicLibrary, covers},
-    playback::{self},
-};
+use crate::music_lib::{self, covers};
 
 #[derive(Debug, Clone)]
 pub enum Event {
     Raise,
     Quit,
     SetFullscreen(bool),
-    Playback(playback::Event),
+    PlayerStateChanged,
     LoadProgressChanged(music_lib::Progress),
     LibraryLoadFailed(String),
-    LibraryChanged(Box<MusicLibrary>),
+    LibraryChanged,
     Covers(covers::Event),
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct EventPipeline {
-    dispatch: mpsc::Sender<Event>,
+    dispatch: Arc<mpsc::Sender<Event>>,
 }
 
 impl EventPipeline {
     pub fn new(handle_event: impl Fn(Event) + Send + 'static) -> Self {
         Self {
-            dispatch: run_dispatch(Box::new(handle_event)),
+            dispatch: Arc::new(run_dispatch(Box::new(handle_event))),
+        }
+    }
+
+    /// Creates a mock event pipeline for testing with no receiver, so the events are sent into the void.
+    #[cfg(test)]
+    pub fn mock() -> Self {
+        let (sender, _receiver) = mpsc::channel();
+        Self {
+            dispatch: Arc::new(sender),
         }
     }
 
@@ -65,9 +72,6 @@ impl EventPipeline {
         }
     }
 }
-
-pub(super) static EVENT_SENDER: LazyLock<Arc<RwLock<Option<mpsc::Sender<Event>>>>> =
-    LazyLock::new(|| Arc::new(RwLock::new(None)));
 
 fn dispatch_loop(receiver: Receiver<Event>, handle_event: impl Fn(Event) + Send + 'static) {
     while let Ok(event) = receiver.recv() {
@@ -85,45 +89,4 @@ fn run_dispatch(handle_event: impl Fn(Event) + Send + 'static) -> mpsc::Sender<E
         .spawn(move || dispatch_loop(receiver, handle_event));
 
     sender
-}
-
-#[cfg(not(test))]
-fn tmp_handle_event(event: Event) {
-    let _ = EVENT_SENDER
-        .read()
-        .unwrap()
-        .clone()
-        .unwrap()
-        .clone()
-        .send(event);
-}
-
-/// Internal queue feeding the pipeline worker.
-#[cfg(not(test))]
-static EVENT_QUEUE: LazyLock<mpsc::Sender<Event>> =
-    LazyLock::new(|| run_dispatch(Box::new(tmp_handle_event)));
-
-/// Enqueues an event for the frontend; never blocks and never drops on a busy consumer.
-///
-/// The event reaches the frontend after the pipeline worker's next drain pass.
-pub fn emit(event: Event) {
-    #[cfg(not(test))]
-    if let Err(e) = EVENT_QUEUE.send(event) {
-        error!("Could not enqueue the event: {e}");
-    }
-
-    // The pipeline worker is a long-lived global; tests bypass it and send directly so receivers
-    // keep today's deterministic delivery.
-    #[cfg(test)]
-    if let Some(sender) = EVENT_SENDER.read().unwrap().as_ref() {
-        if let Err(e) = sender.send(event) {
-            error!("Could not send the event: {e}");
-        }
-    } else {
-        use log::warn;
-
-        warn!(
-            "The event sender is not initialized - this is expected during testing, in production this would be a serious bug though"
-        )
-    }
 }

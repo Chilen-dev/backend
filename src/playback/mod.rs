@@ -20,14 +20,15 @@ use walkdir::WalkDir;
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::{MprisConnection, MprisDispatch};
 use crate::{
-    Error, ResolvedPaths, event_pipeline,
+    Error, Event, ResolvedPaths,
+    event_pipeline::EventPipeline,
     music_lib::{Library, Track, covers::CoverCache, tracks_from_m3u8},
     playback::state::persistence::{RestoreError, background_save_state, restore_state_from_cache},
 };
 
 pub use config::*;
 pub use queue::*;
-pub use state::{Event, PlayerState};
+pub use state::PlayerState;
 
 /// Playback state of the player.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -153,7 +154,7 @@ pub enum InitError {
     PlaybackLoopFailed(String),
 }
 
-pub(crate) struct Player {
+pub struct Player {
     player_handle: Arc<rodio::Player>,
     library: Arc<Library>,
     state: Arc<RwLock<PlayerState>>,
@@ -197,14 +198,15 @@ impl Player {
         self.player_handle().set_volume(0.0);
         self.player_handle().stop();
         let mut state = self.player_state_mut();
-        *state = PlayerState::default();
+        *state = PlayerState::mock();
         state.set_player_volume(PlayerVolume::new(0.0));
     }
 
-    pub fn try_new(
+    pub(crate) fn try_new(
         config: Config,
         library: Arc<Library>,
         cover_cache: Arc<CoverCache>,
+        events: EventPipeline,
         paths: ResolvedPaths,
         #[cfg(feature = "mpris")] mpris_connection: &MprisConnection,
     ) -> Result<Self, InitError> {
@@ -216,10 +218,11 @@ impl Player {
         let result = restore_state_from_cache(
             paths.cache_dir.clone(),
             &library,
+            events.clone(),
             mpris_connection.dispatch.clone(),
         );
         #[cfg(not(feature = "mpris"))]
-        let result = restore_state_from_cache(paths.cache_dir.clone(), &library);
+        let result = restore_state_from_cache(paths.cache_dir.clone(), &library, events.clone());
 
         let mut state = match result {
             Ok(state) => {
@@ -230,9 +233,9 @@ impl Player {
                 // Only a corrupt cache file is overwritten with a fresh state after this; an I/O
                 // failure leaves the existing file untouched, since it is not known to be broken.
                 #[cfg(feature = "mpris")]
-                let state = PlayerState::empty(mpris_connection.dispatch.clone());
+                let state = PlayerState::empty(events.clone(), mpris_connection.dispatch.clone());
                 #[cfg(not(feature = "mpris"))]
-                let state = PlayerState::empty();
+                let state = PlayerState::empty(events.clone());
                 if matches!(restore_error, RestoreError::Corrupt(_)) {
                     debug!("Creating a new state and attempting to save it in cache");
                     background_save_state(state.clone(), paths.cache_dir.clone());
@@ -268,7 +271,7 @@ impl Player {
         let player = Arc::new(player);
         trace!("Player handle initialized, audio playback should work fine!");
 
-        event_pipeline::emit(crate::Event::Playback(Event::Initialized(state.clone())));
+        events.emit(Event::PlayerStateChanged);
 
         if let Some(track) = state.current() {
             match track.open_source() {

@@ -11,38 +11,14 @@ use log::{error, trace};
 use rand::seq::SliceRandom;
 
 use crate::{
-    Error, event_pipeline,
+    Error, Event,
+    event_pipeline::EventPipeline,
     music_lib::Track,
     playback::{LoopState, PlaybackState, PlayerVolume, Queue, QueueSource, ShuffleState},
 };
 
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::MprisDispatch;
-
-#[derive(Debug, Clone)]
-pub enum Event {
-    Initialized(PlayerState),
-    PositionChanged(usize),
-    PlayerPositionChanged(Duration),
-    PlayerVolumeChanged(PlayerVolume),
-    PlaybackStateChanged(PlaybackState),
-    // Sometimes things need to arrive all at once to prevent issues.
-    TracksChanged {
-        position: usize,
-        tracks: Vec<Arc<Track>>,
-        shuffled_indices: Vec<usize>,
-    },
-    ShuffledTrackIndicesChanged(Vec<usize>),
-    QueueSourceChanged(QueueSource),
-    ShuffleStateChanged(ShuffleState),
-    LoopStateChanged(LoopState),
-}
-
-impl Event {
-    fn emit(self) {
-        event_pipeline::emit(crate::Event::Playback(self));
-    }
-}
 
 /// Data structure used to store playback state on the disc and in the RAM at runtime.
 #[derive(Debug, Clone)]
@@ -62,26 +38,14 @@ pub struct PlayerState {
     pub loop_state: LoopState,
     #[cfg(feature = "mpris")]
     mpris_dispatch: MprisDispatch,
-}
-
-/// Test-only stand-in for the dropped `Default`: a fresh [`PlayerState::empty`] whose mpris
-/// dispatch points at an already-dropped receiver, so pushes are no-ops.
-#[cfg(test)]
-impl Default for PlayerState {
-    fn default() -> Self {
-        #[cfg(feature = "mpris")]
-        {
-            return Self::empty(crate::playback::mpris::MprisConnection::new().dispatch);
-        }
-        #[cfg(not(feature = "mpris"))]
-        {
-            Self::empty()
-        }
-    }
+    events: EventPipeline,
 }
 
 impl PlayerState {
-    pub fn empty(#[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch) -> Self {
+    pub fn empty(
+        events: EventPipeline,
+        #[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch,
+    ) -> Self {
         Self {
             position: usize::default(),
             player_position: Duration::default(),
@@ -94,6 +58,22 @@ impl PlayerState {
             loop_state: LoopState::default(),
             #[cfg(feature = "mpris")]
             mpris_dispatch,
+            events,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mock() -> Self {
+        #[cfg(feature = "mpris")]
+        {
+            return Self::empty(
+                EventPipeline::mock(),
+                crate::playback::mpris::MprisConnection::new().dispatch,
+            );
+        }
+        #[cfg(not(feature = "mpris"))]
+        {
+            Self::empty(EventPipeline::mock())
         }
     }
 
@@ -185,33 +165,10 @@ impl PlayerState {
         self.shuffle_state.enabled()
     }
 
-    pub fn handle_event(&mut self, event: Event) {
-        match event {
-            Event::Initialized(player_state) => *self = player_state,
-            Event::PositionChanged(pos) => self.position = pos,
-            Event::PlayerPositionChanged(player_position) => self.player_position = player_position,
-            Event::PlayerVolumeChanged(player_volume) => self.player_volume = player_volume,
-            Event::PlaybackStateChanged(playback_state) => self.playback_state = playback_state,
-            Event::ShuffleStateChanged(shuffle_state) => self.shuffle_state = shuffle_state,
-            Event::LoopStateChanged(loop_state) => self.loop_state = loop_state,
-            Event::TracksChanged {
-                position,
-                tracks,
-                shuffled_indices,
-            } => {
-                self.position = position;
-                self.tracks = tracks;
-                self.shuffled_track_indices = shuffled_indices;
-            }
-            Event::QueueSourceChanged(queue_source) => self.queue_source = queue_source,
-            Event::ShuffledTrackIndicesChanged(indices) => self.shuffled_track_indices = indices,
-        }
-    }
-
     pub(crate) fn on_playback_state_changed(&self) {
         trace!("Playback state changed: {:?}", self.playback_state);
 
-        Event::PlaybackStateChanged(self.playback_state).emit();
+        self.events.emit(Event::PlayerStateChanged);
 
         #[cfg(feature = "mpris")]
         self.mpris_dispatch.playback_status_changed();
@@ -225,13 +182,7 @@ impl PlayerState {
         if self.shuffle_enabled() {
             self.shuffle();
         }
-        Event::QueueSourceChanged(self.queue_source.clone()).emit();
-        Event::TracksChanged {
-            position: self.position,
-            tracks: self.tracks.clone(),
-            shuffled_indices: self.shuffled_track_indices.clone(),
-        }
-        .emit();
+        self.events.emit(Event::PlayerStateChanged);
         self.on_track_changed();
     }
 
@@ -252,13 +203,7 @@ impl PlayerState {
             }
         }
 
-        Event::QueueSourceChanged(self.queue_source.clone()).emit();
-        Event::TracksChanged {
-            position: self.position,
-            tracks: self.tracks.clone(),
-            shuffled_indices: self.shuffled_track_indices.clone(),
-        }
-        .emit();
+        self.events.emit(Event::PlayerStateChanged);
         self.on_track_changed();
         self.set_player_position(Duration::ZERO);
     }
@@ -269,12 +214,7 @@ impl PlayerState {
         self.tracks.append(tracks);
         self.shuffled_track_indices.extend(start..start + count);
 
-        Event::TracksChanged {
-            position: self.position,
-            tracks: self.tracks.clone(),
-            shuffled_indices: self.shuffled_track_indices.clone(),
-        }
-        .emit();
+        self.events.emit(Event::PlayerStateChanged);
         #[cfg(feature = "mpris")]
         self.mpris_dispatch.refresh_metadata();
     }
@@ -335,12 +275,7 @@ impl PlayerState {
             self.on_track_changed();
         }
 
-        Event::TracksChanged {
-            position: self.position,
-            tracks: self.tracks.clone(),
-            shuffled_indices: self.shuffled_track_indices.clone(),
-        }
-        .emit();
+        self.events.emit(Event::PlayerStateChanged);
         Ok(())
     }
 
@@ -356,7 +291,7 @@ impl PlayerState {
         let mut rng = rand::rng();
         self.shuffled_track_indices.shuffle(&mut rng);
 
-        Event::ShuffledTrackIndicesChanged(self.shuffled_track_indices.clone()).emit();
+        self.events.emit(Event::PlayerStateChanged);
     }
 
     /// Shuffle the queue.
@@ -380,8 +315,7 @@ impl PlayerState {
         self.shuffled_track_indices[1..len].shuffle(&mut rng);
         self.position = 0;
 
-        Event::PositionChanged(self.position).emit();
-        Event::ShuffledTrackIndicesChanged(self.shuffled_track_indices.clone()).emit();
+        self.events.emit(Event::PlayerStateChanged);
     }
 
     /// Returns whether an emergency stop is needed.
@@ -396,7 +330,7 @@ impl PlayerState {
             match self.tracks.iter().position(|t| t == track) {
                 Some(pos) => {
                     self.position = pos;
-                    Event::PositionChanged(self.position).emit();
+                    self.events.emit(Event::PlayerStateChanged);
                 }
                 None => {
                     log::error!(
@@ -409,7 +343,7 @@ impl PlayerState {
             self.shuffle();
         }
         self.shuffle_state = shuffle_state;
-        Event::ShuffleStateChanged(self.shuffle_state).emit();
+        self.events.emit(Event::PlayerStateChanged);
         #[cfg(feature = "mpris")]
         self.mpris_dispatch.shuffle_changed();
         emergency_stop
@@ -417,7 +351,7 @@ impl PlayerState {
 
     pub(crate) fn increment_player_position(&mut self, duration: Duration) {
         self.player_position += duration;
-        Event::PlayerPositionChanged(self.player_position).emit();
+        self.events.emit(Event::PlayerStateChanged);
         #[cfg(feature = "mpris")]
         {
             self.mpris_dispatch.refresh_metadata();
@@ -427,7 +361,7 @@ impl PlayerState {
 
     pub(crate) fn set_player_position(&mut self, player_position: Duration) {
         self.player_position = player_position;
-        Event::PlayerPositionChanged(self.player_position).emit();
+        self.events.emit(Event::PlayerStateChanged);
         #[cfg(feature = "mpris")]
         {
             self.mpris_dispatch.refresh_metadata();
@@ -437,14 +371,14 @@ impl PlayerState {
 
     pub(crate) fn set_player_volume(&mut self, player_volume: PlayerVolume) {
         self.player_volume = player_volume;
-        Event::PlayerVolumeChanged(self.player_volume).emit();
+        self.events.emit(Event::PlayerStateChanged);
         #[cfg(feature = "mpris")]
         self.mpris_dispatch.volume_changed();
     }
 
     pub(crate) fn set_loop_state(&mut self, loop_state: LoopState) {
         self.loop_state = loop_state;
-        Event::LoopStateChanged(self.loop_state).emit();
+        self.events.emit(Event::PlayerStateChanged);
         #[cfg(feature = "mpris")]
         self.mpris_dispatch.loop_changed();
     }
@@ -532,7 +466,7 @@ impl PlayerState {
     }
 
     fn on_track_changed(&self) {
-        Event::PositionChanged(self.position).emit();
+        self.events.emit(Event::PlayerStateChanged);
 
         #[cfg(feature = "mpris")]
         {

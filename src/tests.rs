@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::{
     config::ResolvedPaths,
+    event_pipeline::EventPipeline,
     music_lib::{self, Config as MusicLibConfig, ConfigCells, Library, Track},
     playback::{Config as PlaybackConfig, Player},
 };
@@ -49,12 +50,12 @@ pub(crate) fn test_library() -> &'static Arc<Library> {
         };
 
         let paths = test_paths();
-        let library = Library::try_new(config.clone(), paths.clone())
+        let library = Library::try_new(config.clone(), paths.clone(), EventPipeline::mock())
             .expect("Couldn't create the test library");
 
         let cells = Arc::new(ConfigCells::try_new(config).expect("Couldn't create the config"));
-        let loaded =
-            music_lib::load(cells, paths.data_dir.clone()).expect("Couldn't load the audio assets");
+        let loaded = music_lib::load(cells, paths.data_dir.clone(), EventPipeline::mock())
+            .expect("Couldn't load the audio assets");
         library.install_for_tests(loaded);
 
         Arc::new(library)
@@ -80,6 +81,7 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
             crate::music_lib::covers::Config::default(),
             paths.cache_dir.clone(),
             library.clone(),
+            EventPipeline::mock(),
         )
         .expect("Couldn't create the test cover cache");
 
@@ -105,13 +107,20 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
             playback_config,
             library,
             Arc::new(covers),
+            EventPipeline::mock(),
             paths,
             &connection,
         )
         .expect("Couldn't create the test player");
         #[cfg(not(feature = "mpris"))]
-        let player = Player::try_new(playback_config, library, Arc::new(covers), paths)
-            .expect("Couldn't create the test player");
+        let player = Player::try_new(
+            playback_config,
+            library,
+            Arc::new(covers),
+            EventPipeline::mock(),
+            paths,
+        )
+        .expect("Couldn't create the test player");
 
         Arc::new(player)
     })

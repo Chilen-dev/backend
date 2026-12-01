@@ -12,7 +12,7 @@ use image::{DynamicImage, ImageBuffer, ImageReader, Rgb, imageops::resize};
 use log::{error, info, trace, warn};
 
 use crate::{
-    event_pipeline,
+    event_pipeline::EventPipeline,
     indexer::{get_primary_tag, read_track_tag},
     music_lib::{
         Library, Playlist, Track, TrackId,
@@ -28,6 +28,7 @@ use crate::{
 pub(crate) struct CoverState {
     pub config: ConfigCells,
     library: Arc<Library>,
+    events: EventPipeline,
     track_cover_cache_dir: PathBuf,
     track_thumbnail_cache_dir: PathBuf,
     playlist_cover_cache_dir: PathBuf,
@@ -66,6 +67,7 @@ impl CoverState {
         config: Config,
         cache_dir: PathBuf,
         library: Arc<Library>,
+        events: EventPipeline,
     ) -> Result<Self, InitError> {
         let track_cover_cache_dir =
             get_cache_dir(cache_dir.clone(), &["covers", "tracks", "hires"])
@@ -81,8 +83,9 @@ impl CoverState {
                 .map_err(InitError::DirectoryInitializationFailed)?;
 
         Ok(Self {
-            library,
             config: config.into(),
+            library,
+            events,
             track_cover_cache_dir,
             track_thumbnail_cache_dir,
             playlist_cover_cache_dir,
@@ -129,7 +132,8 @@ impl CoverState {
             }
         }
 
-        event_pipeline::emit(crate::Event::Covers(Event::CoverCachePurged));
+        self.events
+            .emit(crate::Event::Covers(Event::CoverCachePurged));
     }
 
     pub fn task_finished(&self, key: TaskKey) {
@@ -181,7 +185,7 @@ impl CoverState {
                 .write()
                 .unwrap()
                 .insert(playlist.name.clone().into_string());
-            dispatch.task_completed(task_key);
+            dispatch.task_completed(task_key, self.events.clone());
             return;
         }
 
@@ -218,7 +222,7 @@ impl CoverState {
                             .write()
                             .unwrap()
                             .insert(playlist.name.clone().into_string(), *lowest_cover);
-                        dispatch.task_completed(task_key);
+                        dispatch.task_completed(task_key, self.events.clone());
                     }
                     None => {
                         trace!(
@@ -353,7 +357,7 @@ impl CoverState {
                 .write()
                 .unwrap()
                 .insert(playlist.name.clone().into_string());
-            dispatch.task_completed(task_key);
+            dispatch.task_completed(task_key, self.events.clone());
         } else {
             dispatch.task_failed_transient(task_key);
         }
@@ -372,7 +376,7 @@ impl CoverState {
         {
             if self.track_cover_cached(cover_id) {
                 trace!("Cover already cached for {track_id:?} - skipping");
-                dispatch.task_completed(task_key);
+                dispatch.task_completed(task_key, self.events.clone());
                 return;
             }
             trace!("Cover files for {track_id:?} are missing - re-extracting");
@@ -424,7 +428,7 @@ impl CoverState {
                 .write()
                 .unwrap()
                 .insert(track_id, cover_id);
-            dispatch.task_completed(task_key);
+            dispatch.task_completed(task_key, self.events.clone());
             return;
         }
 
@@ -508,7 +512,7 @@ impl CoverState {
                 .write()
                 .unwrap()
                 .insert(track_id, cover_id);
-            dispatch.task_completed(task_key);
+            dispatch.task_completed(task_key, self.events.clone());
         } else if image.as_ref().is_none() {
             dispatch.task_failed_permanent(task_key);
         } else {

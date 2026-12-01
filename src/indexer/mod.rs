@@ -19,7 +19,7 @@ use log::{error, info, trace, warn};
 use walkdir::WalkDir;
 
 use crate::{
-    event_pipeline,
+    event_pipeline::EventPipeline,
     music_lib::{self, InitError, MusicLibrary, Track, save_library},
 };
 
@@ -38,6 +38,7 @@ impl Indexer {
     pub(crate) fn try_new(
         config: Arc<music_lib::ConfigCells>,
         library: Arc<RwLock<Option<MusicLibrary>>>,
+        events: EventPipeline,
         data_dir: PathBuf,
     ) -> Result<Self, InitError> {
         let (handle, receiver) = mpsc::channel();
@@ -46,7 +47,7 @@ impl Indexer {
             let config = config.clone();
             thread::Builder::new()
                 .name("indexer_dispatch".to_owned())
-                .spawn(move || indexer_dispatch(receiver, config, library, data_dir))
+                .spawn(move || indexer_dispatch(receiver, config, library, events, data_dir))
         } {
             error!("Couldn't start the indexer: {e}");
             return Err(InitError::IndexerFailed(e.to_string()));
@@ -64,21 +65,24 @@ fn indexer_dispatch(
     receiver: mpsc::Receiver<Task>,
     config: Arc<music_lib::ConfigCells>,
     library: Arc<RwLock<Option<MusicLibrary>>>,
+    events: EventPipeline,
     data_dir: PathBuf,
 ) {
     while let Ok(task) = receiver.recv() {
         while receiver.try_recv().is_ok() {}
 
         match task {
-            Task::IndexFiles => match music_lib::load(config.clone(), data_dir.clone()) {
-                Ok(new_lib) => {
-                    *library.write().unwrap() = Some(new_lib.clone());
-                    let _ = save_library(new_lib, data_dir.clone());
+            Task::IndexFiles => {
+                match music_lib::load(config.clone(), data_dir.clone(), events.clone()) {
+                    Ok(new_lib) => {
+                        *library.write().unwrap() = Some(new_lib.clone());
+                        let _ = save_library(new_lib, data_dir.clone());
+                    }
+                    Err(e) => {
+                        error!("Couldn't finish the indexing: {e}");
+                    }
                 }
-                Err(e) => {
-                    error!("Couldn't finish the indexing: {e}");
-                }
-            },
+            }
         }
     }
 
@@ -120,7 +124,11 @@ pub(crate) fn get_primary_tag(tagged_file: TaggedFile) -> Result<Tag, Error> {
     }
 }
 
-fn index_files(files: Vec<PathBuf>, config: Arc<music_lib::ConfigCells>) -> Vec<Track> {
+fn index_files(
+    files: Vec<PathBuf>,
+    config: Arc<music_lib::ConfigCells>,
+    events: EventPipeline,
+) -> Vec<Track> {
     let total = files.len();
     let mut tracks = Mutex::new(Vec::with_capacity(files.len()));
     let next_index = AtomicUsize::new(0);
@@ -129,7 +137,7 @@ fn index_files(files: Vec<PathBuf>, config: Arc<music_lib::ConfigCells>) -> Vec<
 
     let report_every = (total / 100).max(1);
 
-    event_pipeline::emit(crate::Event::LoadProgressChanged(
+    events.emit(crate::Event::LoadProgressChanged(
         music_lib::Progress::Indexing { progress: 0.0 },
     ));
 
@@ -174,7 +182,7 @@ fn index_files(files: Vec<PathBuf>, config: Arc<music_lib::ConfigCells>) -> Vec<
                     if should_send {
                         let progress = done as f32 / total as f32;
 
-                        event_pipeline::emit(crate::Event::LoadProgressChanged(
+                        events.emit(crate::Event::LoadProgressChanged(
                             music_lib::Progress::Indexing { progress },
                         ));
                     }
@@ -189,7 +197,10 @@ fn index_files(files: Vec<PathBuf>, config: Arc<music_lib::ConfigCells>) -> Vec<
     tracks.into_inner().unwrap()
 }
 
-pub(crate) fn index(config: Arc<music_lib::ConfigCells>) -> Result<Vec<Track>, crate::Error> {
+pub(crate) fn index(
+    config: Arc<music_lib::ConfigCells>,
+    events: EventPipeline,
+) -> Result<Vec<Track>, crate::Error> {
     #[cfg(debug_assertions)]
     {
         warn!(
@@ -199,7 +210,7 @@ pub(crate) fn index(config: Arc<music_lib::ConfigCells>) -> Result<Vec<Track>, c
 
     let music_dir = config.music_dir().clone();
 
-    event_pipeline::emit(crate::Event::LoadProgressChanged(
+    events.emit(crate::Event::LoadProgressChanged(
         music_lib::Progress::FindingTracks,
     ));
 
@@ -230,5 +241,5 @@ pub(crate) fn index(config: Arc<music_lib::ConfigCells>) -> Result<Vec<Track>, c
         })
         .collect();
 
-    Ok(index_files(files, config))
+    Ok(index_files(files, config, events))
 }

@@ -40,7 +40,7 @@ use log::{error, trace};
 
 pub use config::*;
 
-use crate::event_pipeline;
+use crate::event_pipeline::EventPipeline;
 use crate::music_lib::covers::accessor::CoverAccessor;
 use crate::music_lib::covers::state::CoverState;
 use crate::music_lib::{Library, Playlist, Track, TrackId};
@@ -161,8 +161,9 @@ impl CoverCache {
         config: Config,
         cache_dir: PathBuf,
         library: Arc<Library>,
+        events: EventPipeline,
     ) -> Result<Self, InitError> {
-        let state = Arc::new(CoverState::try_new(config, cache_dir, library)?);
+        let state = Arc::new(CoverState::try_new(config, cache_dir, library, events)?);
         let (sender, receiver) = mpsc::channel();
         let handle = DispatchHandle::new(sender);
         let weak_sender = Arc::downgrade(&handle.dispatch);
@@ -230,9 +231,9 @@ impl DispatchHandle {
     /// Releases the task's key in the extraction dispatcher and notifies the frontend through the
     /// event pipeline. Every extraction thread exit path must call this, or the dispatcher's
     /// in-flight accounting starves.
-    fn task_completed(&self, key: TaskKey) {
+    fn task_completed(&self, key: TaskKey, events: EventPipeline) {
         let _ = self.dispatch.send(DispatcherEvent::Finished(key));
-        event_pipeline::emit(crate::Event::Covers(Event::CoverExtracted));
+        events.emit(crate::Event::Covers(Event::CoverExtracted));
     }
 
     /// Marks the task as transiently failed so it can be re-run after a cooldown.

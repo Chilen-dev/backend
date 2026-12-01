@@ -14,7 +14,8 @@ use log::{error, trace, warn};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    COLLATOR, Error, Event, event_pipeline,
+    COLLATOR, Error, Event,
+    event_pipeline::EventPipeline,
     music_lib::{
         PlaylistId,
         sorting::{
@@ -97,8 +98,10 @@ impl From<Arc<Genre>> for LibraryItem {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct MusicLibrary {
+    events: EventPipeline,
+
     pub playlists: Vec<Arc<Playlist>>,
     pub favorites: HashSet<LibraryItem>,
     pub tracks: Vec<Arc<Track>>,
@@ -123,8 +126,8 @@ pub struct MusicLibrary {
 }
 
 impl MusicLibrary {
-    pub(super) fn new(tracks: Vec<Track>) -> Self {
-        event_pipeline::emit(Event::LoadProgressChanged(Progress::RebuildingLibrary));
+    pub(super) fn new(tracks: Vec<Track>, events: EventPipeline) -> Self {
+        events.emit(Event::LoadProgressChanged(Progress::RebuildingLibrary));
 
         let mut tracks: Vec<_> = tracks.into_iter().map(Arc::new).collect();
 
@@ -350,6 +353,7 @@ impl MusicLibrary {
         let total_duration = tracks.iter().map(|t| t.duration).sum();
 
         Self {
+            events,
             playlists: Vec::new(),
             favorites: HashSet::new(),
             tracks,
@@ -369,10 +373,14 @@ impl MusicLibrary {
         }
     }
 
-    pub(super) fn load(loaded: MusicLibraryStored, tracks: Vec<Track>) -> Self {
-        event_pipeline::emit(Event::LoadProgressChanged(Progress::RestoringState));
+    pub(super) fn load(
+        loaded: MusicLibraryStored,
+        tracks: Vec<Track>,
+        events: EventPipeline,
+    ) -> Self {
+        events.emit(Event::LoadProgressChanged(Progress::RestoringState));
 
-        let mut lib = Self::new(tracks);
+        let mut lib = Self::new(tracks, events);
 
         let mut playlists = Vec::with_capacity(loaded.playlists.len());
         lib.playlists_by_name = HashMap::with_capacity(loaded.playlists.len());
@@ -448,7 +456,7 @@ impl MusicLibrary {
 
     #[cfg(test)]
     pub(crate) fn new_testing(tracks: Vec<Track>) -> Self {
-        Self::new(tracks)
+        Self::new(tracks, EventPipeline::mock())
     }
 
     pub(super) fn get_playlist_id(&mut self) -> PlaylistId {
@@ -572,7 +580,7 @@ impl MusicLibrary {
             self.playlists_by_id.remove(&id);
         }
 
-        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
+        self.events.emit(Event::LibraryChanged);
         Ok(())
     }
 
@@ -614,7 +622,7 @@ impl MusicLibrary {
         self.playlists_by_name.insert(name.into(), playlist.clone());
         self.playlists_by_id.insert(playlist.id, playlist);
         sort_playlists(&mut self.playlists);
-        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
+        self.events.emit(Event::LibraryChanged);
         Ok(())
     }
 
@@ -629,7 +637,7 @@ impl MusicLibrary {
         playlist.name = target.to_string().into();
         self.replace_playlist(src_playlist_index, playlist);
 
-        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
+        self.events.emit(Event::LibraryChanged);
         Ok(())
     }
 
@@ -652,7 +660,7 @@ impl MusicLibrary {
 
         self.replace_playlist(playlist_index, playlist);
 
-        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
+        self.events.emit(Event::LibraryChanged);
         Ok(())
     }
 
@@ -667,7 +675,7 @@ impl MusicLibrary {
         playlist.remove_tracks(tracks)?;
         self.replace_playlist(playlist_index, playlist);
 
-        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
+        self.events.emit(Event::LibraryChanged);
         Ok(())
     }
 
@@ -702,7 +710,7 @@ impl MusicLibrary {
     /// Returns whether the item was already marked as a favorite.
     pub fn add_favorite(&mut self, favorite: LibraryItem) -> Result<(), Error> {
         self.favorites.insert(favorite);
-        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
+        self.events.emit(Event::LibraryChanged);
         Ok(())
     }
 
@@ -711,7 +719,7 @@ impl MusicLibrary {
     /// Returns whether the item was marked as a favorite.
     pub fn remove_favorite(&mut self, favorite: &LibraryItem) -> Result<(), Error> {
         self.favorites.remove(favorite);
-        event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
+        self.events.emit(Event::LibraryChanged);
         Ok(())
     }
 
@@ -728,7 +736,7 @@ impl MusicLibrary {
     pub fn purge_unavailable_favorites(&mut self) -> usize {
         let purged = std::mem::take(&mut self.unavailable_favorites).len();
         if purged > 0 {
-            event_pipeline::emit(Event::LibraryChanged(Box::new(self.clone())));
+            self.events.emit(Event::LibraryChanged);
         }
         purged
     }

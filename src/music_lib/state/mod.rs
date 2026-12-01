@@ -14,7 +14,9 @@ use serde::Deserialize;
 use serde_json::Deserializer;
 
 use crate::{
-    Error, Event, event_pipeline, indexer,
+    Error, Event,
+    event_pipeline::EventPipeline,
+    indexer,
     music_lib::{self, library_file},
 };
 
@@ -71,15 +73,16 @@ pub enum Progress {
 pub(crate) fn load(
     config: Arc<music_lib::ConfigCells>,
     data_dir: PathBuf,
+    events: EventPipeline,
 ) -> Result<MusicLibrary, Error> {
     trace!("Loading the music library");
 
     let time_start = SystemTime::now();
 
-    let tracks = match indexer::index(config) {
+    let tracks = match indexer::index(config, events.clone()) {
         Ok(tracks) => tracks,
         Err(e) => {
-            event_pipeline::emit(Event::LibraryLoadFailed(e.to_string()));
+            events.emit(Event::LibraryLoadFailed(e.to_string()));
             return Err(e);
         }
     };
@@ -99,7 +102,7 @@ pub(crate) fn load(
         Ok(exists) => exists,
         Err(e) => {
             error!("Could not check if the library exists: {e}");
-            event_pipeline::emit(Event::LibraryLoadFailed(e.to_string()));
+            events.emit(Event::LibraryLoadFailed(e.to_string()));
             return Err(Error::StateNotReadable);
         }
     };
@@ -109,7 +112,7 @@ pub(crate) fn load(
 
         if !library_state.is_file() {
             error!("The item at {library_state:?} must be a file!");
-            event_pipeline::emit(Event::LibraryLoadFailed(format!(
+            events.emit(Event::LibraryLoadFailed(format!(
                 "The item at {library_state:?} must be a file!"
             )));
             return Err(Error::StateNotAFile);
@@ -119,13 +122,15 @@ pub(crate) fn load(
             Ok(data) => data,
             Err(e) => {
                 error!("Could not read the library: {e}");
-                event_pipeline::emit(Event::LibraryLoadFailed(e.to_string()));
+                events.emit(Event::LibraryLoadFailed(e.to_string()));
                 return Err(Error::StateNotReadable);
             }
         };
 
         let lib = match MusicLibraryStored::deserialize(&mut Deserializer::from_slice(&data)) {
-            Ok(lib) => MusicLibrary::load(lib, tracks.clone().into_iter().collect()),
+            Ok(lib) => {
+                MusicLibrary::load(lib, tracks.clone().into_iter().collect(), events.clone())
+            }
             Err(e) => {
                 // The contents are corrupt. Quarantine the file next to the original instead of
                 // silently dropping user data, then start fresh.
@@ -138,18 +143,18 @@ pub(crate) fn load(
                     quarantine_path
                 );
                 trace!("Creating a new library");
-                MusicLibrary::new(tracks.into_iter().collect())
+                MusicLibrary::new(tracks.into_iter().collect(), events.clone())
             }
         };
 
         lib
     } else {
         trace!("The library file does not exist, creating a new library");
-        MusicLibrary::new(tracks)
+        MusicLibrary::new(tracks, events.clone())
     };
 
     // TODO: Don't actually send the entire struct
-    event_pipeline::emit(Event::LibraryChanged(Box::new(lib.clone())));
+    events.emit(Event::LibraryChanged);
 
     let time_elapsed = time_start.elapsed().unwrap_or(Duration::from_secs(0));
     trace!(
@@ -157,7 +162,7 @@ pub(crate) fn load(
         time_elapsed.as_secs_f64()
     );
 
-    event_pipeline::emit(Event::LoadProgressChanged(Progress::Done));
+    events.emit(Event::LoadProgressChanged(Progress::Done));
 
     Ok(lib)
 }

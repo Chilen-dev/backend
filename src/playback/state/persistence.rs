@@ -8,6 +8,7 @@ use serde_json::{Deserializer, Serializer};
 use crate::playback::mpris::MprisDispatch;
 use crate::{
     Error,
+    event_pipeline::EventPipeline,
     music_lib::{Library, Track, TrackId},
     playback::{LoopState, PlaybackState, PlayerState, PlayerVolume, QueueSource, ShuffleState},
 };
@@ -60,6 +61,7 @@ impl PlayerStateStored {
     pub fn restore(
         self,
         library: &Library,
+        events: EventPipeline,
         #[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch,
     ) -> Result<PlayerState, Error> {
         let (tracks, shuffled_track_indices) = {
@@ -97,6 +99,7 @@ impl PlayerStateStored {
             queue_source: self.queue_source,
             shuffle_state: self.shuffle_state,
             loop_state: self.loop_state,
+            events,
             #[cfg(feature = "mpris")]
             mpris_dispatch,
         })
@@ -145,6 +148,7 @@ pub(crate) enum RestoreError {
 pub(crate) fn restore_state_from_cache(
     cache_dir: PathBuf,
     library: &Library,
+    events: EventPipeline,
     #[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch,
 ) -> Result<PlayerState, RestoreError> {
     let state_file = state_file(cache_dir);
@@ -177,9 +181,9 @@ pub(crate) fn restore_state_from_cache(
         };
 
         #[cfg(feature = "mpris")]
-        let result = state_raw.restore(library, mpris_dispatch);
+        let result = state_raw.restore(library, events, mpris_dispatch);
         #[cfg(not(feature = "mpris"))]
-        let result = state_raw.restore(library);
+        let result = state_raw.restore(library, events);
 
         match result {
             Ok(state) => Ok(state),
@@ -191,11 +195,11 @@ pub(crate) fn restore_state_from_cache(
     } else {
         #[cfg(feature = "mpris")]
         {
-            Ok(PlayerState::empty(mpris_dispatch))
+            Ok(PlayerState::empty(events, mpris_dispatch))
         }
         #[cfg(not(feature = "mpris"))]
         {
-            Ok(PlayerState::empty())
+            Ok(PlayerState::empty(events))
         }
     }
 }

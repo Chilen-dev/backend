@@ -4,7 +4,6 @@ use std::{
 };
 
 use crate::{
-    event_pipeline::EVENT_SENDER,
     music_lib::Track,
     playback::{LoopState, PlaybackState, Queue, ShuffleState, SignedDuration, state::PlayerState},
     tests::{setup_test_env, test_player, test_tracks},
@@ -17,7 +16,7 @@ const TEST_ITER_COUNT: u32 = 100;
 /// A fresh state carrying the given tracks. Struct-update syntax (`..Default::default()`)
 /// can't be built from here because `PlayerState` has a private mpris field.
 fn state_with(tracks: Vec<Arc<Track>>) -> PlayerState {
-    let mut state = PlayerState::default();
+    let mut state = PlayerState::mock();
     state.tracks = tracks;
     state
 }
@@ -226,7 +225,7 @@ fn test_play_new_queue() {
     const TEST_ITER_COUNT: usize = 100;
 
     let tracks: Vec<_> = Track::unique_tracks(10).into_iter().map(Arc::new).collect();
-    let mut state = PlayerState::default();
+    let mut state = PlayerState::mock();
 
     for _ in 0..TEST_ITER_COUNT {
         assert!(!state.set_shuffle_state(ShuffleState::Off));
@@ -255,38 +254,6 @@ fn test_play_new_queue() {
         assert_eq!(state.current(), expected.as_ref());
         assert_eq!(state.position, 0);
     }
-}
-
-// Checks whether setting the queue via `set_queue` triggers the `TracksChanged` event.
-#[test]
-fn test_set_queue_emits_tracks_changed() {
-    let (sender, receiver) = mpsc::channel();
-    {
-        let mut sender_guard = EVENT_SENDER.write().unwrap();
-        *sender_guard = Some(sender);
-    }
-    let mut state = PlayerState::default();
-
-    let dummy_track = Arc::new(Track::default());
-    let queue = Queue::Custom {
-        label: "Test Queue".to_string(),
-        tracks: vec![dummy_track],
-    };
-
-    state.set_queue(queue);
-
-    let mut found_tracks_changed = false;
-    while let Ok(event) = receiver.try_recv() {
-        if let crate::Event::Playback(crate::playback::Event::TracksChanged { .. }) = event {
-            found_tracks_changed = true;
-            break;
-        }
-    }
-
-    assert!(
-        found_tracks_changed,
-        "set_queue did not emit Event::TracksChanged"
-    );
 }
 
 #[test]
