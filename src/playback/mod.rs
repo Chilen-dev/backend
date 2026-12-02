@@ -183,18 +183,21 @@ pub enum SignedDuration {
 
 impl SignedDuration {
     pub fn from_secs<T: Into<i64> + Copy>(secs: T) -> SignedDuration {
-        if secs.into() < 0 {
-            SignedDuration::Negative(Duration::from_secs(secs.into().abs().try_into().unwrap()))
+        let secs = secs.into();
+        // `unsigned_abs` stays defined for `i64::MIN`, where `abs` would overflow.
+        let magnitude = secs.unsigned_abs();
+        if secs < 0 {
+            SignedDuration::Negative(Duration::from_secs(magnitude))
         } else {
-            SignedDuration::Positive(Duration::from_secs(secs.into().abs().try_into().unwrap()))
+            SignedDuration::Positive(Duration::from_secs(magnitude))
         }
     }
 }
 
 /// Player volume.
 ///
-/// Values passed to this struct will be clamped between `0.0` (no sound at all) and `1.0` (regular
-/// volume).
+/// Values passed to this struct will be clamped between `0.0` (no sound at all) and `1.0`
+/// (regular volume). A `NaN` input becomes `0.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PlayerVolume {
     volume: f64,
@@ -207,12 +210,21 @@ impl Default for PlayerVolume {
 }
 
 impl PlayerVolume {
+    /// Clamps into `[0.0, 1.0]`; `NaN` cannot be clamped, so it becomes silence.
+    fn sanitize(volume: f64) -> f64 {
+        if volume.is_nan() {
+            0.0
+        } else {
+            volume.clamp(0.0, 1.0)
+        }
+    }
+
     /// Create a new [`PlayerVolume`] struct with the specified volume.
     ///
     /// The passed `volume` parameter will be clamped between `0.0` and `1.0`.
     pub fn new(volume: f64) -> Self {
         Self {
-            volume: volume.clamp(0.0, 1.0),
+            volume: Self::sanitize(volume),
         }
     }
 
@@ -220,7 +232,7 @@ impl PlayerVolume {
     ///
     /// The passed `volume` parameter will be clamped between 0.0 and 1.0.
     pub fn set(&mut self, volume: f64) {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = Self::sanitize(volume);
     }
 
     /// Get the wrapped value.

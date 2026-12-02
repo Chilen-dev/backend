@@ -294,6 +294,19 @@ fn seek_on_sub_threshold_track_skips_next() {
 }
 
 #[test]
+fn volume_and_seek_duration_sanitize_extremes() {
+    // NaN slips through f64::clamp; it must not reach the audio pipeline.
+    assert_eq!(crate::playback::PlayerVolume::new(f64::NAN).get(), 0.0);
+    assert_eq!(crate::playback::PlayerVolume::new(-1.0).get(), 0.0);
+    assert_eq!(crate::playback::PlayerVolume::new(2.0).get(), 1.0);
+    // `abs` overflows on i64::MIN; the magnitude must still be representable.
+    assert_eq!(
+        SignedDuration::from_secs(i64::MIN),
+        SignedDuration::Negative(Duration::from_secs(1 << 63))
+    );
+}
+
+#[test]
 fn seek_below_round_threshold_seeks_in_place() {
     let _guard = setup_test_env();
     let player = test_player();
@@ -314,8 +327,12 @@ fn seek_below_round_threshold_seeks_in_place() {
         .seek(SignedDuration::Positive(Duration::from_secs(1)))
         .expect("Seeking within the threshold must succeed");
 
-    assert_eq!(
-        player.player_state_ref().player_position,
-        Duration::from_secs(1)
+    // The delta seek lands at 1s plus whatever the sink had already pulled before it
+    // paused, so exact equality would be a race. The skip path would land at 0s and
+    // fails the lower bound.
+    let position = player.player_state_ref().player_position;
+    assert!(
+        position >= Duration::from_secs(1) && position < Duration::from_secs(2),
+        "expected an in-place seek to roughly 1s, got {position:?}"
     );
 }
