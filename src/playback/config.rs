@@ -21,15 +21,13 @@ pub struct ConfigCells {
     rewind_threshold: RwLock<Option<Duration>>,
 }
 
-impl From<Config> for ConfigCells {
-    fn from(value: Config) -> Self {
+impl ConfigCells {
+    pub(crate) fn new(config: Config) -> Self {
         Self {
-            rewind_threshold: value.rewind_threshold.into(),
+            rewind_threshold: config.rewind_threshold.into(),
         }
     }
-}
 
-impl ConfigCells {
     pub fn rewind_threshold(&self) -> Option<Duration> {
         *self.rewind_threshold.read().unwrap()
     }

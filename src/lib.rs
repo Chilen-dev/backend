@@ -45,6 +45,9 @@ pub enum InitError {
         doc = "The [`mpris`] module could not be initialized."
     )]
     MprisLaunchFailed(String),
+    /// The MPRIS identifier does not form a valid bus name.
+    #[cfg(feature = "mpris")]
+    InvalidMprisIdentifier(String),
 }
 
 impl std::fmt::Display for InitError {
@@ -69,6 +72,10 @@ impl std::fmt::Display for InitError {
             InitError::IndexerFailed(e) => write!(f, "Could not start the indexer: {e}"),
             #[cfg(feature = "mpris")]
             InitError::MprisLaunchFailed(e) => write!(f, "Could not start the MPRIS server: {e}"),
+            #[cfg(feature = "mpris")]
+            InitError::InvalidMprisIdentifier(s) => {
+                write!(f, "The MPRIS identifier {s:?} is not a valid bus name")
+            }
         }
     }
 }

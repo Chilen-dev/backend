@@ -104,7 +104,7 @@ impl MprisServer {
         events: EventPipeline,
         connection: MprisConnection,
     ) -> Result<Self, InitError> {
-        let config: Arc<ConfigCells> = Arc::new(config.into());
+        let config: Arc<ConfigCells> = Arc::new(ConfigCells::try_new(config)?);
 
         start_mpris(
             config.clone(),

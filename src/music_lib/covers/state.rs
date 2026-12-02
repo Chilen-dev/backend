@@ -79,7 +79,7 @@ impl CoverState {
             get_cache_dir(cache_dir, &["thumbnails", "playlists", "hires"])?;
 
         Ok(Self {
-            config: config.into(),
+            config: ConfigCells::new(config),
             library,
             events,
             track_cover_cache_dir,

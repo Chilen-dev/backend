@@ -302,8 +302,6 @@ impl Player {
         paths: ResolvedPaths,
         #[cfg(feature = "mpris")] mpris_connection: &MprisConnection,
     ) -> Result<Self, InitError> {
-        let config = config.into();
-
         trace!("Initializing the playback module");
 
         #[cfg(feature = "mpris")]
@@ -401,7 +399,7 @@ impl Player {
             player_handle: player,
             library,
             state,
-            config,
+            config: ConfigCells::new(config),
             #[cfg(feature = "mpris")]
             cover_cache,
             paths,

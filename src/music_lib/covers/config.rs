@@ -101,22 +101,20 @@ pub struct ConfigCells {
     max_extraction_threads: RwLock<NonZero<usize>>,
 }
 
-impl From<Config> for ConfigCells {
-    fn from(value: Config) -> Self {
+impl ConfigCells {
+    pub(crate) fn new(config: Config) -> Self {
         Self {
-            format: value.format.into(),
-            filter: value.filter.into(),
-            thumbnail_resolution: value.thumbnail_resolution.into(),
-            cover_resolution: value.cover_resolution.into(),
-            max_extraction_threads: value
+            format: config.format.into(),
+            filter: config.filter.into(),
+            thumbnail_resolution: config.thumbnail_resolution.into(),
+            cover_resolution: config.cover_resolution.into(),
+            max_extraction_threads: config
                 .max_extraction_threads
                 .min(available_parallelism().unwrap_or(NonZero::new(1).unwrap()))
                 .into(),
         }
     }
-}
 
-impl ConfigCells {
     pub fn format(&self) -> ImageFormat {
         *self.format.read().unwrap()
     }

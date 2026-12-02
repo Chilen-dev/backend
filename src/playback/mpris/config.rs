@@ -2,6 +2,8 @@ use std::{sync::RwLock, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
+use crate::InitError;
+
 /// Configuration needed to launch the MPRIS server.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
@@ -39,20 +41,29 @@ pub struct ConfigCells {
     restart_cooldown: RwLock<Duration>,
 }
 
-impl From<Config> for ConfigCells {
-    fn from(value: Config) -> Self {
-        Self {
-            identity: value.identity.into(),
-            identifier: value.identifier.into(),
-            can_quit: value.can_quit.into(),
-            can_raise: value.can_raise.into(),
-            can_set_fullscreen: value.can_set_fullscreen.into(),
-            restart_cooldown: value.restart_cooldown.into(),
-        }
+/// Rejects identifiers that do not form a valid MPRIS bus name.
+pub(crate) fn validate_identifier(identifier: &str) -> Result<(), InitError> {
+    let bus_name = format!("org.mpris.MediaPlayer2.{identifier}");
+    if mpris_server::zbus::names::OwnedWellKnownName::try_from(bus_name).is_err() {
+        return Err(InitError::InvalidMprisIdentifier(identifier.to_string()));
     }
+    Ok(())
 }
 
 impl ConfigCells {
+    /// Builds the cells from a config, rejecting values the server cannot run with.
+    pub(crate) fn try_new(config: Config) -> Result<Self, InitError> {
+        validate_identifier(&config.identifier)?;
+        Ok(Self {
+            identity: config.identity.into(),
+            identifier: config.identifier.into(),
+            can_quit: config.can_quit.into(),
+            can_raise: config.can_raise.into(),
+            can_set_fullscreen: config.can_set_fullscreen.into(),
+            restart_cooldown: config.restart_cooldown.into(),
+        })
+    }
+
     pub fn identity(&self) -> String {
         self.identity.read().unwrap().clone()
     }
@@ -65,8 +76,11 @@ impl ConfigCells {
         self.identifier.read().unwrap().clone()
     }
 
-    pub fn set_identifier(&self, identifier: String) {
+    /// Sets the bus name suffix, rejecting values that would form an invalid bus name.
+    pub fn set_identifier(&self, identifier: String) -> Result<(), InitError> {
+        validate_identifier(&identifier)?;
         *self.identifier.write().unwrap() = identifier;
+        Ok(())
     }
 
     pub fn can_quit(&self) -> bool {

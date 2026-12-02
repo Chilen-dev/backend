@@ -39,28 +39,21 @@ use crate::music_lib;
 /// [backend handle](crate::Backend).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    #[cfg_attr(
-        feature = "mpris",
-        doc = r#"A client has requested the player to bring its user interface to the front using any appropriate mechanism available.
-
-If the [`can_raise`](crate::playback::mpris::ConfigCells::can_raise) property is disabled on the MPRIS config, clients should not receive this event."#
-    )]
+    /// A client has requested the player to bring its user interface to the front using any appropriate mechanism available.
+    ///
+    /// If the [`can_raise`](crate::playback::mpris::ConfigCells::can_raise) property is disabled on the MPRIS config, clients should not receive this event.
     #[cfg(feature = "mpris")]
     Raise,
-    #[cfg_attr(
-        feature = "mpris",
-        doc = r#"A client has requested the player to stop running.
-        
-If the [`can_quit`](crate::playback::mpris::ConfigCells::can_quit) property is disabled on the MPRIS config, clients should not receive this event."#
-    )]
+    /// A client has requested the player to stop running.
+    ///
+    /// If the [`can_quit`](crate::playback::mpris::ConfigCells::can_quit) property is disabled on
+    /// the MPRIS config, clients should not receive this event.
     #[cfg(feature = "mpris")]
     Quit,
-    #[cfg_attr(
-        feature = "mpris",
-        doc = r#"A client has requested the player to toggle fullscreen mode.
-        
-If the [`can_set_fullscreen`](crate::playback::mpris::ConfigCells::can_quit) property is disabled on the MPRIS config, clients should not receive this event."#
-    )]
+    /// A client has requested the player to toggle fullscreen mode.
+    ///
+    /// If the [`can_set_fullscreen`](crate::playback::mpris::ConfigCells::can_quit) property is
+    /// disabled on the MPRIS config, clients should not receive this event.
     #[cfg(feature = "mpris")]
     SetFullscreen(bool),
     /// The state of the player changed.

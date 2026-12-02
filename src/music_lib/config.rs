@@ -46,13 +46,11 @@ impl ConfigCells {
 
         Ok(Self {
             value_separators: config.value_separators.into(),
-            indexer: config.indexer.into(),
+            indexer: indexer::ConfigCells::new(config.indexer),
             music_dir: config.music_dir.into(),
         })
     }
-}
 
-impl ConfigCells {
     pub fn value_separators(&self) -> ValueSeparators {
         self.value_separators.read().unwrap().clone()
     }
