@@ -39,6 +39,8 @@ pub enum InitError {
     LibrarySourceUnreadable(String),
     /// The indexer could not be started.
     IndexerFailed(String),
+    /// A value separator is an empty string.
+    EmptyValueSeparator,
     #[cfg(feature = "mpris")]
     #[cfg_attr(
         feature = "mpris",
@@ -48,6 +50,9 @@ pub enum InitError {
     /// The MPRIS identifier does not form a valid bus name.
     #[cfg(feature = "mpris")]
     InvalidMprisIdentifier(String),
+    /// The MPRIS restart cooldown is below the minimum.
+    #[cfg(feature = "mpris")]
+    MprisRestartCooldownTooShort,
 }
 
 impl std::fmt::Display for InitError {
@@ -70,11 +75,21 @@ impl std::fmt::Display for InitError {
                 write!(f, "The music library directory is unreadable: {e}")
             }
             InitError::IndexerFailed(e) => write!(f, "Could not start the indexer: {e}"),
+            InitError::EmptyValueSeparator => {
+                write!(f, "Value separators must not be empty")
+            }
             #[cfg(feature = "mpris")]
             InitError::MprisLaunchFailed(e) => write!(f, "Could not start the MPRIS server: {e}"),
             #[cfg(feature = "mpris")]
             InitError::InvalidMprisIdentifier(s) => {
                 write!(f, "The MPRIS identifier {s:?} is not a valid bus name")
+            }
+            #[cfg(feature = "mpris")]
+            InitError::MprisRestartCooldownTooShort => {
+                write!(
+                    f,
+                    "The MPRIS restart cooldown must be at least five seconds"
+                )
             }
         }
     }

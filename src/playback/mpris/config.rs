@@ -20,6 +20,7 @@ pub struct Config {
     /// **Note:** According to the D-Bus specification, the unique identifier “must only contain
     /// the ASCII characters \[A-Z\]\[a-z\]\[0-9\]_-” and “must not begin with a digit”.
     pub identifier: String,
+    /// Minimum wait between restart attempts. Values below five seconds are rejected.
     pub restart_cooldown: Duration,
     // TODO: Those two are unused
     /// Whether clients can request the player to [quit](crate::Event::Quit).
@@ -50,10 +51,22 @@ pub(crate) fn validate_identifier(identifier: &str) -> Result<(), InitError> {
     Ok(())
 }
 
+/// Minimum accepted wait between restart attempts.
+const MIN_RESTART_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Rejects restart cooldowns below the five-second minimum.
+fn validate_restart_cooldown(cooldown: Duration) -> Result<(), InitError> {
+    if cooldown < MIN_RESTART_COOLDOWN {
+        return Err(InitError::MprisRestartCooldownTooShort);
+    }
+    Ok(())
+}
+
 impl ConfigCells {
     /// Builds the cells from a config, rejecting values the server cannot run with.
     pub(crate) fn try_new(config: Config) -> Result<Self, InitError> {
         validate_identifier(&config.identifier)?;
+        validate_restart_cooldown(config.restart_cooldown)?;
         Ok(Self {
             identity: config.identity.into(),
             identifier: config.identifier.into(),
@@ -111,7 +124,10 @@ impl ConfigCells {
         *self.restart_cooldown.read().unwrap()
     }
 
-    pub fn set_restart_cooldown(&self, restart_cooldown: Duration) {
+    /// Sets the restart cooldown; values below five seconds are rejected.
+    pub fn set_restart_cooldown(&self, restart_cooldown: Duration) -> Result<(), InitError> {
+        validate_restart_cooldown(restart_cooldown)?;
         *self.restart_cooldown.write().unwrap() = restart_cooldown;
+        Ok(())
     }
 }

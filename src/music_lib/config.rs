@@ -36,8 +36,23 @@ pub struct ConfigCells {
     pub indexer: indexer::ConfigCells,
 }
 
+/// Rejects empty separator strings, which would split on every character.
+fn validate_separators(separators: &ValueSeparators) -> Result<(), InitError> {
+    if separators
+        .artist
+        .iter()
+        .chain(separators.genre.iter())
+        .any(|s| s.is_empty())
+    {
+        return Err(InitError::EmptyValueSeparator);
+    }
+    Ok(())
+}
+
 impl ConfigCells {
     pub(crate) fn try_new(config: Config) -> Result<Self, InitError> {
+        validate_separators(&config.value_separators)?;
+
         if let Err(e) = init_dir(&config.music_dir, true) {
             let msg = format!("Failed to initialize the music library directory: {e}");
             error!("{msg}");
@@ -55,8 +70,11 @@ impl ConfigCells {
         self.value_separators.read().unwrap().clone()
     }
 
-    pub fn set_value_separators(&self, separators: ValueSeparators) {
+    /// Sets the value separators, rejecting empty strings.
+    pub fn set_value_separators(&self, separators: ValueSeparators) -> Result<(), InitError> {
+        validate_separators(&separators)?;
         *self.value_separators.write().unwrap() = separators;
+        Ok(())
     }
 
     pub fn music_dir(&self) -> PathBuf {
