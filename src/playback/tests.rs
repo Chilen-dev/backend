@@ -150,7 +150,7 @@ fn shuffle_works() {
 #[test]
 fn shuffle_track_stays_the_same() {
     let mut state = state_with(Track::unique_tracks(10).into_iter().map(Arc::new).collect());
-    state.position = rand::random_range(0..state.tracks.len() - 1);
+    state.position = rand::random_range(0..state.tracks.len());
     assert!(!state.set_shuffle_state(ShuffleState::On));
     let loops = [LoopState::Off, LoopState::Track, LoopState::Playlist];
     for loop_state in loops {
@@ -228,7 +228,7 @@ fn test_play_new_queue() {
 
     for _ in 0..TEST_ITER_COUNT {
         assert!(!state.set_shuffle_state(ShuffleState::Off));
-        let index = rand::random_range(0..tracks.len() - 1);
+        let index = rand::random_range(0..tracks.len());
         let expected = tracks.get(index).cloned();
         state.play_new_queue(
             crate::playback::Queue::Custom {
@@ -241,7 +241,7 @@ fn test_play_new_queue() {
         assert_eq!(state.position, index);
 
         assert!(!state.set_shuffle_state(ShuffleState::On));
-        let index = rand::random_range(0..tracks.len() - 1);
+        let index = rand::random_range(0..tracks.len());
         let expected = tracks.get(index).cloned();
         state.play_new_queue(
             crate::playback::Queue::Custom {
