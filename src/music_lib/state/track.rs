@@ -48,6 +48,36 @@ impl Lyrics {
     }
 }
 
+/// Splits a tag value on each configured separator, matched as an exact substring.
+///
+/// Separators are tokens, not character sets: `" ft. "` splits on that sequence only, and
+/// each resulting piece is trimmed. Empty separators are ignored.
+fn split_tag_value(value: impl AsRef<str>, separators: &[String]) -> Box<[Box<str>]> {
+    let value = value.as_ref();
+    let mut pieces = vec![value.to_string()];
+    for separator in separators {
+        if separator.is_empty() {
+            continue;
+        }
+        let mut split = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let mut rest = piece.as_str();
+            while let Some(at) = rest.find(separator.as_str()) {
+                split.push(rest[..at].to_string());
+                rest = &rest[at + separator.len()..];
+            }
+            split.push(rest.to_string());
+        }
+        pieces = split;
+    }
+
+    pieces
+        .into_iter()
+        .map(|piece| piece.trim().to_string().into_boxed_str())
+        .filter(|piece| !piece.is_empty())
+        .collect()
+}
+
 /// The identity of a track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -124,43 +154,33 @@ impl Track {
         };
 
         let artists = {
-            let artists: Vec<_> = tag.get_strings(lofty::tag::ItemKey::TrackArtists).collect();
-            if artists.len() <= 1 {
-                tag.artist().map(|a| {
-                    a.split(|c| {
-                        config
-                            .value_separators()
-                            .artist
-                            .iter()
-                            .any(|s| s.chars().any(|sc| sc == c))
+            let track_artists: Vec<_> =
+                tag.get_strings(lofty::tag::ItemKey::TrackArtists).collect();
+            if track_artists.len() <= 1 {
+                tag.artist()
+                    .map(|a| split_tag_value(a, &config.value_separators().artist))
+                    .or_else(|| {
+                        // A sole TrackArtists value must survive when the artist tag is absent.
+                        (!track_artists.is_empty()).then(|| {
+                            let trimmed: Vec<_> = track_artists
+                                .iter()
+                                .map(|s| s.trim().to_string().into_boxed_str())
+                                .collect();
+                            trimmed.into_boxed_slice()
+                        })
                     })
-                    .map(|s| s.trim().to_string().into_boxed_str())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-                })
             } else {
-                Some(
-                    artists
-                        .into_iter()
-                        .map(|s| s.trim().to_string().into_boxed_str())
-                        .collect(),
-                )
+                let trimmed: Vec<_> = track_artists
+                    .into_iter()
+                    .map(|s| s.trim().to_string().into_boxed_str())
+                    .collect();
+                Some(trimmed.into_boxed_slice())
             }
         };
 
-        let genres: Option<Vec<_>> = tag.genre().map(|genre| {
-            genre
-                .split(|c| {
-                    config
-                        .value_separators()
-                        .genre
-                        .iter()
-                        .any(|s| s.chars().any(|sc| sc == c))
-                })
-                .map(|s| s.trim().to_string().into_boxed_str())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
+        let genres = tag
+            .genre()
+            .map(|genre| split_tag_value(genre, &config.value_separators().genre));
 
         let track = Track {
             path,
@@ -168,7 +188,7 @@ impl Track {
             artists,
             title: tag.title().map(|title| title.into()),
             album: tag.album().map(|album| album.into()),
-            genres: genres.map(|g| g.into_boxed_slice()),
+            genres,
             lyrics,
             comment: tag.comment().map(|comment| comment.into()),
             track: tag.track(),
@@ -254,5 +274,42 @@ impl Track {
             tracks.push(track);
         }
         tracks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_tag_value;
+
+    fn boxed(items: &[&str]) -> Box<[Box<str>]> {
+        items
+            .iter()
+            .map(|s| (*s).to_string().into_boxed_str())
+            .collect()
+    }
+
+    fn separators(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn separators_split_on_exact_tokens() {
+        // A multi-character separator is one token, not a set of characters.
+        assert_eq!(
+            split_tag_value("A ft. B", &separators(&[" ft. "])),
+            boxed(&["A", "B"])
+        );
+        // Sequences that merely contain the separator's characters stay intact.
+        assert_eq!(
+            split_tag_value("A festive B", &separators(&[" ft. "])),
+            boxed(&["A festive B"])
+        );
+        // Separators apply cumulatively, and each piece is trimmed.
+        assert_eq!(
+            split_tag_value("A, B & C", &separators(&[", ", " & "])),
+            boxed(&["A", "B", "C"])
+        );
+        // The empty separator would split on every character; it is ignored.
+        assert_eq!(split_tag_value("abc", &separators(&[""])), boxed(&["abc"]));
     }
 }
