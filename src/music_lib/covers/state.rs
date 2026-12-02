@@ -4,7 +4,7 @@ use std::{
     fs::{File, create_dir_all},
     io::{Cursor, Read},
     path::PathBuf,
-    sync::{Arc, LazyLock, RwLock},
+    sync::{Arc, RwLock},
     time::Instant,
 };
 
@@ -412,10 +412,7 @@ impl CoverState {
         let cover_path = self.track_cover_path(cover_id);
         let thumbnail_path = self.track_thumbnail_path(cover_id);
 
-        let cover_needs_caching = !cover_path.is_file();
-        let thumbnail_needs_caching = !thumbnail_path.is_file();
-
-        if !thumbnail_needs_caching && !cover_needs_caching {
+        if cover_path.is_file() && thumbnail_path.is_file() {
             trace!(
                 "Both thumbnail and cover images cached for {track_id:?}, adding them to the lookup table"
             );
@@ -427,78 +424,71 @@ impl CoverState {
             return;
         }
 
-        let image = LazyLock::new(|| {
-            match ImageReader::new(Cursor::new(image_data)).with_guessed_format() {
-                Ok(image) => match image.decode() {
-                    Ok(i) => Some(i),
-                    Err(e) => {
-                        warn!("Couldn't decode image data: {e}");
-                        None
-                    }
-                },
+        // Decode eagerly: every run writes both files from this one decode, so the pair is
+        // always replaced together and can never go half-updated.
+        let image = match ImageReader::new(Cursor::new(image_data)).with_guessed_format() {
+            Ok(image) => match image.decode() {
+                Ok(i) => Some(i),
                 Err(e) => {
-                    warn!("Couldn't guess the image format: {e}");
+                    warn!("Couldn't decode image data: {e}");
                     None
                 }
+            },
+            Err(e) => {
+                warn!("Couldn't guess the image format: {e}");
+                None
             }
-        });
+        };
 
         let thumbnail_resolution = self.config.thumbnail_resolution().get();
         let image_filter = self.config.filter();
         let image_format = self.config.format();
-        let thumbnail_available = if thumbnail_needs_caching {
-            match image.as_ref() {
-                Some(image) => {
-                    let thumbnail: DynamicImage = resize(
-                        image,
-                        thumbnail_resolution,
-                        thumbnail_resolution,
-                        image_filter,
-                    )
-                    .into();
 
-                    match encode_cover_to_path(&thumbnail, &thumbnail_path, image_format) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
-                            false
-                        }
+        let thumbnail_available = match image.as_ref() {
+            Some(image) => {
+                let thumbnail: DynamicImage = resize(
+                    image,
+                    thumbnail_resolution,
+                    thumbnail_resolution,
+                    image_filter,
+                )
+                .into();
+
+                match encode_cover_to_path(&thumbnail, &thumbnail_path, image_format) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
+                        false
                     }
                 }
-                None => false,
             }
-        } else {
-            true
+            None => false,
         };
 
-        let cover_available = if cover_needs_caching {
-            match image.as_ref() {
-                Some(image) => {
-                    let cover: DynamicImage =
-                        match self.config.cover_resolution().maximum_resolution() {
-                            Some(maximum) => {
-                                if needs_resize(image, maximum) {
-                                    resize(image, maximum, maximum, image_filter).into()
-                                } else {
-                                    image.clone()
-                                }
-                            }
-
-                            None => image.clone(),
-                        };
-
-                    match encode_cover_to_path(&cover, &cover_path, image_format) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            warn!("Couldn't write cover to {cover_path:?}: {e}");
-                            false
+        let cover_available = match image.as_ref() {
+            Some(image) => {
+                let cover: DynamicImage = match self.config.cover_resolution().maximum_resolution()
+                {
+                    Some(maximum) => {
+                        if needs_resize(image, maximum) {
+                            resize(image, maximum, maximum, image_filter).into()
+                        } else {
+                            image.clone()
                         }
                     }
+
+                    None => image.clone(),
+                };
+
+                match encode_cover_to_path(&cover, &cover_path, image_format) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("Couldn't write cover to {cover_path:?}: {e}");
+                        false
+                    }
                 }
-                None => false,
             }
-        } else {
-            true
+            None => false,
         };
 
         if cover_available && thumbnail_available {
