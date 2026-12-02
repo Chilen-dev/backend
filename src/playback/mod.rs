@@ -8,19 +8,20 @@ mod tests;
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, mpsc},
     thread,
     time::Duration,
 };
+
+#[cfg(test)]
+use std::sync::RwLockWriteGuard;
 
 use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 #[cfg(feature = "mpris")]
-use crate::music_lib::covers::CoverCache;
-#[cfg(feature = "mpris")]
-use crate::playback::mpris::{MprisConnection, MprisDispatch};
+use crate::playback::mpris::MprisConnection;
 use crate::{
     Event, InitError, ResolvedPaths,
     event_pipeline::EventPipeline,
@@ -98,18 +99,6 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-fn handle_source_error(
-    error: String,
-    player: &rodio::Player,
-    mut state: RwLockWriteGuard<'_, PlayerState>,
-) -> Error {
-    let error = Error::SourceError(error.to_string());
-    error!("{error}");
-    player.stop();
-    state.set_playback_state(PlaybackState::Stopped);
-    error
-}
 
 /// Playback state of the player.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -246,18 +235,12 @@ pub struct Player {
     library: Arc<Library>,
     state: Arc<RwLock<PlayerState>>,
     config: ConfigCells,
-    /// Only read by the mpris metadata path (`current_meta`), so it exists for that feature alone.
-    #[cfg(feature = "mpris")]
-    cover_cache: Arc<CoverCache>,
     paths: ResolvedPaths,
-    persistence: Persistence,
-    loop_control: mpsc::Sender<()>,
+    dispatch: mpsc::Sender<Command>,
     loop_handle: Mutex<Option<thread::JoinHandle<()>>>,
-    #[cfg(feature = "mpris")]
-    mpris_dispatch: MprisDispatch,
 }
 
-// Identity-only: the player owns threads, sinks and locks — print the type, not the guts.
+// Identity-only: the player owns threads, sinks and locks - print the type, not the guts.
 impl std::fmt::Debug for Player {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Player").finish_non_exhaustive()
@@ -265,15 +248,15 @@ impl std::fmt::Debug for Player {
 }
 
 impl Player {
-    /// When seeking, if the resulting position would result in a value smaller than this threshold, set
-    /// the position to 0s.
+    /// When seeking, if the resulting position would result in a value smaller than this threshold,
+    /// set the position to 0s.
     ///
     /// Similarly, if the difference between the duration of the current track and the resulting
     /// position would be smaller than this value, skip to the next track.
     ///
-    /// This is to avoid the track not playing from the start when the user likely intends to seek to
-    /// the start or playing for a split second when the user likely meant to skip to the next track by
-    /// seeking forward.
+    /// This is to avoid the track not playing from the start when the user likely intends to seek
+    /// to the start or playing for a split second when the user likely meant to skip to the next
+    /// track by seeking forward.
     const SEEK_ROUND_THRESHOLD: Duration = Duration::from_secs(1);
 
     /// Read access to the audio player handle.
@@ -286,7 +269,9 @@ impl Player {
         self.state.read().unwrap()
     }
 
-    /// The mutable counterpart of [`Player::player_state_ref`].
+    /// The mutable counterpart of [`Player::player_state_ref`]. The playback loop is the
+    /// only writer in production; tests use this to arrange fixtures directly.
+    #[cfg(test)]
     fn player_state_mut(&self) -> RwLockWriteGuard<'_, PlayerState> {
         self.state.write().unwrap()
     }
@@ -300,16 +285,33 @@ impl Player {
         save_state(state, self.paths.cache_dir.clone())
     }
 
-    /// Signals the playback loop to exit and waits for it to finish the current tick.
-    ///
-    /// Idempotent: once the handle is taken, later calls only send into a dead channel.
+    /// Signals the playback loop to exit and waits for it to finish the current command.
     pub(crate) fn stop_loop(&self) {
-        let _ = self.loop_control.send(());
-        if let Some(handle) = self.loop_handle.lock().unwrap().take() {
-            if let Err(e) = handle.join() {
-                error!("The playback loop panicked during shutdown: {e:?}");
-            }
+        let _ = self.dispatch.send(Command::Shutdown);
+        if let Some(handle) = self.loop_handle.lock().unwrap().take()
+            && let Err(e) = handle.join()
+        {
+            error!("The playback loop panicked during shutdown: {e:?}");
         }
+    }
+
+    /// Hands a command to the playback loop.
+    fn send_command(&self, command: Command) {
+        if self.dispatch.send(command).is_err() {
+            warn!("The playback loop is not running; command dropped");
+        }
+    }
+
+    /// Waits until the loop has executed every command sent so far. Test-only: commands
+    /// are asynchronous, so assertions need a barrier. Never call while holding a state
+    /// guard, or the loop blocks on the lock this thread holds.
+    #[cfg(test)]
+    pub(crate) fn pump(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.dispatch.send(Command::Barrier(tx)).is_err() {
+            return;
+        }
+        let _ = rx.recv();
     }
 
     /// Test-only: reset to a fresh, muted state with a stopped sink.
@@ -325,7 +327,6 @@ impl Player {
     pub(crate) fn try_new(
         config: Config,
         library: Arc<Library>,
-        #[cfg(feature = "mpris")] cover_cache: Arc<CoverCache>,
         events: EventPipeline,
         paths: ResolvedPaths,
         persistence: Persistence,
@@ -343,7 +344,7 @@ impl Player {
         #[cfg(not(feature = "mpris"))]
         let result = restore_state_from_cache(paths.cache_dir.clone(), &library, events.clone());
 
-        let mut state = match result {
+        let state = match result {
             Ok(state) => {
                 debug!("Restored player state from cache");
                 state
@@ -382,37 +383,16 @@ impl Player {
             }
         };
         let player = rodio::Player::connect_new(handle.mixer());
-        // `handle` owns the cpal stream. Dropping it stops the audio callback, and every
-        // mixer-cooperative call (`try_seek`, `sleep_until_end`) then hangs forever waiting
-        // for a reply that can never come. Leak it for the life of the process.
-        std::mem::forget(handle);
         player.set_volume(state.player_volume.get());
         let player = Arc::new(player);
         trace!("Player handle initialized, audio playback should work fine!");
 
         events.emit(Event::PlayerStateChanged);
 
-        if let Some(track) = state.current() {
-            match track.open_source() {
-                Ok(source) => {
-                    player.append(source);
-                    player.pause();
-                    if let Err(e) = player.try_seek(state.player_position) {
-                        error!("Couldn't set initial player position: {e}");
-                        state.set_player_position(Duration::ZERO);
-                    }
-                }
-                Err(e) => {
-                    error!("Couldn't open the current track: {e}");
-                    state.set_playback_state(PlaybackState::Stopped);
-                }
-            }
-        }
-
         trace!("Playback module initialized");
 
         let state = Arc::new(RwLock::new(state));
-        let (loop_control, loop_receiver) = mpsc::channel();
+        let (dispatch, command_receiver) = mpsc::channel();
         let loop_handle = {
             let player = player.clone();
             let state = state.clone();
@@ -420,7 +400,9 @@ impl Player {
             let persistence = persistence.clone();
             thread::Builder::new()
                 .name("playback_loop".to_owned())
-                .spawn(move || playback_loop(player, state, cache_dir, persistence, loop_receiver))
+                .spawn(move || {
+                    playback_loop(player, state, cache_dir, persistence, command_receiver)
+                })
         };
         let loop_handle = match loop_handle {
             Ok(handle) => Mutex::new(Some(handle)),
@@ -435,101 +417,52 @@ impl Player {
             library,
             state,
             config: ConfigCells::new(config),
-            #[cfg(feature = "mpris")]
-            cover_cache,
             paths,
-            persistence,
-            loop_control,
+            dispatch,
             loop_handle,
-            #[cfg(feature = "mpris")]
-            mpris_dispatch: mpris_connection.dispatch.clone(),
         })
     }
 
     /// Play the current track or a track at a specified index in the queue.
     pub fn play(&self, index: Option<usize>) -> Result<(), Error> {
-        let player = self.player_handle();
-        let mut state = self.player_state_mut();
         if let Some(id) = index {
             trace!("Playing a track at index {id}");
-            let track = match state.play_track(id) {
-                Some(track) => track,
-                None => {
-                    error!("No track at index {id}");
-                    return Err(Error::NoTrackAtIndex(id));
-                }
-            };
-            match track.open_source() {
-                Ok(source) => {
-                    player.clear();
-                    player.append(source);
-                    player.play();
-                    state.set_playback_state(PlaybackState::Playing);
-                }
-                Err(e) => return Err(handle_source_error(e, player, state)),
+            if id >= self.player_state_ref().tracks.len() {
+                error!("No track at index {id}");
+                return Err(Error::NoTrackAtIndex(id));
             }
-            background_save_state(
-                &self.persistence,
-                state.clone(),
-                self.paths.cache_dir.clone(),
-            );
-            Ok(())
         } else {
             trace!("Playing the current media");
-            if !player.is_paused() && !player.empty() {
-                Err(Error::PlayerPlaying)
-            } else if player.empty() {
-                if let Some(track) = state.current() {
-                    match track.open_source() {
-                        Ok(source) => {
-                            player.append(source);
-                            state.set_playback_state(PlaybackState::Playing);
-                        }
-                        Err(e) => return Err(handle_source_error(e, player, state)),
-                    }
-                    background_save_state(
-                        &self.persistence,
-                        state.clone(),
-                        self.paths.cache_dir.clone(),
-                    );
-                    Ok(())
-                } else {
-                    Err(Error::QueueEmpty)
+            {
+                let state = self.player_state_ref();
+                if state.playback_state == PlaybackState::Playing {
+                    return Err(Error::PlayerPlaying);
                 }
-            } else {
-                player.play();
-                state.set_playback_state(PlaybackState::Playing);
-                Ok(())
+                if state.queue_empty() {
+                    return Err(Error::QueueEmpty);
+                }
             }
         }
+        self.send_command(Command::Play(index));
+        Ok(())
     }
 
     pub fn pause(&self) -> Result<(), Error> {
         trace!("Pausing the current media");
-        let player = self.player_handle();
-        if player.is_paused() {
-            Err(Error::PlayerPaused)
-        } else {
-            // FIX: Audio popping by adding a 10ms fade out effect here
-            // NOTE: This is a missing feature in Rodio, see https://github.com/RustAudio/rodio/issues/889
-            player.pause();
-            let mut state = self.player_state_mut();
-            state.set_playback_state(PlaybackState::Paused);
-            Ok(())
+        if self.player_state_ref().playback_state == PlaybackState::Paused {
+            return Err(Error::PlayerPaused);
         }
+        self.send_command(Command::Pause);
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<(), Error> {
         trace!("Stopping the playback");
-        let player = self.player_handle();
-        if player.empty() {
-            Err(Error::PlayerStopped)
-        } else {
-            player.stop();
-            let mut state = self.player_state_mut();
-            state.set_playback_state(PlaybackState::Stopped);
-            Ok(())
+        if self.player_state_ref().playback_state == PlaybackState::Stopped {
+            return Err(Error::PlayerStopped);
         }
+        self.send_command(Command::Stop);
+        Ok(())
     }
 
     pub fn toggle_playing(&self) -> Result<(), Error> {
@@ -561,14 +494,6 @@ impl Player {
     /// The current playback state: playing, paused, or stopped.
     pub fn playback_state(&self) -> PlaybackState {
         self.player_state_ref().playback_state
-    }
-
-    #[cfg(feature = "mpris")]
-    pub(crate) fn current_meta(&self) -> Option<mpris_server::Metadata> {
-        let state = self.player_state_ref();
-        state
-            .current()
-            .map(|track| mpris::get_meta(&self.cover_cache, track, state.position))
     }
 
     /// The current repeat mode.
@@ -621,14 +546,10 @@ impl Player {
         self.player_state_ref().position
     }
 
-    /// A clone of the current queue's tracks.
+    /// A clone of the queue in play order: shuffled when shuffle is on, so indexing it
+    /// at [`Self::queue_position`] yields the current track while the queue is non-empty.
     pub fn tracks(&self) -> Vec<Arc<Track>> {
-        self.player_state_ref().tracks.clone()
-    }
-
-    /// The shuffled play order, parallel to [`Player::tracks`] when shuffle is on.
-    pub fn shuffled_indices(&self) -> Vec<usize> {
-        self.player_state_ref().shuffled_track_indices.clone()
+        self.player_state_ref().queue_tracks()
     }
 
     /// Where the current queue came from.
@@ -659,11 +580,6 @@ impl Player {
     /// Whether toggling playback would start it (i.e. it isn't playing now).
     pub fn can_toggle_playing(&self) -> bool {
         self.player_state_ref().can_toggle_playing()
-    }
-
-    /// Maps a queue index to the backing track index under the current shuffle order.
-    pub fn real_track_index(&self, index: usize) -> Option<usize> {
-        self.player_state_ref().real_track_index(index)
     }
 
     // TEST: Add tests for this
@@ -795,31 +711,7 @@ impl Player {
         queue: impl Into<Queue>,
         index: Option<usize>,
     ) -> Result<(), Error> {
-        let queue = queue.into();
-        let mut state = self.player_state_mut();
-        state.play_new_queue(queue, index);
-
-        let player = self.player_handle();
-        player.stop();
-        // `stop` leaves `sound_count > 0`; the next `append` would then `sleep_until_end`
-        // on residue the stopped mixer never drains (infinite block). Clearing first makes
-        // that wait a no-op.
-        player.clear();
-        if let Some(track) = state.current() {
-            match track.open_source() {
-                Ok(source) => {
-                    player.append(source);
-                    player.play();
-                    state.set_playback_state(PlaybackState::Playing);
-                }
-                Err(e) => return Err(handle_source_error(e, player, state)),
-            }
-        }
-        background_save_state(
-            &self.persistence,
-            state.clone(),
-            self.paths.cache_dir.clone(),
-        );
+        self.send_command(Command::PlayNewQueue(queue.into(), index));
         Ok(())
     }
 
@@ -830,234 +722,115 @@ impl Player {
     /// track at a specific index in that queue.
     pub fn set_queue(&self, queue: impl Into<Queue>) -> Result<(), Error> {
         trace!("Setting a new queue");
-        let queue = queue.into();
-        let mut state = self.player_state_mut();
-        state.set_queue(queue);
-        let player = self.player_handle();
-        player.stop();
-        // Same as `play_new_queue`: clear the stopped sink's residue so `append` below
-        // doesn't block forever in `sleep_until_end`.
-        player.clear();
-        if let Some(track) = state.current() {
-            match track.open_source() {
-                Ok(source) => {
-                    player.append(source);
-                    player.pause();
-                }
-                Err(e) => return Err(handle_source_error(e, player, state)),
-            }
-        }
-        background_save_state(
-            &self.persistence,
-            state.clone(),
-            self.paths.cache_dir.clone(),
-        );
+        self.send_command(Command::SetQueue(queue.into()));
         Ok(())
     }
 
-    pub fn append_to_queue(&self, queue: &mut Vec<Arc<Track>>) {
+    pub fn append_to_queue(&self, queue: Vec<Arc<Track>>) {
         trace!("Appending tracks to queue");
-        let mut state = self.player_state_mut();
-        state.append_tracks(queue);
-        background_save_state(
-            &self.persistence,
-            state.clone(),
-            self.paths.cache_dir.clone(),
-        );
+        self.send_command(Command::AppendQueue(queue));
     }
 
     pub fn remove_from_queue(&self, indices: Vec<usize>) -> Result<(), Error> {
         trace!("Removing {} tracks from queue", indices.len());
-        let player = self.player_handle();
-        let mut state = self.player_state_mut();
-        let previous_state = state.playback_state;
-        let previous = state.current().cloned();
-        state.remove_tracks(indices)?;
-        if previous.as_ref() != state.current() {
-            if previous_state == PlaybackState::Playing {
-                if let Some(track) = state.current() {
-                    match track.open_source() {
-                        Ok(source) => {
-                            state.set_player_position(Duration::ZERO);
-                            state.set_playback_state(PlaybackState::Playing);
-                            player.clear();
-                            player.append(source);
-                            player.play();
-                        }
-                        Err(e) => return Err(handle_source_error(e, player, state)),
-                    }
-                } else {
-                    player.stop();
-                    state.set_playback_state(PlaybackState::Stopped);
-                }
-            } else {
-                // `Player::append` feeds the mixer buffer up front and blocks forever on a
-                // paused/stopped sink whose buffer can no longer drain, so a swapped-in
-                // track is only loaded while the transport is Playing. The resume paths
-                // (`play(None)` on an empty sink, skip fns, seek) load on demand.
-                state.set_player_position(Duration::ZERO);
-                player.stop();
-                state.set_playback_state(previous_state);
-            }
+        let length = self.player_state_ref().tracks.len();
+        if let Some(bad) = indices
+            .iter()
+            .copied()
+            .filter(|&index| index >= length)
+            .min()
+        {
+            error!("Cannot remove tracks from the queue: Track index {bad} is out of bounds");
+            return Err(Error::NoTrackAtIndex(bad));
         }
-        background_save_state(
-            &self.persistence,
-            state.clone(),
-            self.paths.cache_dir.clone(),
-        );
+        self.send_command(Command::RemoveFromQueue(indices));
         Ok(())
     }
 
     pub fn skip_next(&self) -> Result<(), Error> {
         trace!("Skipping to the next track");
-        let player = self.player_handle();
-        let mut state = self.player_state_mut();
-        if let Some(track) = state.next_track() {
-            match track.open_source() {
-                Ok(source) => {
-                    state.set_player_position(Duration::ZERO);
-                    state.set_playback_state(PlaybackState::Playing);
-                    player.clear();
-                    player.append(source);
-                    player.play();
-                }
-                Err(e) => return Err(handle_source_error(e, player, state)),
+        {
+            let state = self.player_state_ref();
+            if state.queue_empty() {
+                info!("Cannot skip to the next track, queue is empty");
+                return Err(Error::QueueEmpty);
             }
-            background_save_state(
-                &self.persistence,
-                state.clone(),
-                self.paths.cache_dir.clone(),
-            );
-            Ok(())
-        } else if state.queue_empty() {
-            info!("Cannot skip to the next track, queue is empty");
-            Err(Error::QueueEmpty)
-        } else {
-            info!("Cannot skip to the next track");
-            Err(Error::CannotGoNext)
+            if matches!(state.loop_state, LoopState::Off)
+                && state.position >= state.tracks.len() - 1
+            {
+                info!("Cannot skip to the next track");
+                return Err(Error::CannotGoNext);
+            }
         }
+        self.send_command(Command::SkipNext);
+        Ok(())
     }
 
     pub fn skip_previous(&self) -> Result<(), Error> {
         trace!("Skipping to the previous track");
-        let player = self.player_handle();
-        let mut state = self.player_state_mut();
 
+        // The rewind threshold needs no mutation: a position beyond it just seeks home.
         if let Some(threshold) = self.config.rewind_threshold()
-            && state.player_position > threshold
+            && self.player_state_ref().player_position > threshold
         {
             trace!("Player position above skip threshold, resetting player position instead");
-            drop(state);
             return self.set_position(Duration::ZERO);
         }
 
-        if let Some(track) = state.previous_track() {
-            match track.open_source() {
-                Ok(source) => {
-                    state.set_player_position(Duration::ZERO);
-                    state.set_playback_state(PlaybackState::Playing);
-                    player.clear();
-                    player.append(source);
-                    player.play();
-                }
-                Err(e) => return Err(handle_source_error(e, player, state)),
-            };
-            background_save_state(
-                &self.persistence,
-                state.clone(),
-                self.paths.cache_dir.clone(),
-            );
-            Ok(())
-        } else if state.queue_empty() {
-            info!("Cannot go to the previous track, queue is empty");
-            Err(Error::QueueEmpty)
-        } else {
-            info!("Cannot go to the previous track");
-            Err(Error::CannotGoPrevious)
+        {
+            let state = self.player_state_ref();
+            if state.queue_empty() {
+                info!("Cannot go to the previous track, queue is empty");
+                return Err(Error::QueueEmpty);
+            }
+            if matches!(state.loop_state, LoopState::Off) && state.position == 0 {
+                info!("Cannot go to the previous track");
+                return Err(Error::CannotGoPrevious);
+            }
         }
+        self.send_command(Command::SkipPrevious);
+        Ok(())
     }
 
     pub fn set_loop_state(&self, loop_state: LoopState) {
         trace!("Setting loop state to {loop_state:?}");
-        let mut state = self.player_state_mut();
-        state.set_loop_state(loop_state);
-        background_save_state(
-            &self.persistence,
-            state.clone(),
-            self.paths.cache_dir.clone(),
-        );
+        self.send_command(Command::SetLoopState(loop_state));
     }
 
     pub fn cycle_loop_state(&self) {
         trace!("Cycling loop state");
-        let mut state = self.player_state_mut();
-        let new_loop = state.loop_state.cycle();
-        state.set_loop_state(new_loop);
-        background_save_state(
-            &self.persistence,
-            state.clone(),
-            self.paths.cache_dir.clone(),
-        );
+        self.send_command(Command::CycleLoopState);
     }
 
     pub fn set_shuffle_state(&self, shuffle_state: ShuffleState) -> Result<(), Error> {
-        trace!("Setting shuffle state to {shuffle_state:?}");
-        let mut state = self.player_state_mut();
-        if state.set_shuffle_state(shuffle_state) {
-            drop(state);
-            self.stop()?;
-        } else {
-            background_save_state(
-                &self.persistence,
-                state.clone(),
-                self.paths.cache_dir.clone(),
-            );
-        }
+        self.send_command(Command::SetShuffleState(shuffle_state));
         Ok(())
     }
 
     pub fn toggle_shuffle_state(&self) -> Result<(), Error> {
         trace!("Toggling shuffle state");
-        let mut state = self.player_state_mut();
-        let shuffle_state = state.shuffle_state.toggle();
-        trace!("Setting shuffle state to {shuffle_state:?}");
-        if state.set_shuffle_state(shuffle_state) {
-            drop(state);
-            self.stop()?;
-        } else {
-            background_save_state(
-                &self.persistence,
-                state.clone(),
-                self.paths.cache_dir.clone(),
-            );
-        }
+        self.send_command(Command::ToggleShuffleState);
         Ok(())
     }
 
     pub fn set_position(&self, position: Duration) -> Result<(), Error> {
         trace!("Setting player position to {:?}", position.as_secs());
-        let player = self.player_handle();
-        let mut state = self.player_state_mut();
+        let state = self.player_state_ref();
         if state.playback_state == PlaybackState::Stopped {
             return Err(Error::PlayerStopped);
         }
-        if player.empty() {
-            Err(Error::QueueEmpty)
-        } else if let Some(track) = state.current()
+        if state.queue_empty() {
+            return Err(Error::QueueEmpty);
+        }
+        if let Some(track) = state.current()
             && position > track.duration
         {
             drop(state);
-            self.skip_next()
-        } else if let Err(e) = player.try_seek(position) {
-            error!("Could not set player position: {e}");
-            // Prevent MPRIS from showing incorrect data if seek is not supported
-            #[cfg(feature = "mpris")]
-            self.mpris_dispatch.seeked();
-            Err(Error::SeekNotSupported)
-        } else {
-            state.set_player_position(position);
-            Ok(())
+            return self.skip_next();
         }
+        drop(state);
+        self.send_command(Command::SetPosition(position));
+        Ok(())
     }
 
     pub fn seek(&self, delta: SignedDuration) -> Result<(), Error> {
@@ -1072,58 +845,41 @@ impl Player {
             }
         }
 
-        let player = self.player_handle();
-        if player.empty() {
+        if self.player_state_ref().queue_empty() {
             return Err(Error::QueueEmpty);
         }
-        let pos = match delta {
-            SignedDuration::Positive(positive_dur) => {
-                let current_track = {
-                    let state = self.player_state_mut();
-                    state.current().cloned()
-                };
-
-                let sum = positive_dur.saturating_add(player.get_pos());
-                if let Some(track) = current_track
-                    && sum > track.duration.saturating_sub(Player::SEEK_ROUND_THRESHOLD)
-                {
-                    return self.skip_next();
-                } else {
-                    trace!("Seeking player by {positive_dur:?}");
-                    sum
-                }
-            }
-            SignedDuration::Negative(negative_dur) => {
-                trace!("Seeking player by -{negative_dur:?}");
-                let sub = player.get_pos().saturating_sub(negative_dur);
-                if sub < Player::SEEK_ROUND_THRESHOLD {
-                    Duration::ZERO
-                } else {
-                    sub
-                }
-            }
-        };
-        if let Err(e) = player.try_seek(pos) {
-            error!("Could not set player position: {e}");
-            Err(Error::SeekNotSupported)
-        } else {
-            self.player_state_mut().set_player_position(pos);
-            Ok(())
-        }
+        self.send_command(Command::Seek(delta));
+        Ok(())
     }
 
     pub fn set_volume(&self, volume: PlayerVolume) {
         trace!("Setting player volume to {:?}", volume);
-        let player = self.player_handle();
-        player.set_volume(volume.get());
-        let mut state = self.player_state_mut();
-        state.set_player_volume(volume);
-        background_save_state(
-            &self.persistence,
-            state.clone(),
-            self.paths.cache_dir.clone(),
-        );
+        self.send_command(Command::SetVolume(volume));
     }
+}
+
+/// What the [`Player`] handle sends to the playback loop: the loop is the only writer of
+/// both the player state and the audio sink.
+enum Command {
+    Play(Option<usize>),
+    Pause,
+    Stop,
+    PlayNewQueue(Queue, Option<usize>),
+    SetQueue(Queue),
+    AppendQueue(Vec<Arc<Track>>),
+    RemoveFromQueue(Vec<usize>),
+    SkipNext,
+    SkipPrevious,
+    SetPosition(Duration),
+    Seek(SignedDuration),
+    SetVolume(PlayerVolume),
+    SetLoopState(LoopState),
+    CycleLoopState,
+    SetShuffleState(ShuffleState),
+    ToggleShuffleState,
+    #[cfg(test)]
+    Barrier(mpsc::Sender<()>),
+    Shutdown,
 }
 
 fn playback_loop(
@@ -1131,7 +887,7 @@ fn playback_loop(
     state: Arc<RwLock<PlayerState>>,
     cache_dir: PathBuf,
     persistence: Persistence,
-    receiver: mpsc::Receiver<()>,
+    receiver: mpsc::Receiver<Command>,
 ) {
     // The player position is enqueued for persistence periodically, so a crash loses at most
     // this much of the current position. The saver coalesces these with any pending operation
@@ -1143,53 +899,410 @@ fn playback_loop(
     let mut ticks_since_save: u32 = 0;
 
     loop {
-        // The receive doubles as the tick timer and the exit check: a stop signal or a
-        // dropped sender ends the loop, a timeout is a normal tick.
+        // Commands execute the moment they arrive; the timeout only fires the periodic
+        // tick (position tracking, EOF advance, autosave) after a quiet period.
         match receiver.recv_timeout(SLEEP_DURATION) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 info!("Playback loop stopped");
                 break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-
-        let mut state = state.write().unwrap();
-
-        if !player.is_paused() && !player.empty() {
-            // The mixer's own accounting is the source of truth: it agrees with `seek`,
-            // which already resolves positions through `get_pos`, while a wall-clock
-            // counter drifts against it.
-            let position = player.get_pos();
-            if position != state.player_position {
-                state.track_player_position(position);
+            #[cfg(test)]
+            Ok(Command::Barrier(reply)) => {
+                let _ = reply.send(());
             }
-        } else if player.empty() && state.is_playing() {
-            state.set_player_position(Duration::ZERO);
-            let track = match state.next_track() {
-                Some(track) => track,
-                None => {
-                    state.set_playback_state(PlaybackState::Stopped);
-                    continue;
-                }
-            };
-            match track.open_source() {
-                Ok(source) => {
-                    player.append(source);
-                    state.set_playback_state(PlaybackState::Playing);
-                }
-                Err(e) => {
-                    error!("Could not open audio source: {e}");
-                    player.stop();
-                    state.set_playback_state(PlaybackState::Stopped);
-                    continue;
+            Ok(command) => {
+                execute(&player, &state, &persistence, &cache_dir, command);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                ticks_since_save += 1;
+                #[cfg(not(test))]
+                run_tick(&player, &state, &persistence, &cache_dir);
+                if ticks_since_save >= POSITION_SAVE_TICKS {
+                    let snapshot = {
+                        let s = state.read().unwrap();
+                        s.is_playing().then(|| s.clone())
+                    };
+                    if let Some(snapshot) = snapshot {
+                        ticks_since_save = 0;
+                        background_save_state(&persistence, snapshot, cache_dir.clone());
+                    }
                 }
             }
-        }
-        // The position only changes while playing, so paused sessions skip the periodic save.
-        ticks_since_save += 1;
-        if ticks_since_save >= POSITION_SAVE_TICKS && state.is_playing() {
-            ticks_since_save = 0;
-            background_save_state(&persistence, state.clone(), cache_dir.clone());
         }
     }
+}
+
+/// Periodic work: advance a track that played out and keep the state position in step with the
+/// sink.
+#[cfg(not(test))]
+fn run_tick(
+    player: &rodio::Player,
+    state: &RwLock<PlayerState>,
+    persistence: &Persistence,
+    cache_dir: &Path,
+) {
+    let mut s = state.write().unwrap();
+    if s.is_playing() && player.empty() {
+        // Commands always leave the sink holding what they loaded, so an empty sink
+        // while Playing can only be a natural end: advance per the repeat mode.
+        s.set_player_position(Duration::ZERO);
+        if s.next_track().is_none() {
+            info!("Playback reached the end of the queue");
+            s.set_playback_state(PlaybackState::Stopped);
+            return;
+        }
+        drop(s);
+        load_current(player, state, persistence, cache_dir);
+        return;
+    }
+    if !player.is_paused() && !player.empty() {
+        let position = player.get_pos();
+        if position != s.player_position {
+            s.track_player_position(position);
+        }
+    }
+}
+
+/// Executes one command: mutate the state under the lock, then bring the sink in line.
+/// Only the playback loop thread calls this, so nothing else can interleave between the
+/// mutation and the sink work - there are no premise checks to re-verify after an open.
+fn execute(
+    player: &rodio::Player,
+    state: &RwLock<PlayerState>,
+    persistence: &Persistence,
+    cache_dir: &Path,
+    command: Command,
+) {
+    match command {
+        Command::Play(index) => match index {
+            Some(id) => {
+                {
+                    let mut s = state.write().unwrap();
+                    if s.play_track(id).is_none() {
+                        error!("No track at index {id}");
+                        return;
+                    }
+                    s.set_playback_state(PlaybackState::Playing);
+                }
+                load_current(player, state, persistence, cache_dir);
+            }
+            None => {
+                let mut s = state.write().unwrap();
+                if s.queue_empty() {
+                    warn!("Resuming with an empty queue");
+                    return;
+                }
+                s.set_playback_state(PlaybackState::Playing);
+                let needs_load = player.empty();
+                drop(s);
+                if needs_load {
+                    load_current(player, state, persistence, cache_dir);
+                } else {
+                    player.play();
+                }
+            }
+        },
+        Command::Pause => {
+            let mut s = state.write().unwrap();
+            if s.playback_state == PlaybackState::Paused {
+                return;
+            }
+            // FIX: Audio popping by adding a 10ms fade out effect here
+            // NOTE: This is a missing feature in Rodio, see https://github.com/RustAudio/rodio/issues/889
+            player.pause();
+            s.set_playback_state(PlaybackState::Paused);
+        }
+        Command::Stop => {
+            {
+                let mut s = state.write().unwrap();
+                if s.playback_state == PlaybackState::Stopped {
+                    return;
+                }
+                s.set_playback_state(PlaybackState::Stopped);
+            }
+            player.stop();
+            player.clear();
+        }
+        Command::PlayNewQueue(queue, index) => {
+            let has_target = {
+                let mut s = state.write().unwrap();
+                s.play_new_queue(queue, index);
+                let has_target = !s.queue_empty();
+                if has_target {
+                    s.set_playback_state(PlaybackState::Playing);
+                }
+                has_target
+            };
+            if has_target {
+                load_current(player, state, persistence, cache_dir);
+            } else {
+                // Empty queue: drop the outgoing track and leave the transport as the
+                // state mutation left it.
+                player.stop();
+                player.clear();
+            }
+        }
+        Command::SetQueue(queue) => {
+            {
+                let mut s = state.write().unwrap();
+                s.set_queue(queue);
+            }
+            player.stop();
+            player.clear();
+        }
+        Command::AppendQueue(mut tracks) => {
+            let mut s = state.write().unwrap();
+            s.append_tracks(&mut tracks);
+        }
+        Command::RemoveFromQueue(indices) => {
+            let (clear, load) = {
+                let mut s = state.write().unwrap();
+                let previous_state = s.playback_state;
+                let previous = s.current().cloned();
+                if s.remove_tracks(indices).is_err() {
+                    // The state function logged the offending index.
+                    return;
+                }
+                if previous.as_ref() == s.current() {
+                    (false, false)
+                } else if previous_state == PlaybackState::Playing {
+                    if s.current().is_none() {
+                        s.set_playback_state(PlaybackState::Stopped);
+                        (true, false)
+                    } else {
+                        s.set_player_position(Duration::ZERO);
+                        (false, true)
+                    }
+                } else {
+                    // Keep a removed track from resuming; the resume paths reload on
+                    // demand (an `append` to a paused sink blocks).
+                    s.set_player_position(Duration::ZERO);
+                    s.set_playback_state(previous_state);
+                    (true, false)
+                }
+            };
+            if load {
+                load_current(player, state, persistence, cache_dir);
+            } else if clear {
+                player.stop();
+                player.clear();
+            }
+        }
+        Command::SkipNext => {
+            skip_next_exec(player, state, persistence, cache_dir);
+        }
+        Command::SkipPrevious => {
+            {
+                let mut s = state.write().unwrap();
+                if s.previous_track().is_none() {
+                    info!("Cannot go to the previous track");
+                    return;
+                }
+                s.set_player_position(Duration::ZERO);
+                s.set_playback_state(PlaybackState::Playing);
+            }
+            load_current(player, state, persistence, cache_dir);
+        }
+        Command::SetPosition(pos) => {
+            let mut s = state.write().unwrap();
+            if s.playback_state == PlaybackState::Stopped || s.queue_empty() {
+                return;
+            }
+            if matches!(s.current(), Some(track) if pos > track.duration) {
+                drop(s);
+                skip_next_exec(player, state, persistence, cache_dir);
+            } else {
+                // Sink ops stay under the state lock so no reader observes a position
+                // the sink has not applied. An empty sink gets the position anyway; the
+                // load path seeks to it.
+                if !player.empty()
+                    && let Err(e) = player.try_seek(pos)
+                {
+                    error!("Could not set player position: {e}");
+                    // Prevent MPRIS from showing incorrect data if seek is not supported
+                    #[cfg(feature = "mpris")]
+                    s.notify_seek_failed();
+                    return;
+                }
+                s.set_player_position(pos);
+            }
+        }
+        Command::Seek(delta) => {
+            let mut s = state.write().unwrap();
+            let Some(current) = s.current().cloned() else {
+                return;
+            };
+            let base = s.player_position;
+            let target = match delta {
+                SignedDuration::Positive(positive_dur) => {
+                    let sum = positive_dur.saturating_add(base);
+                    if sum
+                        > current
+                            .duration
+                            .saturating_sub(Player::SEEK_ROUND_THRESHOLD)
+                    {
+                        None
+                    } else {
+                        trace!("Seeking player by {positive_dur:?}");
+                        Some(sum)
+                    }
+                }
+                SignedDuration::Negative(negative_dur) => {
+                    trace!("Seeking player by -{negative_dur:?}");
+                    let sub = base.saturating_sub(negative_dur);
+                    Some(if sub < Player::SEEK_ROUND_THRESHOLD {
+                        Duration::ZERO
+                    } else {
+                        sub
+                    })
+                }
+            };
+            match target {
+                None => {
+                    drop(s);
+                    skip_next_exec(player, state, persistence, cache_dir);
+                }
+                Some(pos) => {
+                    if !player.empty()
+                        && let Err(e) = player.try_seek(pos)
+                    {
+                        error!("Could not set player position: {e}");
+                        return;
+                    }
+                    s.set_player_position(pos);
+                }
+            }
+        }
+        Command::SetVolume(volume) => {
+            player.set_volume(volume.get());
+            let mut s = state.write().unwrap();
+            s.set_player_volume(volume);
+        }
+        Command::SetLoopState(loop_state) => {
+            let mut s = state.write().unwrap();
+            s.set_loop_state(loop_state);
+        }
+        Command::CycleLoopState => {
+            let mut s = state.write().unwrap();
+            let new_loop = s.loop_state.cycle();
+            s.set_loop_state(new_loop);
+        }
+        Command::SetShuffleState(shuffle_state) => {
+            let reshuffled = {
+                let mut s = state.write().unwrap();
+                trace!("Setting shuffle state to {shuffle_state:?}");
+                let reshuffled = s.set_shuffle_state(shuffle_state);
+                if reshuffled && s.playback_state != PlaybackState::Stopped {
+                    s.set_playback_state(PlaybackState::Stopped);
+                }
+                reshuffled
+            };
+            if reshuffled {
+                player.stop();
+                player.clear();
+            }
+        }
+        Command::ToggleShuffleState => {
+            let reshuffled = {
+                let mut s = state.write().unwrap();
+                let shuffle_state = s.shuffle_state.toggle();
+                trace!("Setting shuffle state to {shuffle_state:?}");
+                let reshuffled = s.set_shuffle_state(shuffle_state);
+                if reshuffled && s.playback_state != PlaybackState::Stopped {
+                    s.set_playback_state(PlaybackState::Stopped);
+                }
+                reshuffled
+            };
+            if reshuffled {
+                player.stop();
+                player.clear();
+            }
+        }
+        // Intercepted by the loop before execution; listed for exhaustiveness only.
+        Command::Shutdown => return,
+        #[cfg(test)]
+        Command::Barrier(_) => return,
+    }
+    // Every path that mutated the state falls through to here; races that found nothing
+    // to do returned early. The saver coalesces bursts.
+    background_save_state(
+        persistence,
+        state.read().unwrap().clone(),
+        cache_dir.to_path_buf(),
+    );
+}
+
+/// Advances to the next track and loads it; shared by the skip command and the past-end
+/// seek paths. The handle has already classified queue-end errors, so a `None` here means
+/// the queue moved between validation and execution.
+fn skip_next_exec(
+    player: &rodio::Player,
+    state: &RwLock<PlayerState>,
+    persistence: &Persistence,
+    cache_dir: &Path,
+) {
+    {
+        let mut s = state.write().unwrap();
+        if s.next_track().is_none() {
+            info!("Cannot skip to the next track");
+            return;
+        }
+        s.set_player_position(Duration::ZERO);
+        s.set_playback_state(PlaybackState::Playing);
+    }
+    load_current(player, state, persistence, cache_dir);
+}
+
+/// Test builds compile source opening out entirely: tests assert on state, and test
+/// tracks have no real sources to open.
+#[cfg(test)]
+fn load_current(
+    _player: &rodio::Player,
+    _state: &RwLock<PlayerState>,
+    _persistence: &Persistence,
+    _cache_dir: &Path,
+) {
+}
+
+/// Opens the current track and puts it in the sink. Must run on the playback loop
+/// thread: opening may block on storage. Callers leave the state transport as they want
+/// it; this only brings the sink in line with it.
+#[cfg(not(test))]
+fn load_current(
+    player: &rodio::Player,
+    state: &RwLock<PlayerState>,
+    persistence: &Persistence,
+    cache_dir: &Path,
+) {
+    let (track, resume_at) = {
+        let s = state.read().unwrap();
+        match s.current() {
+            Some(track) => (track.clone(), s.player_position),
+            None => return,
+        }
+    };
+    let source = match track.open_source() {
+        Ok(source) => source,
+        Err(e) => {
+            error!("Could not open audio source: {e}");
+            player.stop();
+            player.clear();
+            let mut s = state.write().unwrap();
+            s.set_playback_state(PlaybackState::Stopped);
+            background_save_state(persistence, s.clone(), cache_dir.to_path_buf());
+            return;
+        }
+    };
+    // Clear before appending: residue from the previous source would block `append` in
+    // `sleep_until_end` forever.
+    player.stop();
+    player.clear();
+    player.append(source);
+    if resume_at > Duration::ZERO
+        && let Err(e) = player.try_seek(resume_at)
+    {
+        error!("Couldn't restore the player position: {e}");
+        state.write().unwrap().set_player_position(Duration::ZERO);
+    }
+    player.play();
 }

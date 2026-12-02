@@ -33,6 +33,7 @@ fn removing_current_track_while_paused_stays_paused() {
             tracks: test_tracks(),
         })
         .expect("Couldn't set the queue");
+    player.pump();
     player
         .player_state_mut()
         .set_playback_state(PlaybackState::Paused);
@@ -40,6 +41,7 @@ fn removing_current_track_while_paused_stays_paused() {
     player
         .remove_from_queue(vec![0])
         .expect("Couldn't remove the current track");
+    player.pump();
 
     assert_eq!(
         player.player_state_ref().playback_state,
@@ -208,10 +210,11 @@ fn test_set_queue() {
             tracks: tracks.clone(),
         })
         .expect("Couldn't set the track queue");
+    player.pump();
 
     let state = player.player_state_ref();
-    let sink = player.player_handle();
-    assert!(sink.is_paused());
+    // The sink is deliberately untouched: loading it belongs to the playback loop, which
+    // test builds compile out.
     assert_eq!(state.playback_state, PlaybackState::Stopped);
     assert_eq!(state.player_position, Duration::ZERO);
     assert_eq!(state.position, 0);
@@ -274,6 +277,7 @@ fn seek_on_sub_threshold_track_skips_next() {
             tracks: tracks.clone(),
         })
         .expect("Couldn't set the queue");
+    player.pump();
 
     let mut short = Track::unique_tracks(1).into_iter().next().unwrap();
     short.duration = Duration::from_millis(500);
@@ -287,6 +291,7 @@ fn seek_on_sub_threshold_track_skips_next() {
     player
         .seek(SignedDuration::Positive(Duration::from_secs(1)))
         .expect("Seeking on a sub-threshold track must not panic");
+    player.pump();
 
     let state = player.player_state_ref();
     assert_eq!(state.position, 1);
@@ -312,13 +317,14 @@ fn seek_below_round_threshold_seeks_in_place() {
     let player = test_player();
     let tracks = test_tracks();
 
-    // Load the sink first: a seek needs a source to seek within (see `Player::seek`).
+    // Set the queue first: seeks reason from the state, which the queue populates.
     player
         .set_queue(Queue::Custom {
             label: String::new(),
             tracks: tracks.clone(),
         })
         .expect("Couldn't set the queue");
+    player.pump();
 
     let state = state_with(tracks);
     *player.state.write().unwrap() = state;
@@ -326,6 +332,7 @@ fn seek_below_round_threshold_seeks_in_place() {
     player
         .seek(SignedDuration::Positive(Duration::from_secs(1)))
         .expect("Seeking within the threshold must succeed");
+    player.pump();
 
     // The delta seek lands at 1s plus whatever the sink had already pulled before it
     // paused, so exact equality would be a race. The skip path would land at 0s and

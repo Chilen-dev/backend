@@ -162,7 +162,6 @@ impl Backend {
             let player = Arc::new(Player::try_new(
                 config.playback.clone(),
                 library.clone(),
-                covers.clone(),
                 events.clone(),
                 paths.clone(),
                 persistence.clone(),

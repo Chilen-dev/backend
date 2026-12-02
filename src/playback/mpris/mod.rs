@@ -238,11 +238,8 @@ fn mpris_loop(interface: MprisInterface, receiver: mpsc::Receiver<Command>) {
                     vec![Property::Volume(interface.player.volume().get())]
                 }
                 Command::RefreshMetadata => {
-                    let state = interface.player.player_state_ref();
-                    let meta = match state.current() {
-                        Some(track) => get_meta(&interface.cover_cache, track, state.position),
-                        None => mpris_server::Metadata::new(),
-                    };
+                    let meta =
+                        current_meta(&interface.player, &interface.cover_cache).unwrap_or_default();
                     vec![Property::Metadata(meta)]
                 }
                 Command::Seeked => {
@@ -565,10 +562,7 @@ impl PlayerInterface for MprisInterface {
     }
 
     async fn metadata(&self) -> MprisResult<mpris_server::Metadata> {
-        match self.player.current_meta() {
-            Some(meta) => Ok(meta),
-            None => Ok(mpris_server::Metadata::new()),
-        }
+        Ok(current_meta(&self.player, &self.cover_cache).unwrap_or_default())
     }
 
     async fn volume(&self) -> MprisResult<mpris_server::Volume> {
@@ -666,10 +660,9 @@ async fn start_server(
         Property::CanPlay(state.can_play()),
         Property::CanPause(state.can_pause()),
         Property::CanSeek(state.can_seek()),
-        Property::Metadata(match state.current() {
-            Some(track) => get_meta(&interface.cover_cache, track, state.position),
-            None => mpris_server::Metadata::new(),
-        }),
+        Property::Metadata(
+            current_meta(&interface.player, &interface.cover_cache).unwrap_or_default(),
+        ),
     ];
 
     if let Err(e) = server.properties_changed(properties).await {
@@ -679,6 +672,14 @@ async fn start_server(
     }
 
     Ok(server)
+}
+
+/// Builds the metadata for the current track, or `None` when the queue has no current track.
+fn current_meta(player: &Player, cover_cache: &Arc<CoverCache>) -> Option<mpris_server::Metadata> {
+    let state = player.player_state_ref();
+    state
+        .current()
+        .map(|track| get_meta(cover_cache, track, state.position))
 }
 
 /// Builds the MPRIS metadata for a track, including cover art when it is cached.

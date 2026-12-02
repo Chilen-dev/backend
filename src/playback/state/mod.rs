@@ -95,24 +95,17 @@ impl PlayerState {
         None
     }
 
-    /// Returns the index of the current track in the *unshuffled* queue.
-    ///
-    /// If the queue is not shuffled, this will simply return the
-    /// [position](PlayerState::position) of the player. Otherwise, it will return the index
-    /// attached to the current track.
-    ///
-    /// Returns [`None`] if the index is out of bounds.
-    pub fn real_track_index(&self, index: usize) -> Option<usize> {
-        match self.shuffle_state {
-            ShuffleState::Off => {
-                if index >= self.tracks.len() {
-                    None
-                } else {
-                    Some(index)
-                }
-            }
-            ShuffleState::On => self.shuffled_track_indices.get(index).copied(),
+    /// A clone of the queue in play order: the shuffled order when shuffle is on,
+    /// insertion order otherwise. Insertion order stays internal; clients only ever see
+    /// the order tracks play in.
+    pub(crate) fn queue_tracks(&self) -> Vec<Arc<Track>> {
+        if !self.shuffle_enabled() || self.shuffled_track_indices.len() != self.tracks.len() {
+            return self.tracks.clone();
         }
+        self.shuffled_track_indices
+            .iter()
+            .map(|&index| self.tracks[index].clone())
+            .collect()
     }
 
     pub fn can_seek(&self) -> bool {
@@ -351,6 +344,7 @@ impl PlayerState {
 
     /// Tracks the playing position without seek semantics: state plus a coalescable event,
     /// and no mpris signal, because a tracked tick is neither a seek nor a metadata change.
+    #[cfg(not(test))]
     pub(crate) fn track_player_position(&mut self, position: Duration) {
         self.player_position = position;
         self.events.emit(Event::PlayerStateChanged);
@@ -364,6 +358,13 @@ impl PlayerState {
             self.mpris_dispatch.refresh_metadata();
             self.mpris_dispatch.seeked();
         }
+    }
+
+    /// Reports a failed seek so MPRIS does not keep showing a position that was never
+    /// applied.
+    #[cfg(feature = "mpris")]
+    pub(crate) fn notify_seek_failed(&mut self) {
+        self.mpris_dispatch.seeked();
     }
 
     pub(crate) fn set_player_volume(&mut self, player_volume: PlayerVolume) {

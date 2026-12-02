@@ -89,15 +89,6 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
         let library = test_library().clone();
 
         #[cfg(feature = "mpris")]
-        let covers = crate::music_lib::covers::CoverCache::try_new(
-            crate::music_lib::covers::Config::default(),
-            paths.cache_dir.clone(),
-            library.clone(),
-            EventPipeline::mock(),
-        )
-        .expect("Couldn't create the test cover cache");
-
-        #[cfg(feature = "mpris")]
         let playback_config = PlaybackConfig {
             rewind_threshold: None,
             mpris: crate::playback::mpris::Config {
@@ -121,7 +112,6 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
         let player = Player::try_new(
             playback_config,
             library,
-            Arc::new(covers),
             EventPipeline::mock(),
             paths,
             crate::persistence::Persistence::try_new().expect("Couldn't create the test saver"),
@@ -150,8 +140,10 @@ pub(crate) fn setup_test_env() -> MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let player = test_player();
-    // No background loop in tests: it would race fixtures and wedge behind shared locks.
-    player.stop_loop();
+    // The loop keeps running and executing commands (tests barrier on them via `pump`);
+    // test builds compile out the periodic tick and the source opens that would race
+    // fixtures or fail on fake test paths.
+    player.pump();
     player.reset_for_tests();
     guard
 }
