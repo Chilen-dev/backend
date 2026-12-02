@@ -83,7 +83,6 @@ fn split_tag_value(value: impl AsRef<str>, separators: &[String]) -> Box<[Box<st
 #[serde(transparent)]
 pub struct TrackId(pub(crate) u64);
 
-#[cfg_attr(test, derive(Default))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Track {
     /// Path to the audio file.
@@ -103,6 +102,30 @@ pub struct Track {
     pub disc: Option<u32>,
     pub disc_total: Option<u32>,
     pub date: Option<Timestamp>,
+    /// The track's stable identity, computed once when the track is built.
+    track_id: TrackId,
+}
+
+#[cfg(test)]
+impl Default for Track {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            duration: Duration::ZERO,
+            artists: None,
+            title: None,
+            album: None,
+            genres: None,
+            lyrics: None,
+            comment: None,
+            track: None,
+            track_total: None,
+            disc: None,
+            disc_total: None,
+            date: None,
+            track_id: TrackId(0),
+        }
+    }
 }
 
 impl Track {
@@ -182,7 +205,7 @@ impl Track {
             .genre()
             .map(|genre| split_tag_value(genre, &config.value_separators().genre));
 
-        let track = Track {
+        let mut track = Track {
             path,
             duration: tagged_file.properties().duration(),
             artists,
@@ -196,12 +219,22 @@ impl Track {
             disc: tag.disk(),
             disc_total: tag.disk_total(),
             date: tag.date(),
+            track_id: TrackId(0),
         };
+        track.track_id = track.compute_id();
 
         Ok(track)
     }
 
+    /// The track's stable identity, computed once when the track is built.
     pub fn track_id(&self) -> TrackId {
+        self.track_id
+    }
+
+    /// Hashes the identity inputs into a [`TrackId`].
+    ///
+    /// Changing this invalidates every persisted track reference.
+    fn compute_id(&self) -> TrackId {
         let mut hasher = Track::hasher();
         self.duration.hash(&mut hasher);
         self.title.hash(&mut hasher);
@@ -266,11 +299,12 @@ impl Track {
     pub fn unique_tracks(size: usize) -> Vec<Track> {
         let mut tracks = Vec::new();
         for i in 0..size {
-            let track = Track {
+            let mut track = Track {
                 duration: Duration::from_secs(i.try_into().unwrap()),
                 path: format!("/test/path/{i}").into(),
                 ..Default::default()
             };
+            track.track_id = track.compute_id();
             tracks.push(track);
         }
         tracks
