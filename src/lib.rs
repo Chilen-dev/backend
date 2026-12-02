@@ -200,6 +200,9 @@ impl Backend {
     pub fn shutdown(self) -> Result<(), String> {
         info!("Flushing the backend state to disk");
 
+        // Stop the loop before flushing so no writer can come after the flush.
+        self.player.stop_loop();
+
         let mut errors: Vec<String> = Vec::new();
         if let Err(e) = self.player.save_state_now() {
             error!("Could not flush the player state: {e}");

@@ -149,6 +149,9 @@ pub(crate) fn setup_test_env() -> MutexGuard<'static, ()> {
     let guard = TEST_GUARD
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    test_player().reset_for_tests();
+    let player = test_player();
+    // No background loop in tests: it would race fixtures and wedge behind shared locks.
+    player.stop_loop();
+    player.reset_for_tests();
     guard
 }

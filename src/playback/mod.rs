@@ -8,7 +8,7 @@ mod tests;
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc},
     thread,
     time::Duration,
 };
@@ -251,6 +251,8 @@ pub struct Player {
     cover_cache: Arc<CoverCache>,
     paths: ResolvedPaths,
     persistence: Persistence,
+    loop_control: mpsc::Sender<()>,
+    loop_handle: Mutex<Option<thread::JoinHandle<()>>>,
     #[cfg(feature = "mpris")]
     mpris_dispatch: MprisDispatch,
 }
@@ -296,6 +298,18 @@ impl Player {
     pub(crate) fn save_state_now(&self) -> Result<(), String> {
         let state = self.player_state_ref().clone();
         save_state(state, self.paths.cache_dir.clone())
+    }
+
+    /// Signals the playback loop to exit and waits for it to finish the current tick.
+    ///
+    /// Idempotent: once the handle is taken, later calls only send into a dead channel.
+    pub(crate) fn stop_loop(&self) {
+        let _ = self.loop_control.send(());
+        if let Some(handle) = self.loop_handle.lock().unwrap().take() {
+            if let Err(e) = handle.join() {
+                error!("The playback loop panicked during shutdown: {e:?}");
+            }
+        }
     }
 
     /// Test-only: reset to a fresh, muted state with a stopped sink.
@@ -398,18 +412,23 @@ impl Player {
         trace!("Playback module initialized");
 
         let state = Arc::new(RwLock::new(state));
-        if let Err(e) = {
+        let (loop_control, loop_receiver) = mpsc::channel();
+        let loop_handle = {
             let player = player.clone();
             let state = state.clone();
             let cache_dir = paths.cache_dir.clone();
             let persistence = persistence.clone();
             thread::Builder::new()
                 .name("playback_loop".to_owned())
-                .spawn(move || playback_loop(player, state, cache_dir, persistence))
-        } {
-            error!("Could not start the playback loop: {e}");
-            return Err(InitError::PlaybackLoopFailed(e.to_string()));
-        }
+                .spawn(move || playback_loop(player, state, cache_dir, persistence, loop_receiver))
+        };
+        let loop_handle = match loop_handle {
+            Ok(handle) => Mutex::new(Some(handle)),
+            Err(e) => {
+                error!("Could not start the playback loop: {e}");
+                return Err(InitError::PlaybackLoopFailed(e.to_string()));
+            }
+        };
 
         Ok(Self {
             player_handle: player,
@@ -420,6 +439,8 @@ impl Player {
             cover_cache,
             paths,
             persistence,
+            loop_control,
+            loop_handle,
             #[cfg(feature = "mpris")]
             mpris_dispatch: mpris_connection.dispatch.clone(),
         })
@@ -1110,6 +1131,7 @@ fn playback_loop(
     state: Arc<RwLock<PlayerState>>,
     cache_dir: PathBuf,
     persistence: Persistence,
+    receiver: mpsc::Receiver<()>,
 ) {
     // The player position is enqueued for persistence periodically, so a crash loses at most
     // this much of the current position. The saver coalesces these with any pending operation
@@ -1121,7 +1143,16 @@ fn playback_loop(
     let mut ticks_since_save: u32 = 0;
 
     loop {
-        thread::sleep(SLEEP_DURATION);
+        // The receive doubles as the tick timer and the exit check: a stop signal or a
+        // dropped sender ends the loop, a timeout is a normal tick.
+        match receiver.recv_timeout(SLEEP_DURATION) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                info!("Playback loop stopped");
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
         let mut state = state.write().unwrap();
 
         if !player.is_paused() && !player.empty() {
