@@ -229,9 +229,7 @@ fn mpris_loop(interface: MprisInterface, receiver: mpsc::Receiver<Command>) {
                     ]
                 }
                 Command::VolumeChanged => {
-                    vec![Property::Volume(
-                        interface.player.player_state_ref().player_volume.get(),
-                    )]
+                    vec![Property::Volume(interface.player.volume().get())]
                 }
                 Command::RefreshMetadata => {
                     let state = interface.player.player_state_ref();
@@ -651,7 +649,7 @@ async fn start_server(
         Property::PlaybackStatus(state.playback_state.into()),
         Property::LoopStatus(state.loop_state.into()),
         Property::Shuffle(state.shuffle_enabled()),
-        Property::Volume(state.player_volume.get()),
+        Property::Volume(interface.player.volume().get()),
         Property::CanGoNext(state.can_go_next()),
         Property::CanGoPrevious(state.can_go_previous()),
         Property::CanPlay(state.can_play()),
