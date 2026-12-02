@@ -24,6 +24,7 @@ use crate::{
     InitError, ResolvedPaths,
     event_pipeline::EventPipeline,
     music_lib::{indexer::Indexer, sorting::Sorter},
+    persistence::Persistence,
 };
 
 pub use config::*;
@@ -81,6 +82,7 @@ pub struct Library {
     indexer: Indexer,
     config: Arc<ConfigCells>,
     paths: ResolvedPaths,
+    persistence: Persistence,
 }
 
 /// A read-locked view of the [`MusicLibrary`], guaranteed to be initialized by [`Library::library_ref`].
@@ -126,6 +128,7 @@ impl Library {
         paths: ResolvedPaths,
         events: EventPipeline,
         sorter: Sorter,
+        persistence: Persistence,
     ) -> Result<Self, InitError> {
         let data = Arc::new(RwLock::new(None));
         let config = Arc::new(ConfigCells::try_new(config)?);
@@ -138,9 +141,11 @@ impl Library {
                 events,
                 sorter,
                 paths.data_dir.clone(),
+                persistence.clone(),
             )?,
             config,
             paths,
+            persistence,
         })
     }
 
@@ -179,7 +184,7 @@ impl Library {
 
     pub(crate) fn save(&self) -> Result<(), Error> {
         let lib = self.library_ref()?.clone();
-        save_library(lib, self.paths.data_dir.clone())
+        save_library(&self.persistence, lib, self.paths.data_dir.clone())
     }
 
     /// Flush the library state to disk synchronously.
@@ -566,8 +571,12 @@ fn library_save_job(lib: MusicLibrary, data_dir: PathBuf) -> crate::persistence:
 }
 
 /// Queue the library state for the background saver.
-pub(crate) fn save_library(lib: MusicLibrary, data_dir: PathBuf) -> Result<(), Error> {
+pub(crate) fn save_library(
+    persistence: &Persistence,
+    lib: MusicLibrary,
+    data_dir: PathBuf,
+) -> Result<(), Error> {
     trace!("Saving the library state");
-    crate::persistence::queue_save(library_save_job(lib, data_dir));
+    persistence.queue_save(library_save_job(lib, data_dir));
     Ok(())
 }

@@ -70,10 +70,15 @@ impl CoverResolution {
 /// Changed settings apply to subsequent extractions and renders.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
+    /// The image format covers are encoded to.
     pub format: ImageFormat,
+    /// The scaling filter used when resizing covers.
     pub filter: CoverFilter,
+    /// The maximum edge length of a thumbnail, in pixels.
     pub thumbnail_resolution: NonZero<u32>,
+    /// The quality preset (or exact edge length) for full covers.
     pub cover_resolution: CoverResolution,
+    /// The maximum number of concurrent extractions.
     pub max_extraction_threads: NonZero<usize>,
 }
 

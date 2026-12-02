@@ -14,9 +14,12 @@ pub struct Config {
     pub music_dir: PathBuf,
 }
 
+/// Separator strings for splitting multi-value tags.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ValueSeparators {
+    /// Strings that split the artist tag.
     pub artist: Vec<String>,
+    /// Strings that split the genre tag.
     pub genre: Vec<String>,
 }
 

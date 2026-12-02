@@ -9,6 +9,7 @@ use crate::playback::mpris::MprisDispatch;
 use crate::{
     event_pipeline::EventPipeline,
     music_lib::{self, Library, Track, TrackId},
+    persistence::Persistence,
     playback::{LoopState, PlaybackState, PlayerState, PlayerVolume, QueueSource, ShuffleState},
 };
 
@@ -116,11 +117,12 @@ pub(crate) fn save_state(state: PlayerState, cache_dir: PathBuf) -> Result<(), S
     })
 }
 
-/// Queues a serialized snapshot of the player state for the persistence thread.
-///
-/// Does nothing when the cache directory is not configured (e.g. in tests without config), since
-/// there would be nowhere to persist to.
-pub(crate) fn background_save_state(state: PlayerState, cache_dir: PathBuf) {
+/// Queues a serialized snapshot of the player state for the saver thread.
+pub(crate) fn background_save_state(
+    persistence: &Persistence,
+    state: PlayerState,
+    cache_dir: PathBuf,
+) {
     let state_stored: PlayerStateStored = state.into();
     let bytes = if let Ok(bytes) = state_stored.serialize_to_bytes() {
         bytes
@@ -128,7 +130,7 @@ pub(crate) fn background_save_state(state: PlayerState, cache_dir: PathBuf) {
         return;
     };
 
-    crate::persistence::queue_save(crate::persistence::SaveJob {
+    persistence.queue_save(crate::persistence::SaveJob {
         path: state_file(cache_dir),
         bytes,
     });

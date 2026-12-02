@@ -31,6 +31,7 @@ type MprisError = mpris_server::zbus::fdo::Error;
 type MprisResult<T> = mpris_server::zbus::fdo::Result<T>;
 
 #[derive(Debug, Clone)]
+/// One-shot command or change notification for the MPRIS worker.
 enum Command {
     PlaybackStatusChanged,
     ShuffleChanged,
@@ -41,6 +42,7 @@ enum Command {
     Restart,
 }
 
+/// The two ends of the MPRIS command channel: the dispatch handle and the worker's receiver.
 #[derive(Debug)]
 pub(crate) struct MprisConnection {
     pub dispatch: MprisDispatch,
@@ -57,6 +59,7 @@ impl Default for MprisConnection {
     }
 }
 
+/// Send-only handle used to notify the MPRIS worker of changes.
 #[derive(Debug, Clone)]
 pub(crate) struct MprisDispatch(Arc<mpsc::Sender<Command>>);
 
@@ -274,6 +277,7 @@ fn mpris_loop(interface: MprisInterface, receiver: mpsc::Receiver<Command>) {
     }
 }
 
+/// The MPRIS interface implementation that remote clients call.
 #[derive(Clone, Debug)]
 pub(crate) struct MprisInterface {
     config: Arc<ConfigCells>,

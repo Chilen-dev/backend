@@ -39,6 +39,8 @@ pub enum InitError {
     LibrarySourceUnreadable(String),
     /// The indexer could not be started.
     IndexerFailed(String),
+    /// The state saver could not be started.
+    PersistenceFailed(String),
     /// A value separator is an empty string.
     EmptyValueSeparator,
     #[cfg(feature = "mpris")]
@@ -75,6 +77,9 @@ impl std::fmt::Display for InitError {
                 write!(f, "The music library directory is unreadable: {e}")
             }
             InitError::IndexerFailed(e) => write!(f, "Could not start the indexer: {e}"),
+            InitError::PersistenceFailed(e) => {
+                write!(f, "Could not start the state saver: {e}")
+            }
             InitError::EmptyValueSeparator => {
                 write!(f, "Value separators must not be empty")
             }
@@ -133,11 +138,14 @@ impl Backend {
 
         let sorter = Sorter::new(config.locale);
 
+        let persistence = persistence::Persistence::try_new()?;
+
         let library = Arc::new(Library::try_new(
             config.library,
             paths.clone(),
             events.clone(),
             sorter.clone(),
+            persistence.clone(),
         )?);
         library.request_indexing();
 
@@ -157,6 +165,7 @@ impl Backend {
                 covers.clone(),
                 events.clone(),
                 paths.clone(),
+                persistence.clone(),
                 &mpris_connection,
             )?);
 
@@ -168,6 +177,7 @@ impl Backend {
             library.clone(),
             events.clone(),
             paths.clone(),
+            persistence.clone(),
         )?);
 
         Ok(Self {

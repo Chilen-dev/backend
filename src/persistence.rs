@@ -1,9 +1,9 @@
-//! Persistence machinery: atomic file replacement plus a single background saver for queued
-//! state snapshots.
+//! Persistence machinery: atomic file replacement plus a background saver for queued state
+//! snapshots.
 //!
-//! Queued writes go through [`queue_save`]: one saver thread owns every state file, so
-//! writes cannot interleave, and each drain keeps only the newest bytes per path.
-//! Synchronous flushes write through [`write_atomic`] directly.
+//! Queued writes go through [`Persistence::queue_save`]: the spawned saver owns its files,
+//! writes to a single file cannot interleave, and each drain keeps only the newest bytes
+//! per path. Synchronous flushes write through [`write_atomic`] directly.
 
 use std::{
     collections::HashMap,
@@ -11,11 +11,13 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    sync::{LazyLock, mpsc},
+    sync::mpsc,
     thread,
 };
 
-use log::error;
+use log::{error, info};
+
+use crate::InitError;
 
 /// A serialized state snapshot waiting to be written to its file.
 #[derive(Debug)]
@@ -24,35 +26,44 @@ pub struct SaveJob {
     pub bytes: Vec<u8>,
 }
 
-/// Queues a serialized state snapshot for the saver thread.
-pub fn queue_save(job: SaveJob) {
-    if SAVE_QUEUE.send(job).is_err() {
-        error!("The persistence thread is gone, the state will not be saved");
-    }
+/// Queued access to the background state saver.
+#[derive(Debug, Clone)]
+pub struct Persistence {
+    sender: mpsc::Sender<SaveJob>,
 }
 
-/// Queue of serialized state snapshots, spawned together with the saver thread on first use.
-static SAVE_QUEUE: LazyLock<mpsc::Sender<SaveJob>> = LazyLock::new(|| {
-    let (sender, receiver) = mpsc::channel::<SaveJob>();
+impl Persistence {
+    /// Spawns the saver thread that owns the state files it is given.
+    pub fn try_new() -> Result<Self, InitError> {
+        let (sender, receiver) = mpsc::channel();
 
-    // A single thread owns all state files, so writes cannot interleave and snapshots cannot
-    // clobber each other. Pending jobs are coalesced before writing, so a burst of operations
-    // collapses into a single write per file.
-    thread::Builder::new()
-        .name("persistence".to_string())
-        .spawn(move || {
-            while let Ok(first) = receiver.recv() {
-                for (path, bytes) in drain_latest(first, &receiver) {
-                    if let Err(e) = write_atomic(&path, &bytes) {
-                        error!("Could not save state to {}: {e}", path.display());
+        if let Err(e) = thread::Builder::new()
+            .name("persistence".to_string())
+            .spawn(move || {
+                while let Ok(first) = receiver.recv() {
+                    for (path, bytes) in drain_latest(first, &receiver) {
+                        if let Err(e) = write_atomic(&path, &bytes) {
+                            error!("Could not save state to {}: {e}", path.display());
+                        }
                     }
                 }
-            }
-        })
-        .expect("Could not spawn the persistence thread");
+                info!("All persistence senders dropped, stopping the saver");
+            })
+        {
+            error!("Couldn't start the persistence saver: {e}");
+            return Err(InitError::PersistenceFailed(e.to_string()));
+        }
 
-    sender
-});
+        Ok(Self { sender })
+    }
+
+    /// Queues a serialized state snapshot for the saver thread.
+    pub fn queue_save(&self, job: SaveJob) {
+        if self.sender.send(job).is_err() {
+            error!("The persistence thread is gone, the state will not be saved");
+        }
+    }
+}
 
 /// Takes `first` plus any immediately available jobs and returns the latest bytes per path,
 /// preserving the order in which the paths were first seen.

@@ -25,6 +25,7 @@ use crate::{
     Event, InitError, ResolvedPaths,
     event_pipeline::EventPipeline,
     music_lib::{Library, Track, tracks_from_m3u8},
+    persistence::Persistence,
     playback::state::persistence::{
         RestoreError, background_save_state, restore_state_from_cache, save_state,
     },
@@ -237,6 +238,7 @@ pub struct Player {
     #[cfg(feature = "mpris")]
     cover_cache: Arc<CoverCache>,
     paths: ResolvedPaths,
+    persistence: Persistence,
     #[cfg(feature = "mpris")]
     mpris_dispatch: MprisDispatch,
 }
@@ -300,6 +302,7 @@ impl Player {
         #[cfg(feature = "mpris")] cover_cache: Arc<CoverCache>,
         events: EventPipeline,
         paths: ResolvedPaths,
+        persistence: Persistence,
         #[cfg(feature = "mpris")] mpris_connection: &MprisConnection,
     ) -> Result<Self, InitError> {
         trace!("Initializing the playback module");
@@ -328,7 +331,7 @@ impl Player {
                 let state = PlayerState::empty(events.clone());
                 if matches!(restore_error, RestoreError::Corrupt(_)) {
                     debug!("Creating a new state and attempting to save it in cache");
-                    background_save_state(state.clone(), paths.cache_dir.clone());
+                    background_save_state(&persistence, state.clone(), paths.cache_dir.clone());
                 }
                 match restore_error {
                     RestoreError::Unreadable(e) => {
@@ -387,9 +390,10 @@ impl Player {
             let player = player.clone();
             let state = state.clone();
             let cache_dir = paths.cache_dir.clone();
+            let persistence = persistence.clone();
             thread::Builder::new()
                 .name("playback_loop".to_owned())
-                .spawn(move || playback_loop(player, state, cache_dir))
+                .spawn(move || playback_loop(player, state, cache_dir, persistence))
         } {
             error!("Could not start the playback loop: {e}");
             return Err(InitError::PlaybackLoopFailed(e.to_string()));
@@ -403,6 +407,7 @@ impl Player {
             #[cfg(feature = "mpris")]
             cover_cache,
             paths,
+            persistence,
             #[cfg(feature = "mpris")]
             mpris_dispatch: mpris_connection.dispatch.clone(),
         })
@@ -430,7 +435,11 @@ impl Player {
                 }
                 Err(e) => return Err(handle_source_error(e, player, state)),
             }
-            background_save_state(state.clone(), self.paths.cache_dir.clone());
+            background_save_state(
+                &self.persistence,
+                state.clone(),
+                self.paths.cache_dir.clone(),
+            );
             Ok(())
         } else {
             trace!("Playing the current media");
@@ -445,7 +454,11 @@ impl Player {
                         }
                         Err(e) => return Err(handle_source_error(e, player, state)),
                     }
-                    background_save_state(state.clone(), self.paths.cache_dir.clone());
+                    background_save_state(
+                        &self.persistence,
+                        state.clone(),
+                        self.paths.cache_dir.clone(),
+                    );
                     Ok(())
                 } else {
                     Err(Error::QueueEmpty)
@@ -769,7 +782,11 @@ impl Player {
                 Err(e) => return Err(handle_source_error(e, player, state)),
             }
         }
-        background_save_state(state.clone(), self.paths.cache_dir.clone());
+        background_save_state(
+            &self.persistence,
+            state.clone(),
+            self.paths.cache_dir.clone(),
+        );
         Ok(())
     }
 
@@ -797,7 +814,11 @@ impl Player {
                 Err(e) => return Err(handle_source_error(e, player, state)),
             }
         }
-        background_save_state(state.clone(), self.paths.cache_dir.clone());
+        background_save_state(
+            &self.persistence,
+            state.clone(),
+            self.paths.cache_dir.clone(),
+        );
         Ok(())
     }
 
@@ -805,7 +826,11 @@ impl Player {
         trace!("Appending tracks to queue");
         let mut state = self.player_state_mut();
         state.append_tracks(queue);
-        background_save_state(state.clone(), self.paths.cache_dir.clone());
+        background_save_state(
+            &self.persistence,
+            state.clone(),
+            self.paths.cache_dir.clone(),
+        );
     }
 
     pub fn remove_from_queue(&self, indices: Vec<usize>) -> Result<(), Error> {
@@ -842,7 +867,11 @@ impl Player {
                 state.set_playback_state(previous_state);
             }
         }
-        background_save_state(state.clone(), self.paths.cache_dir.clone());
+        background_save_state(
+            &self.persistence,
+            state.clone(),
+            self.paths.cache_dir.clone(),
+        );
         Ok(())
     }
 
@@ -861,7 +890,11 @@ impl Player {
                 }
                 Err(e) => return Err(handle_source_error(e, player, state)),
             }
-            background_save_state(state.clone(), self.paths.cache_dir.clone());
+            background_save_state(
+                &self.persistence,
+                state.clone(),
+                self.paths.cache_dir.clone(),
+            );
             Ok(())
         } else if state.queue_empty() {
             info!("Cannot skip to the next track, queue is empty");
@@ -896,7 +929,11 @@ impl Player {
                 }
                 Err(e) => return Err(handle_source_error(e, player, state)),
             };
-            background_save_state(state.clone(), self.paths.cache_dir.clone());
+            background_save_state(
+                &self.persistence,
+                state.clone(),
+                self.paths.cache_dir.clone(),
+            );
             Ok(())
         } else if state.queue_empty() {
             info!("Cannot go to the previous track, queue is empty");
@@ -911,7 +948,11 @@ impl Player {
         trace!("Setting loop state to {loop_state:?}");
         let mut state = self.player_state_mut();
         state.set_loop_state(loop_state);
-        background_save_state(state.clone(), self.paths.cache_dir.clone());
+        background_save_state(
+            &self.persistence,
+            state.clone(),
+            self.paths.cache_dir.clone(),
+        );
     }
 
     pub fn cycle_loop_state(&self) {
@@ -919,7 +960,11 @@ impl Player {
         let mut state = self.player_state_mut();
         let new_loop = state.loop_state.cycle();
         state.set_loop_state(new_loop);
-        background_save_state(state.clone(), self.paths.cache_dir.clone());
+        background_save_state(
+            &self.persistence,
+            state.clone(),
+            self.paths.cache_dir.clone(),
+        );
     }
 
     pub fn set_shuffle_state(&self, shuffle_state: ShuffleState) -> Result<(), Error> {
@@ -929,7 +974,11 @@ impl Player {
             drop(state);
             self.stop()?;
         } else {
-            background_save_state(state.clone(), self.paths.cache_dir.clone());
+            background_save_state(
+                &self.persistence,
+                state.clone(),
+                self.paths.cache_dir.clone(),
+            );
         }
         Ok(())
     }
@@ -943,7 +992,11 @@ impl Player {
             drop(state);
             self.stop()?;
         } else {
-            background_save_state(state.clone(), self.paths.cache_dir.clone());
+            background_save_state(
+                &self.persistence,
+                state.clone(),
+                self.paths.cache_dir.clone(),
+            );
         }
         Ok(())
     }
@@ -1032,11 +1085,20 @@ impl Player {
         player.set_volume(volume.get());
         let mut state = self.player_state_mut();
         state.set_player_volume(volume);
-        background_save_state(state.clone(), self.paths.cache_dir.clone());
+        background_save_state(
+            &self.persistence,
+            state.clone(),
+            self.paths.cache_dir.clone(),
+        );
     }
 }
 
-fn playback_loop(player: Arc<rodio::Player>, state: Arc<RwLock<PlayerState>>, cache_dir: PathBuf) {
+fn playback_loop(
+    player: Arc<rodio::Player>,
+    state: Arc<RwLock<PlayerState>>,
+    cache_dir: PathBuf,
+    persistence: Persistence,
+) {
     // The player position is enqueued for persistence periodically, so a crash loses at most
     // this much of the current position. The saver coalesces these with any pending operation
     // saves, so the cost is negligible; paused sessions skip the periodic save entirely.
@@ -1078,7 +1140,7 @@ fn playback_loop(player: Arc<rodio::Player>, state: Arc<RwLock<PlayerState>>, ca
         ticks_since_save += 1;
         if ticks_since_save >= POSITION_SAVE_TICKS && state.is_playing() {
             ticks_since_save = 0;
-            background_save_state(state.clone(), cache_dir.clone());
+            background_save_state(&persistence, state.clone(), cache_dir.clone());
         }
     }
 }

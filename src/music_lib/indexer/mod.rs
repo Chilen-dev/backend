@@ -23,6 +23,7 @@ use crate::{
     InitError,
     event_pipeline::EventPipeline,
     music_lib::{self, MusicLibrary, Track, save_library, sorting::Sorter},
+    persistence::Persistence,
 };
 
 pub use config::*;
@@ -49,6 +50,7 @@ impl Indexer {
         events: EventPipeline,
         sorter: Sorter,
         data_dir: PathBuf,
+        persistence: Persistence,
     ) -> Result<Self, InitError> {
         let (handle, receiver) = mpsc::channel();
 
@@ -57,7 +59,15 @@ impl Indexer {
             thread::Builder::new()
                 .name("indexer_dispatch".to_owned())
                 .spawn(move || {
-                    indexer_dispatch(receiver, config, library, events, sorter, data_dir)
+                    indexer_dispatch(
+                        receiver,
+                        config,
+                        library,
+                        events,
+                        sorter,
+                        data_dir,
+                        persistence,
+                    )
                 })
         } {
             error!("Couldn't start the indexer: {e}");
@@ -84,6 +94,7 @@ fn indexer_dispatch(
     events: EventPipeline,
     sorter: Sorter,
     data_dir: PathBuf,
+    persistence: Persistence,
 ) {
     while let Ok(task) = receiver.recv() {
         while receiver.try_recv().is_ok() {}
@@ -98,7 +109,7 @@ fn indexer_dispatch(
                 ) {
                     Ok(new_lib) => {
                         *library.write().unwrap() = Some(new_lib.clone());
-                        let _ = save_library(new_lib, data_dir.clone());
+                        let _ = save_library(&persistence, new_lib, data_dir.clone());
                     }
                     Err(e) => {
                         error!("Couldn't finish the indexing: {e}");
@@ -150,6 +161,7 @@ pub(crate) fn get_primary_tag(tagged_file: TaggedFile) -> Result<Tag, Error> {
     }
 }
 
+/// Reads the tagged files in parallel, reporting progress as it goes.
 fn index_files(
     files: Vec<PathBuf>,
     config: Arc<music_lib::ConfigCells>,
@@ -226,6 +238,7 @@ fn index_files(
     tracks.into_inner().unwrap()
 }
 
+/// Walks the music directory and turns every readable audio file into a track.
 pub(crate) fn index(config: Arc<music_lib::ConfigCells>, events: EventPipeline) -> Vec<Track> {
     #[cfg(debug_assertions)]
     {

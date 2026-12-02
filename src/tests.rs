@@ -55,6 +55,7 @@ pub(crate) fn test_library() -> &'static Arc<Library> {
             paths.clone(),
             EventPipeline::mock(),
             Sorter::none(),
+            crate::persistence::Persistence::try_new().expect("Couldn't create the test saver"),
         )
         .expect("Couldn't create the test library");
 
@@ -123,12 +124,19 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
             Arc::new(covers),
             EventPipeline::mock(),
             paths,
+            crate::persistence::Persistence::try_new().expect("Couldn't create the test saver"),
             &connection,
         )
         .expect("Couldn't create the test player");
         #[cfg(not(feature = "mpris"))]
-        let player = Player::try_new(playback_config, library, EventPipeline::mock(), paths)
-            .expect("Couldn't create the test player");
+        let player = Player::try_new(
+            playback_config,
+            library,
+            EventPipeline::mock(),
+            paths,
+            crate::persistence::Persistence::try_new().expect("Couldn't create the test saver"),
+        )
+        .expect("Couldn't create the test player");
 
         Arc::new(player)
     })
