@@ -68,7 +68,7 @@ impl PlayerState {
         {
             Self::empty(
                 EventPipeline::mock(),
-                crate::playback::mpris::MprisConnection::new().dispatch,
+                crate::playback::mpris::MprisConnection::default().dispatch,
             )
         }
         #[cfg(not(feature = "mpris"))]

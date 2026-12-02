@@ -1,7 +1,8 @@
+//! Scans the music directory in the background and installs the resulting library.
+
 mod config;
 
 use std::{
-    num::NonZero,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
@@ -15,7 +16,7 @@ use lofty::{
     file::{TaggedFile, TaggedFileExt},
     tag::Tag,
 };
-use log::{error, info, trace, warn};
+use log::{error, info, warn};
 use walkdir::WalkDir;
 
 use crate::{
@@ -30,8 +31,13 @@ enum Task {
     IndexFiles,
 }
 
+/// Requests indexing of the music directory and loads the resulting library in the background.
+///
+/// Requests run one at a time on a dedicated thread. A burst of reindex requests collapses
+/// into a single follow-up run instead of queueing one run per request.
 #[derive(Debug)]
 pub struct Indexer {
+    /// Runtime-configurable properties of the indexer.
     pub config: Arc<music_lib::ConfigCells>,
     handle: mpsc::Sender<Task>,
 }
@@ -61,7 +67,12 @@ impl Indexer {
         Ok(Self { config, handle })
     }
 
-    pub(crate) fn request_reindex(&self) {
+    /// Request the indexer to index the [library source](crate::music_lib::Config::music_dir).
+    ///
+    /// After the indexer thread has finished, the music library will be rebuilt from the saved
+    /// state, and the client will be notified about the change via
+    /// [`Event::LibraryChanged`](crate::Event::LibraryChanged).
+    pub fn request_reindex(&self) {
         let _ = self.handle.send(Task::IndexFiles);
     }
 }
@@ -144,12 +155,16 @@ fn index_files(
     config: Arc<music_lib::ConfigCells>,
     events: EventPipeline,
 ) -> Vec<Track> {
-    let total = files.len();
+    if files.is_empty() {
+        return Vec::new();
+    }
+
     let mut tracks = Mutex::new(Vec::with_capacity(files.len()));
     let next_index = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
     let last_sent = AtomicUsize::new(0);
 
+    let total = files.len();
     let report_every = (total / 100).max(1);
 
     events.emit(crate::Event::LoadProgressChanged(
@@ -157,13 +172,12 @@ fn index_files(
     ));
 
     std::thread::scope(|s| {
-        let mult = config.indexer.indexing_intensity().multiplier();
-        let available_threads = std::thread::available_parallelism().map_or(1, |v| {
-            (NonZero::get(v) as f32 * mult)
-                .max(1.0)
-                .min(files.len() as f32) as u32
-        });
-        trace!("Starting {available_threads} indexing threads");
+        let available_threads = config
+            .indexer
+            .indexing_intensity()
+            .num_cores()
+            .get()
+            .min(files.len());
 
         for _ in 0..available_threads {
             s.spawn(|| {

@@ -1,25 +1,4 @@
 //! Lazy cover caching: extraction is driven by consumer requests, never done ahead of time.
-//!
-//! A fetch through [`CoverAccessor`] resolves immediately when the cover is already cached, and
-//! otherwise enqueues a background extraction and returns `None`. When an extraction lands, a
-//! [`Event::CoverExtracted`] reaches the frontend through the event pipeline.
-//!
-//! # Consumer contract
-//!
-//! The event carries no payload - it's a coarse nudge, and the frontend is the driver of all
-//! re-runs. In exchange for the lazy model, the frontend must:
-//!
-//! - **refetch all pending covers on every [`Event::CoverExtracted`]**, including items whose
-//!   earlier fetch returned `None` - the re-request is what schedules their (re-)extraction.
-//!   Some tasks end without any frontend-visible event at all: playlist passes whose member tracks
-//!   were just seeded, or playlists that currently have nothing to serve (mutable objects
-//!   re-checked on the next refetch of their modified form). Their only re-run path is the next
-//!   refetch, which arrives through the public fetch API with a fresh playlist snapshot.
-//! - never derive cache paths itself - cover files are content-addressed and resolve through
-//!   [`CoverHandle`] only.
-//!
-//! Without the refetch-on-burst behavior, silently-ended tasks stall with no backend-side recovery;
-//! this dependency is load-bearing by design.
 
 mod accessor;
 pub(crate) mod config;
@@ -40,26 +19,12 @@ use log::{error, trace};
 
 pub use config::*;
 
-use crate::InitError;
 use crate::event_pipeline::EventPipeline;
 use crate::music_lib::covers::accessor::CoverAccessor;
 use crate::music_lib::covers::state::CoverState;
 use crate::music_lib::{Library, Playlist, Track, TrackId};
 use crate::utils::init_dir;
-
-/// Event related to cover image extraction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Event {
-    /// A cover image has been extracted.
-    ///
-    /// This variant doesn't hold any data on purpose - it's supposed to be a nudge for the frontend
-    /// to refetch the cover images or whatever it needs to do.
-    CoverExtracted,
-    /// The cover cache has been cleared.
-    ///
-    /// Same as with [`Event::CoverExtracted`], it's just a nudge for the frontend to react to.
-    CoverCachePurged,
-}
+use crate::{Event, InitError};
 
 /// The item for which the cover has to be extracted.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -155,7 +120,7 @@ impl CoverCache {
 
     /// The maximum number of queued extraction tasks.
     ///
-    /// After this threashold is reached, the task queue thread will drop older tasks, prioritizing the
+    /// After this threshold is reached, the task queue thread will drop older tasks, prioritizing the
     /// new ones. Already running tasks are untouched, only the queued ones are affected.
     const QUEUED_TASK_COUNT_CAP: usize = 32;
 
@@ -231,7 +196,7 @@ impl DispatchHandle {
     /// in-flight accounting starves.
     fn task_completed(&self, key: TaskKey, events: EventPipeline) {
         let _ = self.dispatch.send(DispatcherEvent::Finished(key));
-        events.emit(crate::Event::Covers(Event::CoverExtracted));
+        events.emit(Event::CoverExtracted);
     }
 
     /// Marks the task as transiently failed so it can be re-run after a cooldown.
@@ -358,7 +323,7 @@ fn dispatcher_loop(
                     }
                 }
                 trace!("All extraction threads have finished, proceeding with the purge");
-                state.purge_cache();
+                state.purge();
             }
         }
 

@@ -38,6 +38,10 @@ impl Sorter {
         }
     }
 
+    pub fn set_collator(&self, collator: Option<Arc<CollatorBorrowed<'static>>>) {
+        *self.collator.write().unwrap() = collator;
+    }
+
     pub fn collator(&self) -> Option<Arc<CollatorBorrowed<'static>>> {
         self.collator.read().unwrap().clone()
     }

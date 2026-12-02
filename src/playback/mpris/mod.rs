@@ -42,13 +42,13 @@ enum Command {
 }
 
 #[derive(Debug)]
-pub struct MprisConnection {
-    pub(crate) dispatch: MprisDispatch,
+pub(crate) struct MprisConnection {
+    pub dispatch: MprisDispatch,
     receiver: mpsc::Receiver<Command>,
 }
 
-impl MprisConnection {
-    pub fn new() -> Self {
+impl Default for MprisConnection {
+    fn default() -> Self {
         let (dispatch, receiver) = mpsc::channel();
         Self {
             dispatch: MprisDispatch(Arc::new(dispatch)),
@@ -58,7 +58,7 @@ impl MprisConnection {
 }
 
 #[derive(Debug, Clone)]
-pub struct MprisDispatch(Arc<mpsc::Sender<Command>>);
+pub(crate) struct MprisDispatch(Arc<mpsc::Sender<Command>>);
 
 impl MprisDispatch {
     pub fn playback_status_changed(&self) {
@@ -274,7 +274,7 @@ fn mpris_loop(interface: MprisInterface, receiver: mpsc::Receiver<Command>) {
 }
 
 #[derive(Clone, Debug)]
-pub struct MprisInterface {
+pub(crate) struct MprisInterface {
     config: Arc<ConfigCells>,
     player: Arc<Player>,
     cover_cache: Arc<CoverCache>,
@@ -375,17 +375,29 @@ fn sanitize_mpris_strings(s: &[Box<str>]) -> Vec<String> {
 
 impl RootInterface for MprisInterface {
     async fn raise(&self) -> MprisResult<()> {
-        self.events.emit(Event::Raise);
-        Ok(())
+        if self.config.can_raise() {
+            self.events.emit(Event::Raise);
+            Ok(())
+        } else {
+            Err(MprisError::Failed(
+                "Raise is not supported by the player".to_owned(),
+            ))
+        }
     }
 
     async fn quit(&self) -> MprisResult<()> {
-        self.events.emit(Event::Quit);
-        Ok(())
+        if self.config.can_quit() {
+            self.events.emit(Event::Quit);
+            Ok(())
+        } else {
+            Err(MprisError::Failed(
+                "Quit is not supported by the player".to_owned(),
+            ))
+        }
     }
 
     async fn can_quit(&self) -> mpris_server::zbus::fdo::Result<bool> {
-        Ok(true)
+        Ok(self.config.can_quit())
     }
 
     async fn fullscreen(&self) -> mpris_server::zbus::fdo::Result<bool> {
@@ -396,16 +408,20 @@ impl RootInterface for MprisInterface {
     }
 
     async fn can_set_fullscreen(&self) -> mpris_server::zbus::fdo::Result<bool> {
-        Ok(true)
+        Ok(self.config.can_set_fullscreen())
     }
 
     async fn set_fullscreen(&self, fullscreen: bool) -> mpris_server::zbus::Result<()> {
-        self.events.emit(Event::SetFullscreen(fullscreen));
-        Ok(())
+        if self.config.can_set_fullscreen() {
+            self.events.emit(Event::SetFullscreen(fullscreen));
+            Ok(())
+        } else {
+            Err(mpris_server::zbus::Error::Unsupported)
+        }
     }
 
     async fn can_raise(&self) -> mpris_server::zbus::fdo::Result<bool> {
-        Ok(true)
+        Ok(self.config.can_raise())
     }
 
     async fn has_track_list(&self) -> mpris_server::zbus::fdo::Result<bool> {
@@ -534,7 +550,9 @@ impl PlayerInterface for MprisInterface {
             true => ShuffleState::On,
             false => ShuffleState::Off,
         };
-        let _ = self.player.set_shuffle_state(shuffle_state);
+        if let Err(e) = self.player.set_shuffle_state(shuffle_state) {
+            return Err(mpris_server::zbus::Error::Failure(e.to_string()));
+        }
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 mod config;
 #[cfg(feature = "mpris")]
-pub(crate) mod mpris;
+pub mod mpris;
 mod queue;
 pub(crate) mod state;
 #[cfg(test)]
@@ -49,8 +49,8 @@ pub enum Error {
     DirectoryWithNoTracks(PathBuf),
     /// The music library is not initialized.
     ///
-    /// All lookup errors originating from the [`Library`](crate::music_library::Library) are
-    /// assumed to be a result of an uninitialized library.
+    /// All lookup errors originating from the [`Library`] module are assumed to be a result of an
+    /// uninitialized library.
     LibraryNotInitialized,
     EmptyM3UPlaylist,
     UnknownTrackPath(PathBuf),
@@ -514,6 +514,7 @@ impl Player {
         }
     }
 
+    /// The current playback state: playing, paused, or stopped.
     pub fn playback_state(&self) -> PlaybackState {
         self.player_state_ref().playback_state
     }
@@ -526,10 +527,12 @@ impl Player {
             .map(|track| mpris::get_meta(&self.cover_cache, track, state.position))
     }
 
+    /// The current repeat mode.
     pub fn loop_state(&self) -> LoopState {
         self.player_state_ref().loop_state
     }
 
+    /// Whether shuffling is on or off.
     pub fn shuffle_state(&self) -> ShuffleState {
         self.player_state_ref().shuffle_state
     }
@@ -544,22 +547,27 @@ impl Player {
         PlayerVolume::new(self.player_handle().volume())
     }
 
+    /// Whether playback can be started.
     pub fn can_play(&self) -> bool {
         self.player_state_ref().can_play()
     }
 
+    /// Whether playback can be paused.
     pub fn can_pause(&self) -> bool {
         self.player_state_ref().can_pause()
     }
 
+    /// Whether skipping to the next track is possible.
     pub fn can_go_next(&self) -> bool {
         self.player_state_ref().can_go_next()
     }
 
+    /// Whether going to the previous track is possible.
     pub fn can_go_previous(&self) -> bool {
         self.player_state_ref().can_go_previous()
     }
 
+    /// Whether seeking within the current track is possible.
     pub fn can_seek(&self) -> bool {
         self.player_state_ref().can_seek()
     }

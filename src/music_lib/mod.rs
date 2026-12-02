@@ -1,5 +1,6 @@
 mod config;
 pub mod covers;
+pub mod indexer;
 pub mod sorting;
 
 mod state;
@@ -20,8 +21,9 @@ use serde::Serialize;
 use serde_json::Serializer;
 
 use crate::{
-    InitError, ResolvedPaths, event_pipeline::EventPipeline, indexer::Indexer,
-    music_lib::sorting::Sorter,
+    InitError, ResolvedPaths,
+    event_pipeline::EventPipeline,
+    music_lib::{indexer::Indexer, sorting::Sorter},
 };
 
 pub use config::*;

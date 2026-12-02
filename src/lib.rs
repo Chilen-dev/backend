@@ -1,6 +1,5 @@
 mod config;
 pub(crate) mod event_pipeline;
-pub mod indexer;
 pub mod music_lib;
 pub(crate) mod persistence;
 pub mod playback;
@@ -78,9 +77,9 @@ impl std::error::Error for InitError {}
 
 /// Handle to the backend.
 ///
-/// The backend and its modules provide various methods that can be used to read and modify te state
-/// of the backend. The backend sends back [events](Event) with the `handle_event` function provided
-/// in [`Backend::run`].
+/// The backend and its modules provide various methods that can be used to read and modify its
+/// state. The backend sends back [events](Event) with the `handle_event` closure passed to
+/// [`Backend::run`].
 #[derive(Debug)]
 pub struct Backend {
     /// Handle to the music library module.
@@ -97,10 +96,10 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// Launches the backend with the given config and `handle_event` function, and returns a handle to the backend.
+    /// Launches the backend with the given config and `handle_event` closure, and returns a handle to the backend.
     ///
-    /// This function might fail with an [`InitError`] if the config provided is invalid, the
-    /// specified directories are not readable or writable, the audio sink could not be opened, or
+    /// This function might fail with an [`InitError`] if the config provided was invalid, the
+    /// specified directories were not readable or writable, the audio sink could not be opened, or
     /// if an IO error occured while spawning any of the worker threads.
     pub fn run(
         config: Config,
@@ -128,7 +127,7 @@ impl Backend {
 
         #[cfg(feature = "mpris")]
         let (mpris_connection, player) = {
-            let mpris_connection = MprisConnection::new();
+            let mpris_connection = MprisConnection::default();
             let player = Arc::new(Player::try_new(
                 config.playback.clone(),
                 library.clone(),
@@ -165,10 +164,6 @@ impl Backend {
     }
 
     /// Flush all persistent state to disk before the process exits.
-    ///
-    /// Consumes the backend. The threads it spawned are not joined - they exit with the
-    /// process, and anything the saver writes afterwards is a duplicate of (or newer
-    /// than) what is flushed here, so it cannot regress these writes.
     pub fn shutdown(self) -> Result<(), String> {
         info!("Flushing the backend state to disk");
 

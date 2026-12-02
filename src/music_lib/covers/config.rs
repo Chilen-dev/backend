@@ -70,7 +70,7 @@ impl CoverResolution {
 /// must be done with one of the setter methods.
 ///
 /// Note that if you set a property of the cover configuration with a setter method, the changes
-/// won't actually be applied until the [cache is purged](super::request_cache_purge).
+/// won't actually be applied until the [cache is purged](super::CoverCache::request_cache_purge).
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
     pub format: ImageFormat,

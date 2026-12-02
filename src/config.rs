@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use icu::locale::Locale;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -10,15 +9,34 @@ use crate::{
     utils::init_dir,
 };
 
-/// Backend configuration passed to [`Backend::new`](crate::Backend::new).
+pub use icu::locale::Locale;
+
+/// Backend configuration passed to [`Backend::run`](crate::Backend::run).
+///
+/// Parts of the backend config can be modified with appropriate setter methods, while this struct
+/// is *only* used during initialization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
+    /// The cache directory for the backend.
+    ///
+    /// This property can't be modified at runtime. If the directory is not writable the backend
+    /// will throw an error at startup.
     pub cache_dir: PathBuf,
+    /// The data directory for the backend.
+    ///
+    /// This property can't be modified at runtime. If the directory is not writable the backend
+    /// will throw an error at startup.
     pub data_dir: PathBuf,
+    /// The locale user for localized [sorting](crate::music_lib::sorting).
+    ///
+    /// This property can't directly be modified at runtime, however the collator constructed form
+    /// the locale can, which is effectively the same.
     pub locale: Locale,
+    /// The config of the [playback](playback) module.
     pub playback: playback::Config,
+    /// The config of the [library](music_lib) module.
     pub library: music_lib::Config,
-    #[serde(default)]
+    /// The config of the [covers](covers) module.
     pub covers: covers::Config,
 }
 

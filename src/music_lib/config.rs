@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::RwLock};
 use log::error;
 use serde::{Deserialize, Serialize};
 
-use crate::{InitError, indexer, utils::init_dir};
+use crate::{InitError, music_lib::indexer, utils::init_dir};
 
 #[cfg_attr(test, derive(Default))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -102,6 +102,9 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
             mpris: crate::playback::mpris::Config {
                 identity: "Chilen (test)".to_string(),
                 identifier: "chilen_test".to_string(),
+                can_quit: true,
+                can_raise: true,
+                can_set_fullscreen: true,
                 restart_cooldown: Duration::from_secs(5),
             },
         };
@@ -111,7 +114,7 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
         };
 
         #[cfg(feature = "mpris")]
-        let connection = MprisConnection::new();
+        let connection = MprisConnection::default();
 
         #[cfg(feature = "mpris")]
         let player = Player::try_new(
@@ -124,13 +127,8 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
         )
         .expect("Couldn't create the test player");
         #[cfg(not(feature = "mpris"))]
-        let player = Player::try_new(
-            playback_config,
-            library,
-            EventPipeline::mock(),
-            paths,
-        )
-        .expect("Couldn't create the test player");
+        let player = Player::try_new(playback_config, library, EventPipeline::mock(), paths)
+            .expect("Couldn't create the test player");
 
         Arc::new(player)
     })

@@ -31,18 +31,59 @@ use std::{
 
 use log::error;
 
-use crate::music_lib::{self, covers};
+use crate::music_lib;
 
-#[derive(Debug, Clone)]
+/// An event from the backend.
+///
+/// Events usually don't carry any data - they're just a nudge for the client to do a fetch on the
+/// [backend handle](crate::Backend).
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    #[cfg_attr(
+        feature = "mpris",
+        doc = r#"A client has requested the player to bring its user interface to the front using any appropriate mechanism available.
+
+If the [`can_raise`](crate::playback::mpris::ConfigCells::can_raise) property is disabled on the MPRIS config, clients should not receive this event."#
+    )]
+    #[cfg(feature = "mpris")]
     Raise,
+    #[cfg_attr(
+        feature = "mpris",
+        doc = r#"A client has requested the player to stop running.
+        
+If the [`can_quit`](crate::playback::mpris::ConfigCells::can_quit) property is disabled on the MPRIS config, clients should not receive this event."#
+    )]
+    #[cfg(feature = "mpris")]
     Quit,
+    #[cfg_attr(
+        feature = "mpris",
+        doc = r#"A client has requested the player to toggle fullscreen mode.
+        
+If the [`can_set_fullscreen`](crate::playback::mpris::ConfigCells::can_quit) property is disabled on the MPRIS config, clients should not receive this event."#
+    )]
+    #[cfg(feature = "mpris")]
     SetFullscreen(bool),
+    /// The state of the player changed.
+    ///
+    /// To fetch the new state, access the [player](crate::Backend::player) handle on the backend.
     PlayerStateChanged,
+    /// The load progress of the music library has changed.
     LoadProgressChanged(music_lib::Progress),
+    /// The library could not be loaded.
     LibraryLoadFailed(String),
+    /// The music library has changed.
+    ///
+    /// This event can be emitted when the library has been rebuilt after a reindex from the state
+    /// saved on disk, or if a client has requested modifications to be made to the library (eg.
+    /// [`create_playlist`](crate::music_lib::Library::create_playlist) or
+    /// [`toggle_favorite`](crate::music_lib::Library::toggle_favorite)).
+    ///
+    /// To fetch the new library, access the [library](crate::Backend::library) handle on the backend.
     LibraryChanged,
-    Covers(covers::Event),
+    /// A cover image has been extracted.
+    CoverExtracted,
+    /// The cover cache has been cleared.
+    CoverCachePurged,
 }
 
 #[derive(Debug, Clone)]

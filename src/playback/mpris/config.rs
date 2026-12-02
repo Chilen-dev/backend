@@ -2,7 +2,7 @@ use std::{sync::RwLock, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-/// Configuration needed to (re)create the MPRIS server.
+/// Configuration needed to launch the MPRIS server.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
     /// A friendly name to identify the media player to users (eg: “VLC media player”).
@@ -19,12 +19,23 @@ pub struct Config {
     /// the ASCII characters \[A-Z\]\[a-z\]\[0-9\]_-” and “must not begin with a digit”.
     pub identifier: String,
     pub restart_cooldown: Duration,
+    // TODO: Those two are unused
+    /// Whether clients can request the player to [quit](crate::Event::Quit).
+    pub can_quit: bool,
+    /// Whether clients can request the player to [raise](crate::Event::Raise).
+    pub can_raise: bool,
+    /// Whether clients can request the player to [toggle fullscreen mode](crate::Event::SetFullscreen).
+    pub can_set_fullscreen: bool,
 }
 
+/// The runtime-configurable properties of an [`MprisServer`](super::MprisServer).
 #[derive(Debug)]
 pub struct ConfigCells {
     identity: RwLock<String>,
     identifier: RwLock<String>,
+    can_quit: RwLock<bool>,
+    can_raise: RwLock<bool>,
+    can_set_fullscreen: RwLock<bool>,
     restart_cooldown: RwLock<Duration>,
 }
 
@@ -33,6 +44,9 @@ impl From<Config> for ConfigCells {
         Self {
             identity: value.identity.into(),
             identifier: value.identifier.into(),
+            can_quit: value.can_quit.into(),
+            can_raise: value.can_raise.into(),
+            can_set_fullscreen: value.can_set_fullscreen.into(),
             restart_cooldown: value.restart_cooldown.into(),
         }
     }
@@ -53,6 +67,30 @@ impl ConfigCells {
 
     pub fn set_identifier(&self, identifier: String) {
         *self.identifier.write().unwrap() = identifier;
+    }
+
+    pub fn can_quit(&self) -> bool {
+        *self.can_quit.read().unwrap()
+    }
+
+    pub fn set_can_quit(&self, can_quit: bool) {
+        *self.can_quit.write().unwrap() = can_quit;
+    }
+
+    pub fn can_raise(&self) -> bool {
+        *self.can_raise.read().unwrap()
+    }
+
+    pub fn set_can_raise(&self, can_raise: bool) {
+        *self.can_raise.write().unwrap() = can_raise;
+    }
+
+    pub fn can_set_fullscreen(&self) -> bool {
+        *self.can_set_fullscreen.read().unwrap()
+    }
+
+    pub fn set_can_set_fullscreen(&self, can_set_fullscreen: bool) {
+        *self.can_set_fullscreen.write().unwrap() = can_set_fullscreen;
     }
 
     pub fn restart_cooldown(&self) -> Duration {

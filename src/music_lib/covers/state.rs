@@ -13,7 +13,6 @@ use log::{error, info, trace, warn};
 
 use crate::{
     event_pipeline::EventPipeline,
-    indexer::{get_primary_tag, read_track_tag},
     music_lib::{
         Library, Playlist, Track, TrackId,
         covers::{
@@ -22,6 +21,7 @@ use crate::{
             accessor::{CoverKey, DerivedCoverKey},
             encode_cover_to_path, get_cache_dir, needs_resize, pick_front_cover_or_replacement,
         },
+        indexer::{get_primary_tag, read_track_tag},
     },
 };
 
@@ -99,7 +99,7 @@ impl CoverState {
     /// Clears every cached cover file and resets all cover state: the availability/lookup tables, the
     /// playlist mirror, the derived-view choices, and the error/cooldown tables. Notifies the frontend
     /// through [`Event::CoverCachePurged`].
-    pub fn purge_cache(&self) {
+    pub fn purge(&self) {
         *self.track_cover_lookup_table.write().unwrap() = HashMap::new();
         *self.cached_cover_paths.write().unwrap() = HashMap::new();
         *self.playlist_cover_availablility.write().unwrap() = HashSet::new();
@@ -128,8 +128,7 @@ impl CoverState {
             }
         }
 
-        self.events
-            .emit(crate::Event::Covers(Event::CoverCachePurged));
+        self.events.emit(Event::CoverCachePurged);
     }
 
     pub fn task_finished(&self, key: TaskKey) {

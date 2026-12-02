@@ -16,8 +16,7 @@ use serde_json::Deserializer;
 use crate::{
     Event,
     event_pipeline::EventPipeline,
-    indexer,
-    music_lib::{self, Error, library_file, sorting::Sorter},
+    music_lib::{self, Error, indexer, library_file, sorting::Sorter},
 };
 
 pub use library::*;
@@ -68,7 +67,6 @@ pub enum Progress {
     Failed(Error),
 }
 
-// FIX: This function hangs if if the `MusicLibrary` struct changes (and can't be deserialized)
 /// Load the music library from the playlists file.
 pub(crate) fn load(
     config: Arc<music_lib::ConfigCells>,
@@ -149,7 +147,6 @@ pub(crate) fn load(
         MusicLibrary::new(tracks, events.clone(), sorter)
     };
 
-    // TODO: Don't actually send the entire struct
     events.emit(Event::LibraryChanged);
 
     let time_elapsed = time_start.elapsed().unwrap_or(Duration::from_secs(0));
