@@ -2,8 +2,9 @@
 //! snapshots.
 //!
 //! Queued writes go through [`Persistence::queue_save`]: the spawned saver owns its files,
-//! writes to a single file cannot interleave, and each drain keeps only the newest bytes
-//! per path. Synchronous flushes write through [`write_atomic`] directly.
+//! writes to a single file cannot interleave, each drain keeps only the newest bytes per
+//! path, and bytes identical to the last write for a path are skipped entirely (no fsync,
+//! no rename). Synchronous flushes write through [`write_atomic`] directly.
 
 use std::{
     collections::HashMap,
@@ -40,9 +41,10 @@ impl Persistence {
         if let Err(e) = thread::Builder::new()
             .name("persistence".to_string())
             .spawn(move || {
+                let mut last_written: HashMap<PathBuf, Vec<u8>> = HashMap::new();
                 while let Ok(first) = receiver.recv() {
                     for (path, bytes) in drain_latest(first, &receiver) {
-                        if let Err(e) = write_atomic(&path, &bytes) {
+                        if let Err(e) = write_if_changed(&mut last_written, &path, bytes) {
                             error!("Could not save state to {}: {e}", path.display());
                         }
                     }
@@ -128,6 +130,24 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp_path, path)
 }
 
+/// Writes `bytes` to `path` unless they match what this saver last wrote there, in which
+/// case the fsync and rename are skipped and `Ok(false)` is returned.
+///
+/// On a write failure the record is left unchanged, so the next job for the path retries
+/// against the still-unmodified target.
+fn write_if_changed(
+    last_written: &mut HashMap<PathBuf, Vec<u8>>,
+    path: &Path,
+    bytes: Vec<u8>,
+) -> std::io::Result<bool> {
+    if last_written.get(path) == Some(&bytes) {
+        return Ok(false);
+    }
+    write_atomic(path, &bytes)?;
+    last_written.insert(path.to_path_buf(), bytes);
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +217,35 @@ mod tests {
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0].1, b"new".to_vec());
         assert_eq!(drained[1].1, b"other".to_vec());
+    }
+
+    #[test]
+    fn write_if_changed_skips_identical_bytes_but_writes_differences() {
+        let path = scratch_path("dedup");
+        let mut last_written = HashMap::new();
+
+        // First write for this path always lands.
+        assert!(
+            write_if_changed(&mut last_written, &path, b"same".to_vec()).unwrap(),
+            "the first write must happen"
+        );
+
+        // Identical bytes are skipped: tamper with the file first, and the skipped write
+        // leaves the tampered content untouched (an mtime-based check could not prove this).
+        fs::write(&path, b"tampered").unwrap();
+        assert!(
+            !write_if_changed(&mut last_written, &path, b"same".to_vec()).unwrap(),
+            "identical bytes must not be rewritten"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"tampered");
+
+        // Changed bytes write again and repair the file.
+        assert!(
+            write_if_changed(&mut last_written, &path, b"new".to_vec()).unwrap(),
+            "changed bytes must be written"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        fs::remove_file(&path).unwrap();
     }
 }
