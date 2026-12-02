@@ -1156,7 +1156,13 @@ fn playback_loop(
         let mut state = state.write().unwrap();
 
         if !player.is_paused() && !player.empty() {
-            state.increment_player_position(SLEEP_DURATION);
+            // The mixer's own accounting is the source of truth: it agrees with `seek`,
+            // which already resolves positions through `get_pos`, while a wall-clock
+            // counter drifts against it.
+            let position = player.get_pos();
+            if position != state.player_position {
+                state.track_player_position(position);
+            }
         } else if player.empty() && state.is_playing() {
             state.set_player_position(Duration::ZERO);
             let track = match state.next_track() {

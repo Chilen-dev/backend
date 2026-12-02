@@ -349,14 +349,11 @@ impl PlayerState {
         emergency_stop
     }
 
-    pub(crate) fn increment_player_position(&mut self, duration: Duration) {
-        self.player_position += duration;
+    /// Tracks the playing position without seek semantics: state plus a coalescable event,
+    /// and no mpris signal, because a tracked tick is neither a seek nor a metadata change.
+    pub(crate) fn track_player_position(&mut self, position: Duration) {
+        self.player_position = position;
         self.events.emit(Event::PlayerStateChanged);
-        #[cfg(feature = "mpris")]
-        {
-            self.mpris_dispatch.refresh_metadata();
-            self.mpris_dispatch.seeked();
-        }
     }
 
     pub(crate) fn set_player_position(&mut self, player_position: Duration) {
