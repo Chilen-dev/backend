@@ -1,9 +1,9 @@
 //! Runtime-editable cover config properties (the hot config cells).
 //!
-//! `init` seeds the cells once ([`seed`]); individual properties may be edited at runtime
-//! afterwards - each setter validates and publishes atomically, and rejected values keep the
-//! previous one. Unseeded properties resolve to the defaults of [`super::Config`]. Exposed
-//! `pub(crate)` until the backend API surface grows the consumer-facing setters.
+//! [`ConfigCells::new`] seeds the cells once at startup; individual properties may be
+//! edited at runtime afterwards - each setter validates and publishes atomically, and
+//! rejected values keep the previous one. Unseeded properties resolve to the defaults of
+//! [`super::Config`].
 use std::num::NonZero;
 use std::sync::RwLock;
 use std::thread::available_parallelism;
@@ -66,11 +66,8 @@ impl CoverResolution {
 
 /// Initial config set for the cover module.
 ///
-/// This is only passed to the backend at startup, subsequent edits to the runtime configuration
-/// must be done with one of the setter methods.
-///
-/// Note that if you set a property of the cover configuration with a setter method, the changes
-/// won't actually be applied until the [cache is purged](super::CoverCache::request_purge).
+/// This is only passed to the backend at startup; later edits go through the setter methods.
+/// Changed settings apply to subsequent extractions and renders.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Config {
     pub format: ImageFormat,

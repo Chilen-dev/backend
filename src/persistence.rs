@@ -1,9 +1,9 @@
-//! Persistence machinery: atomic file replacement and a single background saver for all state
-//! files.
+//! Persistence machinery: atomic file replacement plus a single background saver for queued
+//! state snapshots.
 //!
-//! Everything that writes state to disk goes through [`queue_save`], so there is exactly one
-//! writer per file and order inversions are impossible: the saver coalesces pending jobs and only
-//! ever materializes the newest bytes it saw for each path.
+//! Queued writes go through [`queue_save`]: one saver thread owns every state file, so
+//! writes cannot interleave, and each drain keeps only the newest bytes per path.
+//! Synchronous flushes write through [`write_atomic`] directly.
 
 use std::{
     collections::HashMap,

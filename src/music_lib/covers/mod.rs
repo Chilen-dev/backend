@@ -115,7 +115,7 @@ fn get_cache_dir(mut dir: PathBuf, segments: &[&str]) -> Result<PathBuf, InitErr
 }
 
 impl CoverCache {
-    /// The time that has to be waited before a transient error is retried.
+    /// How long to wait before retrying a transient error.
     const TRANSIENT_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
 
     /// The maximum number of queued extraction tasks.

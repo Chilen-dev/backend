@@ -1,6 +1,6 @@
 //! Out-of-band pipeline between the backend and the frontend event channel.
 //!
-//! Producers enqueue at constant cost through [`emit`]; a dedicated worker owns the real
+//! Producers enqueue at constant cost through [`EventPipeline::emit`]; a dedicated worker owns the real
 //! frontend channel and forwards with two guarantees over a raw channel:
 //!
 //! - **Keep-latest-per-kind** within one drain pass: high-frequency and snapshot kinds collapse to

@@ -773,10 +773,10 @@ impl Player {
         Ok(())
     }
 
-    /// Set the queue to a list of track.
+    /// Set the queue to a list of tracks.
     ///
     /// Note that if shuffle is enabled, the queue will be shuffled immediately after setting it. For
-    /// that reason, please use the `[play_new_queue]` function for setting the queue and then playing a
+    /// that reason, please use [`Self::play_new_queue`] for setting the queue and then playing a
     /// track at a specific index in that queue.
     pub fn set_queue(&self, queue: impl Into<Queue>) -> Result<(), Error> {
         trace!("Setting a new queue");

@@ -67,7 +67,7 @@ pub enum Progress {
     Failed(Error),
 }
 
-/// Load the music library from the playlists file.
+/// Indexes the music directory and merges the saved library state into the result.
 pub(crate) fn load(
     config: Arc<music_lib::ConfigCells>,
     data_dir: PathBuf,

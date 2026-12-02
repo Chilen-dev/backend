@@ -27,7 +27,7 @@ pub struct Config {
     /// This property can't be modified at runtime. If the directory is not writable the backend
     /// will throw an error at startup.
     pub data_dir: PathBuf,
-    /// The locale user for localized [sorting](crate::music_lib::sorting).
+    /// The locale used for localized [sorting](crate::music_lib::sorting).
     ///
     /// This property can't directly be modified at runtime, however the collator constructed form
     /// the locale can, which is effectively the same.

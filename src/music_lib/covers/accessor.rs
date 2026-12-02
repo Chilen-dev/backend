@@ -1,11 +1,11 @@
-//! [`CoverAccessor`] - the consumer-facing seam for cover lookup and lazy extraction.
+//! Maps a library item to its cover for [`CoverCache::fetch`](super::CoverCache::fetch).
 //!
-//! A fetch returns a [`CoverHandle`] immediately when the cover is already cached; otherwise it
-//! enqueues extraction and returns `None`, and a `CoverExtracted` event lets the frontend
-//! re-request and re-render later. Derived views (albums, artists, genres) don't own covers -
-//! their cover is the most common cover among their members' extracted covers, chosen once on
-//! the first eligible fetch and memoized in [`DERIVED_COVER_CHOICES`]. A fetch that finds no
-//! extracted member seeds a bounded batch of member-track extractions first.
+//! A cached cover comes back immediately as a [`Cover`](super::Cover); otherwise the fetch
+//! returns `None` while extraction is queued, and a `CoverExtracted` event tells the frontend
+//! to re-request. Derived views (albums, artists, genres) use the most common cover among
+//! their extracted members, chosen once on the first eligible fetch and remembered until the
+//! cache is purged. A fetch with no extracted member seeds a bounded batch of member-track
+//! extractions first.
 
 use std::sync::Arc;
 

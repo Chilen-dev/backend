@@ -90,6 +90,9 @@ impl MprisDispatch {
     }
 }
 
+/// Handle to the MPRIS server.
+///
+/// Exposes the server's runtime config.
 #[derive(Debug)]
 pub struct MprisServer {
     pub config: Arc<ConfigCells>,
@@ -348,6 +351,7 @@ impl From<mpris_server::LoopStatus> for LoopState {
     }
 }
 
+/// Maps a playback error onto its D-Bus error equivalent.
 fn get_error(playback_error: Error) -> MprisError {
     match playback_error {
         Error::SeekNotSupported => MprisError::NotSupported(playback_error.to_string()),
@@ -355,6 +359,7 @@ fn get_error(playback_error: Error) -> MprisError {
     }
 }
 
+/// Maps a playback result onto the MPRIS error shape.
 fn get_response(result: Result<(), Error>) -> MprisResult<()> {
     match result {
         Ok(_) => Ok(()),
@@ -367,6 +372,7 @@ fn sanitize_mpris_string(s: &str) -> String {
     s.chars().filter(|&c| c != '\0').collect()
 }
 
+/// Sanitizes each string for D-Bus/MPRIS transport.
 fn sanitize_mpris_strings(s: &[Box<str>]) -> Vec<String> {
     s.iter().map(|s| sanitize_mpris_string(s)).collect()
 }
@@ -630,6 +636,7 @@ fn needs_restart(error: &mpris_server::zbus::Error) -> bool {
     }
 }
 
+/// Creates the server and publishes the current playback state as its initial properties.
 async fn start_server(
     interface: MprisInterface,
 ) -> Result<Server<MprisInterface>, mpris_server::zbus::Error> {
@@ -670,6 +677,7 @@ async fn start_server(
     Ok(server)
 }
 
+/// Builds the MPRIS metadata for a track, including cover art when it is cached.
 pub(crate) fn get_meta(
     cover_cache: &Arc<CoverCache>,
     track: &Track,

@@ -757,7 +757,7 @@ impl CoverState {
         self.track_cover_path(cover_id).is_file() && self.track_thumbnail_path(cover_id).is_file()
     }
 
-    /// Whether both files for `cover_id` are present on disk.
+    /// Whether the playlist's tile files are present on disk.
     fn playlist_cover_cached(&self, name: &str) -> bool {
         self.playlist_cover_path(name).is_file() && self.playlist_thumbnail_path(name).is_file()
     }
