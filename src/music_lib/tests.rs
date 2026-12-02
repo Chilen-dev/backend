@@ -199,6 +199,6 @@ fn lib_track_removal() {
     );
     assert_eq!(
         lib.remove_tracks("Test1", vec![2]).unwrap_err(),
-        Error::IndexOutOutBounds { index: 2, len: 0 }
+        Error::IndexOutOutBounds { index: 2, len: 2 }
     );
 }

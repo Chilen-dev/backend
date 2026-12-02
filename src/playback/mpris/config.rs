@@ -22,7 +22,6 @@ pub struct Config {
     pub identifier: String,
     /// Minimum wait between restart attempts. Values below five seconds are rejected.
     pub restart_cooldown: Duration,
-    // TODO: Those two are unused
     /// Whether clients can request the player to [quit](crate::Event::Quit).
     pub can_quit: bool,
     /// Whether clients can request the player to [raise](crate::Event::Raise).

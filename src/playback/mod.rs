@@ -90,7 +90,7 @@ impl std::fmt::Display for Error {
             Error::CannotGoPrevious => write!(f, "Cannot go to the previous track"),
             Error::SeekNotSupported => write!(f, "Seeking is not supported"),
             Error::InvalidDuration => {
-                write!(f, "The duration has to be greater than {MIN_SEEK_DELTA:?}")
+                write!(f, "The duration has to be at least {MIN_SEEK_DELTA:?}")
             }
         }
     }
@@ -981,7 +981,7 @@ impl Player {
                 SignedDuration::Negative(dur) => dur,
             };
             if dur < MIN_SEEK_DELTA {
-                info!("Refusing to seek by 0s");
+                info!("Refusing to seek by less than {MIN_SEEK_DELTA:?}");
                 return Err(Error::InvalidDuration);
             }
         }

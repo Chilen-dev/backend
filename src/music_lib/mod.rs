@@ -144,8 +144,8 @@ impl Library {
         })
     }
 
-    pub fn request_reindex(&self) {
-        self.indexer.request_reindex();
+    pub fn request_indexing(&self) {
+        self.indexer.request_indexing();
     }
 
     /// Test-only: install a synchronously-loaded library, bypassing the indexer worker so

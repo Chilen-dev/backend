@@ -428,7 +428,7 @@ impl RootInterface for MprisInterface {
     }
 
     async fn identity(&self) -> mpris_server::zbus::fdo::Result<String> {
-        Ok(self.config.identity().clone())
+        Ok(self.config.identity())
     }
 
     async fn desktop_entry(&self) -> mpris_server::zbus::fdo::Result<String> {

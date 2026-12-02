@@ -139,6 +139,7 @@ impl Backend {
             events.clone(),
             sorter.clone(),
         )?);
+        library.request_indexing();
 
         let covers = Arc::new(CoverCache::try_new(
             config.covers,

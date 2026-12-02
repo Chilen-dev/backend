@@ -72,7 +72,7 @@ impl Indexer {
     /// After the indexer thread has finished, the music library will be rebuilt from the saved
     /// state, and the client will be notified about the change via
     /// [`Event::LibraryChanged`](crate::Event::LibraryChanged).
-    pub fn request_reindex(&self) {
+    pub fn request_indexing(&self) {
         let _ = self.handle.send(Task::IndexFiles);
     }
 }

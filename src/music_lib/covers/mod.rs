@@ -157,8 +157,8 @@ impl CoverCache {
     ///
     /// The dispatcher waits for all tasks to finish before proceeding with the purge to avoid all sorts
     /// of race condition issues.
-    pub fn request_cache_purge(&self) {
-        self.dispatch.request_cache_purge();
+    pub fn request_purge(&self) {
+        self.dispatch.request_purge();
     }
 
     /// Fetches a library item's cover, scheduling extraction if it isn't cached yet.
@@ -185,7 +185,7 @@ impl DispatchHandle {
         let _ = self.dispatch.send(DispatcherEvent::Task(task));
     }
 
-    fn request_cache_purge(&self) {
+    fn request_purge(&self) {
         let _ = self.dispatch.send(DispatcherEvent::CachePurgeRequested);
     }
 

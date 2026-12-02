@@ -285,7 +285,7 @@ fn seek_on_sub_threshold_track_skips_next() {
     // Pre-fix, `duration - SEEK_ROUND_THRESHOLD` underflowed and panicked while holding the
     // state write lock, poisoning it for every later backend call.
     player
-        .seek(SignedDuration::Positive(Duration::from_millis(300)))
+        .seek(SignedDuration::Positive(Duration::from_secs(1)))
         .expect("Seeking on a sub-threshold track must not panic");
 
     let state = player.player_state_ref();
