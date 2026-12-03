@@ -6,7 +6,7 @@ use crate::music_lib::{Error, TrackId};
 #[cfg(test)]
 use crate::music_lib::{
     PlaylistId, Track,
-    state::{MusicLibrary, Playlist},
+    state::{LibraryState, Playlist},
 };
 
 #[cfg(test)]
@@ -47,7 +47,7 @@ fn playlist_track_removal() {
 #[test]
 fn playlist_removal() {
     let playlists = unique_playlists(10);
-    let mut lib = MusicLibrary::new_testing(Vec::new());
+    let mut lib = LibraryState::new_testing(Vec::new());
     for p in playlists.iter() {
         lib.create_playlist(&p.name, None).unwrap();
     }
@@ -84,7 +84,7 @@ fn playlist_removal() {
 #[test]
 fn playlist_creation() {
     let tracks = Track::unique_tracks(10);
-    let mut lib = MusicLibrary::new_testing(tracks.clone());
+    let mut lib = LibraryState::new_testing(tracks.clone());
 
     assert!(lib.find_playlist_by_name("Test1").is_none());
     assert_eq!(lib.playlists.len(), 0);
@@ -120,7 +120,7 @@ fn playlist_creation() {
 
 #[test]
 fn playlist_deletion() {
-    let mut lib = MusicLibrary::new_testing(Track::unique_tracks(10));
+    let mut lib = LibraryState::new_testing(Track::unique_tracks(10));
 
     assert!(lib.find_playlist_by_name("Test1").is_none());
     lib.create_playlist("Test1", None).unwrap();
@@ -161,7 +161,7 @@ fn playlist_deletion() {
 #[test]
 fn track_append() {
     let tracks = Track::unique_tracks(10);
-    let mut lib = MusicLibrary::new_testing(tracks.clone());
+    let mut lib = LibraryState::new_testing(tracks.clone());
 
     lib.create_playlist("Test1", None).unwrap();
     lib.add_tracks("Test1", &[tracks[0].track_id()]).unwrap();
@@ -180,7 +180,7 @@ fn track_append() {
 #[test]
 fn lib_track_removal() {
     let tracks = Track::unique_tracks(10);
-    let mut lib = MusicLibrary::new_testing(tracks.clone());
+    let mut lib = LibraryState::new_testing(tracks.clone());
 
     lib.create_playlist(
         "Test1",

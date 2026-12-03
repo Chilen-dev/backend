@@ -96,7 +96,7 @@ impl From<Arc<Genre>> for LibraryItem {
 }
 
 #[derive(Debug, Clone)]
-pub struct MusicLibrary {
+pub(crate) struct LibraryState {
     events: EventPipeline,
     sorter: Sorter,
 
@@ -114,7 +114,7 @@ pub struct MusicLibrary {
     ///
     /// Persisted whenever the library saves, so narrowing a source set never loses favorites;
     /// every `load()` retries them, and items that match again are remapped back into
-    /// [`MusicLibrary::favorites`].
+    /// [`LibraryState::favorites`].
     unavailable_favorites: HashSet<LibraryItemStored>,
     playlists_by_name: HashMap<Box<str>, Arc<Playlist>>,
     playlists_by_id: HashMap<PlaylistId, Arc<Playlist>>,
@@ -123,7 +123,7 @@ pub struct MusicLibrary {
     genres_by_name: HashMap<Box<str>, Arc<Genre>>,
 }
 
-impl MusicLibrary {
+impl LibraryState {
     pub(super) fn new(tracks: Vec<Track>, events: EventPipeline, sorter: Sorter) -> Self {
         events.emit(Event::LoadProgressChanged(Progress::RebuildingLibrary));
 
@@ -366,7 +366,7 @@ impl MusicLibrary {
     }
 
     pub(super) fn load(
-        loaded: MusicLibraryStored,
+        loaded: LibraryStateStored,
         tracks: Vec<Track>,
         events: EventPipeline,
         sorter: Sorter,
@@ -517,11 +517,6 @@ impl MusicLibrary {
 
     pub fn find_playlist_by_name(&self, name: &str) -> Option<&Arc<Playlist>> {
         self.playlists_by_name.get(name)
-    }
-
-    /// Looks up a playlist by its session-scoped [`Playlist::id`].
-    pub fn find_playlist_by_id(&self, id: PlaylistId) -> Option<&Arc<Playlist>> {
-        self.playlists_by_id.get(&id)
     }
 
     /// Finds the index of the playlist with the given name, or fails with
@@ -794,13 +789,13 @@ impl From<LibraryItem> for LibraryItemStored {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct MusicLibraryStored {
+pub(crate) struct LibraryStateStored {
     playlists: Vec<PlaylistStored>,
     favorites: Vec<LibraryItemStored>,
 }
 
-impl From<MusicLibrary> for MusicLibraryStored {
-    fn from(value: MusicLibrary) -> Self {
+impl From<LibraryState> for LibraryStateStored {
+    fn from(value: LibraryState) -> Self {
         Self {
             playlists: value
                 .playlists

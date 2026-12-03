@@ -21,7 +21,7 @@ use walkdir::WalkDir;
 
 use crate::{
     event_pipeline::EventPipeline,
-    music_lib::{self, MusicLibrary, Track, save_library, sorting::Sorter},
+    music_lib::{self, LibraryState, Track, save_library, sorting::Sorter},
     persistence::Persistence,
 };
 
@@ -45,7 +45,7 @@ pub struct Indexer {
 impl Indexer {
     pub(crate) fn try_new(
         config: Arc<music_lib::ConfigCells>,
-        library: Arc<RwLock<Option<MusicLibrary>>>,
+        library: Arc<RwLock<Option<LibraryState>>>,
         events: EventPipeline,
         sorter: Sorter,
         data_dir: PathBuf,
@@ -89,7 +89,7 @@ impl Indexer {
 fn indexer_dispatch(
     receiver: mpsc::Receiver<Task>,
     config: Arc<music_lib::ConfigCells>,
-    library: Arc<RwLock<Option<MusicLibrary>>>,
+    library: Arc<RwLock<Option<LibraryState>>>,
     events: EventPipeline,
     sorter: Sorter,
     data_dir: PathBuf,

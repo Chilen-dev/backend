@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::music_lib::{
     Error,
-    state::{MusicLibrary, Track, TrackId},
+    state::{LibraryState, Track, TrackId},
 };
 
 /// Unique ID for identifying the playlist in the library.
@@ -32,7 +32,7 @@ pub struct Playlist {
 }
 
 impl Playlist {
-    pub(super) fn load(lib: &mut MusicLibrary, loaded: PlaylistStored) -> Self {
+    pub(super) fn load(lib: &mut LibraryState, loaded: PlaylistStored) -> Self {
         let result = lib.find_tracks_by_ids(&loaded.track_ids);
         if !result.unmatched.is_empty() {
             warn!(

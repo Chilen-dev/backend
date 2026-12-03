@@ -13,6 +13,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    time::Duration,
 };
 
 use log::{error, trace};
@@ -78,32 +79,18 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct Library {
-    data: Arc<RwLock<Option<MusicLibrary>>>,
+    data: Arc<RwLock<Option<LibraryState>>>,
     indexer: Indexer,
     config: Arc<ConfigCells>,
     paths: ResolvedPaths,
     persistence: Persistence,
 }
 
-/// A read-locked view of the [`MusicLibrary`], guaranteed to be initialized by [`Library::library_ref`].
-pub(crate) struct MusicLibraryRef<'a>(RwLockReadGuard<'a, Option<MusicLibrary>>);
+/// A read-locked view of the [`LibraryState`], guaranteed to be initialized by [`Library::library_ref`].
+pub(crate) struct LibraryStateRef<'a>(RwLockReadGuard<'a, Option<LibraryState>>);
 
-impl Deref for MusicLibraryRef<'_> {
-    type Target = MusicLibrary;
-
-    fn deref(&self) -> &Self::Target {
-        // Guaranteed to be `Some` by the acquiring function.
-        self.0
-            .as_ref()
-            .expect("music library should be initialized")
-    }
-}
-
-/// A write-locked view of the [`MusicLibrary`], guaranteed to be initialized by [`Library::library_mut`].
-pub(crate) struct MusicLibraryMut<'a>(RwLockWriteGuard<'a, Option<MusicLibrary>>);
-
-impl Deref for MusicLibraryMut<'_> {
-    type Target = MusicLibrary;
+impl Deref for LibraryStateRef<'_> {
+    type Target = LibraryState;
 
     fn deref(&self) -> &Self::Target {
         // Guaranteed to be `Some` by the acquiring function.
@@ -113,7 +100,21 @@ impl Deref for MusicLibraryMut<'_> {
     }
 }
 
-impl DerefMut for MusicLibraryMut<'_> {
+/// A write-locked view of the [`LibraryState`], guaranteed to be initialized by [`Library::library_mut`].
+pub(crate) struct LibraryStateMut<'a>(RwLockWriteGuard<'a, Option<LibraryState>>);
+
+impl Deref for LibraryStateMut<'_> {
+    type Target = LibraryState;
+
+    fn deref(&self) -> &Self::Target {
+        // Guaranteed to be `Some` by the acquiring function.
+        self.0
+            .as_ref()
+            .expect("music library should be initialized")
+    }
+}
+
+impl DerefMut for LibraryStateMut<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // Guaranteed to be `Some` by the acquiring function.
         self.0
@@ -156,27 +157,27 @@ impl Library {
     /// Test-only: install a synchronously-loaded library, bypassing the indexer worker so
     /// tests never race the async load.
     #[cfg(test)]
-    pub(crate) fn install_for_tests(&self, library: MusicLibrary) {
+    pub(crate) fn install_for_tests(&self, library: LibraryState) {
         *self.data.write().unwrap() = Some(library);
     }
 
-    /// Reads the [`MusicLibrary`], acquiring the lock here so call sites cannot forget it.
+    /// Reads the [`LibraryState`], acquiring the lock here so call sites cannot forget it.
     ///
     /// Fails with [`Error::LibraryNotInitialized`] if the library was not initialized yet.
-    pub(crate) fn library_ref(&self) -> Result<MusicLibraryRef<'_>, Error> {
+    pub(crate) fn library_ref(&self) -> Result<LibraryStateRef<'_>, Error> {
         let guard = self.data.read().unwrap();
         if guard.is_some() {
-            Ok(MusicLibraryRef(guard))
+            Ok(LibraryStateRef(guard))
         } else {
             Err(Error::LibraryNotInitialized)
         }
     }
 
     /// The mutable counterpart of [`Library::library_ref`].
-    pub(crate) fn library_mut(&self) -> Result<MusicLibraryMut<'_>, Error> {
+    pub(crate) fn library_mut(&self) -> Result<LibraryStateMut<'_>, Error> {
         let guard = self.data.write().unwrap();
         if guard.is_some() {
-            Ok(MusicLibraryMut(guard))
+            Ok(LibraryStateMut(guard))
         } else {
             Err(Error::LibraryNotInitialized)
         }
@@ -233,6 +234,42 @@ impl Library {
     pub fn find_tracks_by_ids(&self, tracks: &[TrackId]) -> Result<IdMatchingResult, Error> {
         let lib = self.library_ref()?;
         Ok(lib.find_tracks_by_ids(tracks))
+    }
+
+    /// A clone of every indexed track.
+    pub fn tracks(&self) -> Result<Vec<Arc<Track>>, Error> {
+        Ok(self.library_ref()?.tracks.clone())
+    }
+
+    /// A clone of every playlist.
+    pub fn playlists(&self) -> Result<Vec<Arc<Playlist>>, Error> {
+        Ok(self.library_ref()?.playlists.clone())
+    }
+
+    /// A clone of the favorited items. Iteration order is the backing set's, not
+    /// insertion order; sort for display.
+    pub fn favorites(&self) -> Result<Vec<LibraryItem>, Error> {
+        Ok(self.library_ref()?.favorites.iter().cloned().collect())
+    }
+
+    /// A clone of every album.
+    pub fn albums(&self) -> Result<Vec<Arc<Album>>, Error> {
+        Ok(self.library_ref()?.albums.clone())
+    }
+
+    /// A clone of every artist.
+    pub fn artists(&self) -> Result<Vec<Arc<Artist>>, Error> {
+        Ok(self.library_ref()?.artists.clone())
+    }
+
+    /// A clone of every genre.
+    pub fn genres(&self) -> Result<Vec<Arc<Genre>>, Error> {
+        Ok(self.library_ref()?.genres.clone())
+    }
+
+    /// The summed duration of every indexed track.
+    pub fn total_duration(&self) -> Result<Duration, Error> {
+        Ok(self.library_ref()?.total_duration)
     }
 
     // TODO: Reject empty playlists
@@ -596,8 +633,8 @@ pub(crate) fn library_file(mut data_dir: PathBuf) -> PathBuf {
 }
 
 /// Serializes the library state into a save job for either save path.
-fn library_save_job(lib: MusicLibrary, data_dir: PathBuf) -> crate::persistence::SaveJob {
-    let stored = MusicLibraryStored::from(lib);
+fn library_save_job(lib: LibraryState, data_dir: PathBuf) -> crate::persistence::SaveJob {
+    let stored = LibraryStateStored::from(lib);
 
     let mut bytes = Vec::new();
     stored.serialize(&mut Serializer::new(&mut bytes)).unwrap();
@@ -611,7 +648,7 @@ fn library_save_job(lib: MusicLibrary, data_dir: PathBuf) -> crate::persistence:
 /// Queue the library state for the background saver.
 pub(crate) fn save_library(
     persistence: &Persistence,
-    lib: MusicLibrary,
+    lib: LibraryState,
     data_dir: PathBuf,
 ) -> Result<(), Error> {
     trace!("Saving the library state");

@@ -73,7 +73,7 @@ pub(crate) fn load(
     data_dir: PathBuf,
     events: EventPipeline,
     sorter: Sorter,
-) -> Result<MusicLibrary, Error> {
+) -> Result<LibraryState, Error> {
     trace!("Loading the music library");
 
     let time_start = SystemTime::now();
@@ -120,8 +120,8 @@ pub(crate) fn load(
             }
         };
 
-        match MusicLibraryStored::deserialize(&mut Deserializer::from_slice(&data)) {
-            Ok(lib) => MusicLibrary::load(
+        match LibraryStateStored::deserialize(&mut Deserializer::from_slice(&data)) {
+            Ok(lib) => LibraryState::load(
                 lib,
                 tracks.clone().into_iter().collect(),
                 events.clone(),
@@ -139,12 +139,12 @@ pub(crate) fn load(
                     quarantine_path
                 );
                 trace!("Creating a new library");
-                MusicLibrary::new(tracks.into_iter().collect(), events.clone(), sorter)
+                LibraryState::new(tracks.into_iter().collect(), events.clone(), sorter)
             }
         }
     } else {
         trace!("The library file does not exist, creating a new library");
-        MusicLibrary::new(tracks, events.clone(), sorter)
+        LibraryState::new(tracks, events.clone(), sorter)
     };
 
     events.emit(Event::LibraryChanged);

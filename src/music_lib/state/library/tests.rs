@@ -3,9 +3,9 @@ use std::{sync::Arc, time::Duration};
 use crate::{
     event_pipeline::EventPipeline,
     music_lib::{
-        MusicLibrary, TrackId,
+        LibraryState, TrackId,
         sorting::Sorter,
-        state::{LibraryItemStored, MusicLibraryStored, Track},
+        state::{LibraryItemStored, LibraryStateStored, Track},
     },
 };
 
@@ -16,7 +16,7 @@ fn favorites_are_parked_on_narrowing_and_remapped_on_widening() {
     let (kept, dropped) = (tracks[0].clone(), tracks[1].clone());
 
     // Narrowed scope: only `kept` exists as a track. Two of the three favorites park.
-    let narrowed = MusicLibraryStored {
+    let narrowed = LibraryStateStored {
         playlists: Vec::new(),
         favorites: vec![
             LibraryItemStored::Track(TrackId(999_999)),
@@ -24,7 +24,7 @@ fn favorites_are_parked_on_narrowing_and_remapped_on_widening() {
             LibraryItemStored::Track(dropped.track_id()),
         ],
     };
-    let lib = MusicLibrary::load(
+    let lib = LibraryState::load(
         narrowed,
         vec![kept.clone()],
         EventPipeline::mock(),
@@ -34,7 +34,7 @@ fn favorites_are_parked_on_narrowing_and_remapped_on_widening() {
     assert_eq!(lib.unavailable_favorite_count(), 2);
 
     // Widened scope: `dropped` is back in the index, so its parked favorite remaps.
-    let widened = MusicLibraryStored {
+    let widened = LibraryStateStored {
         playlists: Vec::new(),
         favorites: vec![
             LibraryItemStored::Track(TrackId(999_999)),
@@ -42,7 +42,7 @@ fn favorites_are_parked_on_narrowing_and_remapped_on_widening() {
             LibraryItemStored::Track(dropped.track_id()),
         ],
     };
-    let mut lib = MusicLibrary::load(
+    let mut lib = LibraryState::load(
         widened,
         vec![kept, dropped],
         EventPipeline::mock(),
@@ -88,14 +88,14 @@ fn genre_without_album_or_artist_does_not_panic() {
     let mut track = Track::unique_tracks(1).remove(0);
     track.genres = Some(["Rock".to_string().into()].into());
     track.artists = Some(["Someone".to_string().into()].into());
-    let lib = MusicLibrary::new_testing(vec![track]);
+    let lib = LibraryState::new_testing(vec![track]);
     assert_eq!(lib.genres.len(), 1);
     assert!(lib.genres[0].albums.is_empty());
 
     let mut track = Track::unique_tracks(1).remove(0);
     track.genres = Some(["Rock".to_string().into()].into());
     track.album = Some("Album".into());
-    let lib = MusicLibrary::new_testing(vec![track]);
+    let lib = LibraryState::new_testing(vec![track]);
     assert_eq!(lib.genres.len(), 1);
     assert!(lib.genres[0].artists.is_empty());
 }
@@ -103,7 +103,7 @@ fn genre_without_album_or_artist_does_not_panic() {
 #[test]
 fn renaming_a_playlist_to_its_own_name_is_a_no_op() {
     // Regression: rename-to-self hit the "already exists" check and errored.
-    let mut lib = MusicLibrary::new_testing(Track::unique_tracks(1));
+    let mut lib = LibraryState::new_testing(Track::unique_tracks(1));
     lib.create_playlist("Mix", None)
         .expect("Couldn't create the playlist");
 
@@ -121,7 +121,7 @@ fn playlist_duration_follows_add_and_remove() {
     // Regression: `duration` was computed only at creation/load, so mutations left it stale.
     let tracks = Track::unique_tracks(4); // 0s, 1s, 2s, 3s
     let ids: Vec<TrackId> = tracks.iter().map(|t| t.track_id()).collect();
-    let mut lib = MusicLibrary::new_testing(tracks);
+    let mut lib = LibraryState::new_testing(tracks);
 
     lib.create_playlist("Mix", Some(ids[..2].to_vec()))
         .expect("Couldn't create the playlist");
