@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    InitError,
+    Error,
     music_lib::{self, covers},
     playback,
     utils::init_dir,
@@ -48,9 +48,9 @@ pub(crate) struct ResolvedPaths {
 }
 
 impl ResolvedPaths {
-    pub fn try_new(cache_dir: PathBuf, data_dir: PathBuf) -> Result<Self, InitError> {
-        init_dir(&cache_dir, false).map_err(InitError::CacheDirInaccessible)?;
-        init_dir(&data_dir, false).map_err(InitError::DataDirInaccessible)?;
+    pub fn try_new(cache_dir: PathBuf, data_dir: PathBuf) -> Result<Self, Error> {
+        init_dir(&cache_dir, false).map_err(Error::CacheDirInaccessible)?;
+        init_dir(&data_dir, false).map_err(Error::DataDirInaccessible)?;
 
         Ok(Self {
             cache_dir,

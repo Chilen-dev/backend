@@ -18,7 +18,7 @@ use std::{
 
 use log::{error, info};
 
-use crate::InitError;
+use crate::Error;
 
 /// A serialized state snapshot waiting to be written to its file.
 #[derive(Debug)]
@@ -35,7 +35,7 @@ pub struct Persistence {
 
 impl Persistence {
     /// Spawns the saver thread that owns the state files it is given.
-    pub fn try_new() -> Result<Self, InitError> {
+    pub fn try_new() -> Result<Self, Error> {
         let (sender, receiver) = mpsc::channel();
 
         if let Err(e) = thread::Builder::new()
@@ -53,7 +53,7 @@ impl Persistence {
             })
         {
             error!("Couldn't start the persistence saver: {e}");
-            return Err(InitError::PersistenceFailed(e.to_string()));
+            return Err(Error::PersistenceFailed(e.to_string()));
         }
 
         Ok(Self { sender })

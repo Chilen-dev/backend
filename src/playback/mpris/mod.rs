@@ -17,7 +17,7 @@ use log::{error, info, trace};
 use mpris_server::{PlayerInterface, Property, RootInterface, Server, Time};
 
 use crate::{
-    Event, InitError,
+    Event,
     event_pipeline::EventPipeline,
     music_lib::{Lyrics, Track, covers::CoverCache},
     playback::{
@@ -109,7 +109,7 @@ impl MprisServer {
         cover_cache: Arc<CoverCache>,
         events: EventPipeline,
         connection: MprisConnection,
-    ) -> Result<Self, InitError> {
+    ) -> Result<Self, crate::Error> {
         let config: Arc<ConfigCells> = Arc::new(ConfigCells::try_new(config)?);
 
         start_mpris(
@@ -141,7 +141,7 @@ fn start_mpris(
     cover_cache: Arc<CoverCache>,
     events: EventPipeline,
     receiver: mpsc::Receiver<Command>,
-) -> Result<(), InitError> {
+) -> Result<(), crate::Error> {
     let interface = MprisInterface {
         config,
         player,
@@ -155,7 +155,7 @@ fn start_mpris(
             .spawn(move || mpris_loop(interface, receiver))
     } {
         error!("Failed to start the MPRIS server thread: {e}");
-        return Err(InitError::MprisLaunchFailed(e.to_string()));
+        return Err(crate::Error::MprisLaunchFailed(e.to_string()));
     }
     Ok(())
 }

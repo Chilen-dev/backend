@@ -10,7 +10,9 @@ use crate::{
     event_pipeline::EventPipeline,
     music_lib::{self, Library, Track, TrackId},
     persistence::Persistence,
-    playback::{LoopState, PlaybackState, PlayerState, PlayerVolume, QueueSource, ShuffleState},
+    playback::{
+        Error, LoopState, PlaybackState, PlayerState, PlayerVolume, QueueSource, ShuffleState,
+    },
 };
 
 fn state_file(mut cache_dir: PathBuf) -> PathBuf {
@@ -106,14 +108,16 @@ impl PlayerStateStored {
     }
 }
 
-pub(crate) fn save_state(state: PlayerState, cache_dir: PathBuf) -> Result<(), String> {
+pub(crate) fn save_state(state: PlayerState, cache_dir: PathBuf) -> Result<(), Error> {
     let state_stored: PlayerStateStored = state.into();
-    let bytes = state_stored.serialize_to_bytes()?;
+    let bytes = state_stored
+        .serialize_to_bytes()
+        .map_err(Error::StateWriteFailed)?;
 
     // Synchronous so `shutdown` can rely on the save being flushed when this returns.
     crate::persistence::write_atomic(&state_file(cache_dir), &bytes).map_err(|e| {
         error!("Could not save the player state to cache: {e}");
-        e.to_string()
+        Error::StateWriteFailed(e.to_string())
     })
 }
 

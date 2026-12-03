@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::Serializer;
 
 use crate::{
-    InitError, ResolvedPaths,
+    ResolvedPaths,
     event_pipeline::EventPipeline,
     music_lib::{indexer::Indexer, sorting::Sorter},
     persistence::Persistence,
@@ -129,7 +129,7 @@ impl Library {
         events: EventPipeline,
         sorter: Sorter,
         persistence: Persistence,
-    ) -> Result<Self, InitError> {
+    ) -> Result<Self, crate::Error> {
         let data = Arc::new(RwLock::new(None));
         let config = Arc::new(ConfigCells::try_new(config)?);
 

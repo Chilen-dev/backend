@@ -20,7 +20,6 @@ use log::{error, info, warn};
 use walkdir::WalkDir;
 
 use crate::{
-    InitError,
     event_pipeline::EventPipeline,
     music_lib::{self, MusicLibrary, Track, save_library, sorting::Sorter},
     persistence::Persistence,
@@ -51,7 +50,7 @@ impl Indexer {
         sorter: Sorter,
         data_dir: PathBuf,
         persistence: Persistence,
-    ) -> Result<Self, InitError> {
+    ) -> Result<Self, crate::Error> {
         let (handle, receiver) = mpsc::channel();
 
         if let Err(e) = {
@@ -71,7 +70,7 @@ impl Indexer {
                 })
         } {
             error!("Couldn't start the indexer: {e}");
-            return Err(InitError::IndexerFailed(e.to_string()));
+            return Err(crate::Error::IndexerFailed(e.to_string()));
         }
 
         Ok(Self { config, handle })

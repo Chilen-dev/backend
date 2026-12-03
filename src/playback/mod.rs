@@ -23,7 +23,7 @@ use walkdir::WalkDir;
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::MprisConnection;
 use crate::{
-    Event, InitError, ResolvedPaths,
+    Event, ResolvedPaths,
     event_pipeline::EventPipeline,
     music_lib::{Library, Track, tracks_from_m3u8},
     persistence::Persistence,
@@ -41,32 +41,37 @@ const MIN_SEEK_DELTA: Duration = Duration::from_secs(1);
 /// Why a playback operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Error {
+    // Queue navigation
     NoTrackAtIndex(usize),
-    SourceError(String),
+    QueueEmpty,
+    CannotGoNext,
+    CannotGoPrevious,
+    // Transport controls
     PlayerPlaying,
     PlayerPaused,
     PlayerStopped,
-    QueueEmpty,
+    SeekNotSupported,
+    InvalidDuration,
+    // Paths and sources handed to playback
     PathInaccessible(PathBuf),
     DirectoryWithNoTracks(PathBuf),
+    EmptyM3UPlaylist,
+    UnknownTrackPath(PathBuf),
+    // Library lookups
     /// The music library is not initialized.
     ///
     /// All lookup errors originating from the [`Library`] module are assumed to be a result of an
     /// uninitialized library.
     LibraryNotInitialized,
-    EmptyM3UPlaylist,
-    UnknownTrackPath(PathBuf),
-    CannotGoNext,
-    CannotGoPrevious,
-    SeekNotSupported,
-    InvalidDuration,
+    // Persistence
+    /// Writing the player state to disk failed; the payload carries the cause.
+    StateWriteFailed(String),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::NoTrackAtIndex(i) => write!(f, "There is no track at index {i}"),
-            Error::SourceError(e) => write!(f, "Could not open the audio source: {e}"),
             Error::PlayerPlaying => write!(f, "The player is already playing"),
             Error::PlayerPaused => write!(f, "The player is already paused"),
             Error::PlayerStopped => write!(f, "The player is already stopped"),
@@ -94,6 +99,7 @@ impl std::fmt::Display for Error {
             Error::InvalidDuration => {
                 write!(f, "The duration has to be at least {MIN_SEEK_DELTA:?}")
             }
+            Error::StateWriteFailed(e) => write!(f, "Could not save the player state: {e}"),
         }
     }
 }
@@ -280,7 +286,7 @@ impl Player {
     ///
     /// The background saver's queue may not be drained before process exit, so
     /// `Backend::shutdown` writes the current state directly through [`save_state`].
-    pub(crate) fn save_state_now(&self) -> Result<(), String> {
+    pub(crate) fn save_state_now(&self) -> Result<(), Error> {
         let state = self.player_state_ref().clone();
         save_state(state, self.paths.cache_dir.clone())
     }
@@ -331,7 +337,7 @@ impl Player {
         paths: ResolvedPaths,
         persistence: Persistence,
         #[cfg(feature = "mpris")] mpris_connection: &MprisConnection,
-    ) -> Result<Self, InitError> {
+    ) -> Result<Self, crate::Error> {
         trace!("Initializing the playback module");
 
         #[cfg(feature = "mpris")]
@@ -379,7 +385,7 @@ impl Player {
             Ok(sink) => sink,
             Err(e) => {
                 error!("Could not open the default sink: {e}");
-                return Err(InitError::SinkOpenFailed(e.to_string()));
+                return Err(crate::Error::SinkOpenFailed(e.to_string()));
             }
         };
         let player = rodio::Player::connect_new(handle.mixer());
@@ -408,7 +414,7 @@ impl Player {
             Ok(handle) => Mutex::new(Some(handle)),
             Err(e) => {
                 error!("Could not start the playback loop: {e}");
-                return Err(InitError::PlaybackLoopFailed(e.to_string()));
+                return Err(crate::Error::PlaybackLoopFailed(e.to_string()));
             }
         };
 
@@ -1264,6 +1270,18 @@ fn load_current(
 ) {
 }
 
+/// Opens the current track's file and prepares its decoder.
+///
+/// Only compiled into the playback loop's load path: opening may block on slow storage, so
+/// it must never run on a caller thread.
+#[cfg(not(test))]
+fn open_track_source(
+    track: &Track,
+) -> Result<rodio::Decoder<std::io::BufReader<std::fs::File>>, String> {
+    let file = std::fs::File::open(&track.path).map_err(|e| e.to_string())?;
+    rodio::Decoder::try_from(file).map_err(|e| e.to_string())
+}
+
 /// Opens the current track and puts it in the sink. Must run on the playback loop
 /// thread: opening may block on storage. Callers leave the state transport as they want
 /// it; this only brings the sink in line with it.
@@ -1281,7 +1299,7 @@ fn load_current(
             None => return,
         }
     };
-    let source = match track.open_source() {
+    let source = match open_track_source(&track) {
         Ok(source) => source,
         Err(e) => {
             error!("Could not open audio source: {e}");

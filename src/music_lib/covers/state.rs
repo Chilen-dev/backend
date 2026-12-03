@@ -16,8 +16,8 @@ use crate::{
     music_lib::{
         Library, Playlist, Track, TrackId,
         covers::{
-            Config, ConfigCells, Cover, CoverCache, CoverId, DispatchHandle, Event, InitError,
-            Task, TaskKey,
+            Config, ConfigCells, Cover, CoverCache, CoverId, DispatchHandle, Error, Event, Task,
+            TaskKey,
             accessor::{CoverKey, DerivedCoverKey},
             encode_cover_to_path, get_cache_dir, needs_resize, pick_front_cover_or_replacement,
         },
@@ -68,7 +68,7 @@ impl CoverState {
         cache_dir: PathBuf,
         library: Arc<Library>,
         events: EventPipeline,
-    ) -> Result<Self, InitError> {
+    ) -> Result<Self, Error> {
         let track_cover_cache_dir =
             get_cache_dir(cache_dir.clone(), &["covers", "tracks", "hires"])?;
         let track_thumbnail_cache_dir =

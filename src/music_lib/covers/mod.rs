@@ -24,7 +24,7 @@ use crate::music_lib::covers::accessor::CoverAccessor;
 use crate::music_lib::covers::state::CoverState;
 use crate::music_lib::{Library, Playlist, Track, TrackId};
 use crate::utils::init_dir;
-use crate::{Event, InitError};
+use crate::{Error, Event};
 
 /// The item for which the cover has to be extracted.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -106,11 +106,11 @@ impl std::fmt::Debug for CoverCache {
 }
 
 /// Resolves and creates a cover cache dir below the configured cache dir.
-fn get_cache_dir(mut dir: PathBuf, segments: &[&str]) -> Result<PathBuf, InitError> {
+fn get_cache_dir(mut dir: PathBuf, segments: &[&str]) -> Result<PathBuf, Error> {
     for segment in segments {
         dir.push(segment);
     }
-    init_dir(&dir, false).map_err(InitError::CacheDirInaccessible)?;
+    init_dir(&dir, false).map_err(Error::CacheDirInaccessible)?;
     Ok(dir)
 }
 
@@ -129,7 +129,7 @@ impl CoverCache {
         cache_dir: PathBuf,
         library: Arc<Library>,
         events: EventPipeline,
-    ) -> Result<Self, InitError> {
+    ) -> Result<Self, Error> {
         let state = Arc::new(CoverState::try_new(config, cache_dir, library, events)?);
         let (sender, receiver) = mpsc::channel();
         let handle = DispatchHandle::new(sender);
@@ -144,7 +144,7 @@ impl CoverCache {
                 })
         } {
             error!("Couldn't spawn the dispatch thread: {e}");
-            return Err(InitError::CoverLoopFailed(e.to_string()));
+            return Err(Error::CoverLoopFailed(e.to_string()));
         }
 
         Ok(Self {

@@ -1,7 +1,5 @@
 use std::{
-    fs::File,
     hash::{Hash, Hasher},
-    io::BufReader,
     ops::Deref,
     path::PathBuf,
     sync::Arc,
@@ -14,7 +12,6 @@ use lofty::{
 };
 pub use lrc_rs::Error as LyricsError;
 pub use lrc_rs::{LRCTool, LineTag, LyricsAccess, SyncedLyrics};
-use rodio::Decoder;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -274,24 +271,6 @@ impl Track {
         let hash = hasher.finish();
         mpris_server::TrackId::try_from(format!("/org/mpris/MediaPlayer2/TrackList/queue/{hash}"))
             .unwrap()
-    }
-
-    pub fn open_file(&self) -> std::io::Result<File> {
-        match File::open(&self.path) {
-            Ok(file) => Ok(file),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub fn open_source(&self) -> Result<Decoder<BufReader<File>>, String> {
-        let file = match self.open_file() {
-            Ok(file) => file,
-            Err(e) => return Err(e.to_string()),
-        };
-        match Decoder::try_from(file) {
-            Ok(source) => Ok(source),
-            Err(e) => Err(e.to_string()),
-        }
     }
 
     /// Returns a [Vec] of unique [Track] structs for testing.

@@ -2,7 +2,7 @@ use std::{sync::RwLock, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-use crate::InitError;
+use crate::Error;
 
 /// Configuration needed to launch the MPRIS server.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -42,10 +42,10 @@ pub struct ConfigCells {
 }
 
 /// Rejects identifiers that do not form a valid MPRIS bus name.
-pub(crate) fn validate_identifier(identifier: &str) -> Result<(), InitError> {
+pub(crate) fn validate_identifier(identifier: &str) -> Result<(), Error> {
     let bus_name = format!("org.mpris.MediaPlayer2.{identifier}");
     if mpris_server::zbus::names::OwnedWellKnownName::try_from(bus_name).is_err() {
-        return Err(InitError::InvalidMprisIdentifier(identifier.to_string()));
+        return Err(Error::InvalidMprisIdentifier(identifier.to_string()));
     }
     Ok(())
 }
@@ -53,17 +53,17 @@ pub(crate) fn validate_identifier(identifier: &str) -> Result<(), InitError> {
 /// Minimum accepted wait between restart attempts.
 const MIN_RESTART_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// Rejects restart cooldowns below the five-second minimum.
-fn validate_restart_cooldown(cooldown: Duration) -> Result<(), InitError> {
+/// Rejects restart cooldowns below [`MIN_RESTART_COOLDOWN`].
+fn validate_restart_cooldown(cooldown: Duration) -> Result<(), Error> {
     if cooldown < MIN_RESTART_COOLDOWN {
-        return Err(InitError::MprisRestartCooldownTooShort);
+        return Err(Error::MprisRestartCooldownTooShort(MIN_RESTART_COOLDOWN));
     }
     Ok(())
 }
 
 impl ConfigCells {
     /// Builds the cells from a config, rejecting values the server cannot run with.
-    pub(crate) fn try_new(config: Config) -> Result<Self, InitError> {
+    pub(crate) fn try_new(config: Config) -> Result<Self, Error> {
         validate_identifier(&config.identifier)?;
         validate_restart_cooldown(config.restart_cooldown)?;
         Ok(Self {
@@ -89,7 +89,7 @@ impl ConfigCells {
     }
 
     /// Sets the bus name suffix, rejecting values that would form an invalid bus name.
-    pub fn set_identifier(&self, identifier: String) -> Result<(), InitError> {
+    pub fn set_identifier(&self, identifier: String) -> Result<(), Error> {
         validate_identifier(&identifier)?;
         *self.identifier.write().unwrap() = identifier;
         Ok(())
@@ -124,7 +124,7 @@ impl ConfigCells {
     }
 
     /// Sets the restart cooldown; values below five seconds are rejected.
-    pub fn set_restart_cooldown(&self, restart_cooldown: Duration) -> Result<(), InitError> {
+    pub fn set_restart_cooldown(&self, restart_cooldown: Duration) -> Result<(), Error> {
         validate_restart_cooldown(restart_cooldown)?;
         *self.restart_cooldown.write().unwrap() = restart_cooldown;
         Ok(())

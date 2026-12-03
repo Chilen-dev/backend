@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::RwLock};
 use log::error;
 use serde::{Deserialize, Serialize};
 
-use crate::{InitError, music_lib::indexer, utils::init_dir};
+use crate::{Error, music_lib::indexer, utils::init_dir};
 
 #[cfg_attr(test, derive(Default))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,26 +40,26 @@ pub struct ConfigCells {
 }
 
 /// Rejects empty separator strings, which would split on every character.
-fn validate_separators(separators: &ValueSeparators) -> Result<(), InitError> {
+fn validate_separators(separators: &ValueSeparators) -> Result<(), Error> {
     if separators
         .artist
         .iter()
         .chain(separators.genre.iter())
         .any(|s| s.is_empty())
     {
-        return Err(InitError::EmptyValueSeparator);
+        return Err(Error::EmptyValueSeparator);
     }
     Ok(())
 }
 
 impl ConfigCells {
-    pub(crate) fn try_new(config: Config) -> Result<Self, InitError> {
+    pub(crate) fn try_new(config: Config) -> Result<Self, Error> {
         validate_separators(&config.value_separators)?;
 
         if let Err(e) = init_dir(&config.music_dir, true) {
             let msg = format!("Failed to initialize the music library directory: {e}");
             error!("{msg}");
-            return Err(InitError::LibrarySourceUnreadable(msg));
+            return Err(Error::LibrarySourceUnreadable(msg));
         }
 
         Ok(Self {
@@ -74,7 +74,7 @@ impl ConfigCells {
     }
 
     /// Sets the value separators, rejecting empty strings.
-    pub fn set_value_separators(&self, separators: ValueSeparators) -> Result<(), InitError> {
+    pub fn set_value_separators(&self, separators: ValueSeparators) -> Result<(), Error> {
         validate_separators(&separators)?;
         *self.value_separators.write().unwrap() = separators;
         Ok(())
@@ -84,11 +84,11 @@ impl ConfigCells {
         self.music_dir.read().unwrap().clone()
     }
 
-    pub fn set_music_dir(&self, dir: PathBuf) -> Result<(), InitError> {
+    pub fn set_music_dir(&self, dir: PathBuf) -> Result<(), Error> {
         if let Err(e) = init_dir(&dir, true) {
             let msg = format!("Failed to initialize the music library directory: {e}");
             error!("{msg}");
-            return Err(InitError::LibrarySourceUnreadable(msg));
+            return Err(Error::LibrarySourceUnreadable(msg));
         }
 
         *self.music_dir.write().unwrap() = dir;

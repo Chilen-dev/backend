@@ -8,6 +8,8 @@ mod tests;
 pub(crate) mod utils;
 
 use std::sync::Arc;
+#[cfg(feature = "mpris")]
+use std::time::Duration;
 
 use log::{error, info};
 
@@ -22,9 +24,9 @@ use crate::{
 pub use config::*;
 pub use event_pipeline::Event;
 
-/// Why backend startup failed.
+/// Why a backend lifecycle operation failed: startup, or the final state flush at shutdown.
 #[derive(Debug)]
-pub enum InitError {
+pub enum Error {
     /// The data directory could not be opened.
     DataDirInaccessible(String),
     /// The cache directory could not be opened.
@@ -52,55 +54,56 @@ pub enum InitError {
     /// The MPRIS identifier does not form a valid bus name.
     #[cfg(feature = "mpris")]
     InvalidMprisIdentifier(String),
-    /// The MPRIS restart cooldown is below the minimum.
+    /// The MPRIS restart cooldown is below the minimum; the payload carries that minimum.
     #[cfg(feature = "mpris")]
-    MprisRestartCooldownTooShort,
+    MprisRestartCooldownTooShort(Duration),
+    /// One or more state flushes failed at shutdown. Each entry is a complete message;
+    /// display joins them with `; `.
+    FlushFailed(Vec<String>),
 }
 
-impl std::fmt::Display for InitError {
+impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            InitError::DataDirInaccessible(e) => {
+            Error::DataDirInaccessible(e) => {
                 write!(f, "The data directory is inaccessible: {e}")
             }
-            InitError::CacheDirInaccessible(e) => {
+            Error::CacheDirInaccessible(e) => {
                 write!(f, "The cache directory is inaccessible: {e}")
             }
-            InitError::CoverLoopFailed(e) => {
+            Error::CoverLoopFailed(e) => {
                 write!(f, "Could not start the cover dispatcher: {e}")
             }
-            InitError::SinkOpenFailed(e) => write!(f, "Could not open the audio sink: {e}"),
-            InitError::PlaybackLoopFailed(e) => {
+            Error::SinkOpenFailed(e) => write!(f, "Could not open the audio sink: {e}"),
+            Error::PlaybackLoopFailed(e) => {
                 write!(f, "Could not start the playback loop: {e}")
             }
-            InitError::LibrarySourceUnreadable(e) => {
+            Error::LibrarySourceUnreadable(e) => {
                 write!(f, "The music library directory is unreadable: {e}")
             }
-            InitError::IndexerFailed(e) => write!(f, "Could not start the indexer: {e}"),
-            InitError::PersistenceFailed(e) => {
+            Error::IndexerFailed(e) => write!(f, "Could not start the indexer: {e}"),
+            Error::PersistenceFailed(e) => {
                 write!(f, "Could not start the state saver: {e}")
             }
-            InitError::EmptyValueSeparator => {
+            Error::EmptyValueSeparator => {
                 write!(f, "Value separators must not be empty")
             }
             #[cfg(feature = "mpris")]
-            InitError::MprisLaunchFailed(e) => write!(f, "Could not start the MPRIS server: {e}"),
+            Error::MprisLaunchFailed(e) => write!(f, "Could not start the MPRIS server: {e}"),
             #[cfg(feature = "mpris")]
-            InitError::InvalidMprisIdentifier(s) => {
+            Error::InvalidMprisIdentifier(s) => {
                 write!(f, "The MPRIS identifier {s:?} is not a valid bus name")
             }
             #[cfg(feature = "mpris")]
-            InitError::MprisRestartCooldownTooShort => {
-                write!(
-                    f,
-                    "The MPRIS restart cooldown must be at least five seconds"
-                )
+            Error::MprisRestartCooldownTooShort(minimum) => {
+                write!(f, "The MPRIS restart cooldown must be at least {minimum:?}")
             }
+            Error::FlushFailed(failures) => write!(f, "{}", failures.join("; ")),
         }
     }
 }
 
-impl std::error::Error for InitError {}
+impl std::error::Error for Error {}
 
 /// Handle to the backend.
 ///
@@ -125,13 +128,13 @@ pub struct Backend {
 impl Backend {
     /// Launches the backend with the given config and `handle_event` closure, and returns a handle to the backend.
     ///
-    /// This function might fail with an [`InitError`] if the config provided was invalid, the
+    /// This function might fail with an [`Error`] if the config provided was invalid, the
     /// specified directories were not readable or writable, the audio sink could not be opened, or
     /// if an IO error occured while spawning any of the worker threads.
     pub fn run(
         config: Config,
         handle_event: impl Fn(Event) + Send + 'static,
-    ) -> Result<Self, InitError> {
+    ) -> Result<Self, Error> {
         let paths = ResolvedPaths::try_new(config.cache_dir.clone(), config.data_dir.clone())?;
 
         let events = EventPipeline::new(handle_event);
@@ -196,26 +199,26 @@ impl Backend {
     }
 
     /// Flush all persistent state to disk before the process exits.
-    pub fn shutdown(self) -> Result<(), String> {
+    pub fn shutdown(self) -> Result<(), Error> {
         info!("Flushing the backend state to disk");
 
         // Stop the loop before flushing so no writer can come after the flush.
         self.player.stop_loop();
 
-        let mut errors: Vec<String> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
         if let Err(e) = self.player.save_state_now() {
             error!("Could not flush the player state: {e}");
-            errors.push(format!("player state: {e}"));
+            failures.push(e.to_string());
         }
         if let Err(e) = self.library.save_now() {
             error!("Could not flush the library state: {e}");
-            errors.push(format!("library: {e}"));
+            failures.push(e.to_string());
         }
 
-        if errors.is_empty() {
+        if failures.is_empty() {
             Ok(())
         } else {
-            Err(errors.join("; "))
+            Err(Error::FlushFailed(failures))
         }
     }
 }
