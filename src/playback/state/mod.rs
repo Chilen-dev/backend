@@ -121,13 +121,6 @@ impl PlayerState {
         self.playback_state == PlaybackState::Playing
     }
 
-    pub fn can_toggle_playing(&self) -> bool {
-        match self.playback_state {
-            PlaybackState::Playing => self.can_pause(),
-            PlaybackState::Paused | PlaybackState::Stopped => self.can_play(),
-        }
-    }
-
     pub fn can_go_next(&self) -> bool {
         match self.loop_state {
             LoopState::Off => !self.tracks.is_empty() && self.position < self.tracks.len() - 1,

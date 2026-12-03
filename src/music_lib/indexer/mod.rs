@@ -161,6 +161,11 @@ pub(crate) fn get_primary_tag(tagged_file: TaggedFile) -> Result<Tag, Error> {
 }
 
 /// Reads the tagged files in parallel, reporting progress as it goes.
+/// Indexes every candidate file in parallel and returns the tracks found.
+///
+/// An empty input is a valid empty index, not an error: an empty library is a valid state.
+/// (Opening an empty directory as a URI is a deliberate user action and reports
+/// `DirectoryWithNoTracks` from `open_uri` instead.)
 fn index_files(
     files: Vec<PathBuf>,
     config: Arc<music_lib::ConfigCells>,

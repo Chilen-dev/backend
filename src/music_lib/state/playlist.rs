@@ -52,6 +52,20 @@ impl Playlist {
         }
     }
 
+    /// Track ids stored in this playlist that no longer resolve in the current library.
+    ///
+    /// They persist across saves and are retried on every load, remapping back into
+    /// [`Playlist::tracks`] automatically once their sources return; until then they are
+    /// kept as a group after the resolved tracks.
+    pub fn unavailable_tracks(&self) -> &[TrackId] {
+        &self.unmatched
+    }
+
+    /// Recomputes the summed duration after the track list changes.
+    pub(crate) fn recompute_duration(&mut self) {
+        self.duration = self.tracks.iter().map(|t| t.duration).sum();
+    }
+
     pub(crate) fn remove_tracks(&mut self, mut ids: Vec<usize>) -> Result<(), Error> {
         ids.sort_unstable();
         ids.dedup();
@@ -77,6 +91,7 @@ impl Playlist {
         });
 
         self.tracks = tracks.into_boxed_slice();
+        self.recompute_duration();
 
         Ok(())
     }

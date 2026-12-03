@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::{
     event_pipeline::EventPipeline,
@@ -98,4 +98,40 @@ fn genre_without_album_or_artist_does_not_panic() {
     let lib = MusicLibrary::new_testing(vec![track]);
     assert_eq!(lib.genres.len(), 1);
     assert!(lib.genres[0].artists.is_empty());
+}
+
+#[test]
+fn renaming_a_playlist_to_its_own_name_is_a_no_op() {
+    // Regression: rename-to-self hit the "already exists" check and errored.
+    let mut lib = MusicLibrary::new_testing(Track::unique_tracks(1));
+    lib.create_playlist("Mix", None)
+        .expect("Couldn't create the playlist");
+
+    lib.rename_playlist("Mix", "Mix")
+        .expect("Renaming to the same name must succeed");
+    lib.rename_playlist("Mix", " Mix ")
+        .expect("Renaming to the same trimmed name must succeed");
+
+    assert_eq!(lib.playlists.len(), 1);
+    assert_eq!(lib.playlists[0].name.as_ref(), "Mix");
+}
+
+#[test]
+fn playlist_duration_follows_add_and_remove() {
+    // Regression: `duration` was computed only at creation/load, so mutations left it stale.
+    let tracks = Track::unique_tracks(4); // 0s, 1s, 2s, 3s
+    let ids: Vec<TrackId> = tracks.iter().map(|t| t.track_id()).collect();
+    let mut lib = MusicLibrary::new_testing(tracks);
+
+    lib.create_playlist("Mix", Some(ids[..2].to_vec()))
+        .expect("Couldn't create the playlist");
+    assert_eq!(lib.playlists[0].duration, Duration::from_secs(1)); // 0s + 1s
+
+    lib.add_tracks("Mix", &ids[2..3])
+        .expect("Couldn't add tracks");
+    assert_eq!(lib.playlists[0].duration, Duration::from_secs(3)); // + 2s
+
+    lib.remove_tracks("Mix", vec![1])
+        .expect("Couldn't remove tracks");
+    assert_eq!(lib.playlists[0].duration, Duration::from_secs(2)); // 0s + 2s
 }

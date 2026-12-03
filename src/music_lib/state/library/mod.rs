@@ -639,6 +639,10 @@ impl MusicLibrary {
         let source = source.trim();
         let target = target.trim();
         trace!("Renaming playlist \"{source}\" to \"{target}\"");
+        if source == target {
+            trace!("Source and target are the same; nothing to rename");
+            return Ok(());
+        }
         self.check_name(target)?;
 
         let src_playlist_index = self.playlist_index(source)?;
@@ -666,6 +670,7 @@ impl MusicLibrary {
         let mut tracks = std::mem::take(&mut playlist.tracks).into_vec();
         tracks.append(&mut result.matched);
         playlist.tracks = tracks.into_boxed_slice();
+        playlist.recompute_duration();
 
         self.replace_playlist(playlist_index, playlist);
 
@@ -693,7 +698,9 @@ impl MusicLibrary {
     // TEST: Check if importing M3U8 files works correctly
     pub fn import_m3u8_playlist(&mut self, path: &Path, name: Option<String>) -> Result<(), Error> {
         trace!("Importing a playlist from an M3U8 file at {path:?}");
-        let track_paths = tracks_from_m3u8(path)?;
+        let track_paths = tracks_from_m3u8(path)?.ok_or_else(|| {
+            Error::PlaylistParseFailed(format!("{path:?} is not an M3U8 media playlist"))
+        })?;
         let result = self
             .find_tracks_by_paths(&track_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
         let matched = result.matched.into_iter().map(|t| t.track_id()).collect();
@@ -748,6 +755,20 @@ impl MusicLibrary {
             self.events.emit(Event::LibraryChanged);
         }
         purged
+    }
+
+    /// Drops every unavailable track id from the named playlist, returning how many were
+    /// dropped. Fails if the playlist does not exist.
+    pub fn purge_unavailable_tracks(&mut self, name: &str) -> Result<usize, Error> {
+        let name = name.trim();
+        let playlist_index = self.playlist_index(name)?;
+        let mut playlist = self.playlists[playlist_index].as_ref().clone();
+        let purged = std::mem::take(&mut playlist.unmatched).len();
+        if purged > 0 {
+            self.replace_playlist(playlist_index, playlist);
+            self.events.emit(Event::LibraryChanged);
+        }
+        Ok(purged)
     }
 }
 

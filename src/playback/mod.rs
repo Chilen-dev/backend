@@ -56,6 +56,8 @@ pub enum Error {
     PathInaccessible(PathBuf),
     DirectoryWithNoTracks(PathBuf),
     EmptyM3UPlaylist,
+    /// The playlist file could not be read or parsed.
+    PlaylistLoadFailed(String),
     UnknownTrackPath(PathBuf),
     // Library lookups
     /// The music library is not initialized.
@@ -64,7 +66,7 @@ pub enum Error {
     /// uninitialized library.
     LibraryNotInitialized,
     // Persistence
-    /// Writing the player state to disk failed; the payload carries the cause.
+    /// Writing the player state to disk failed.
     StateWriteFailed(String),
 }
 
@@ -90,6 +92,7 @@ impl std::fmt::Display for Error {
                 f,
                 "The playlist did not contain any tracks registered in the music library"
             ),
+            Error::PlaylistLoadFailed(e) => write!(f, "Could not load the playlist: {e}"),
             Error::UnknownTrackPath(path) => {
                 write!(f, "No track found for path {path:?} in the library")
             }
@@ -583,11 +586,6 @@ impl Player {
         self.player_state_ref().is_paused()
     }
 
-    /// Whether toggling playback would start it (i.e. it isn't playing now).
-    pub fn can_toggle_playing(&self) -> bool {
-        self.player_state_ref().can_toggle_playing()
-    }
-
     // TEST: Add tests for this
     /// Opens a URI that can either be a track, a directory with tracks, or an M3U8 playlist file.
     pub fn open_uri(&self, uri: &Path) -> Result<(), Error> {
@@ -655,30 +653,39 @@ impl Player {
             trace!(
                 "The provided URI {uri:?} is a file, so we're either opening an audio file or a playlist"
             );
-            if let Ok(paths) = tracks_from_m3u8(uri) {
-                trace!("Loaded M3U8 playlist {uri:?}");
-                let result = self
-                    .library
-                    .tracks_from_paths(&paths.iter().map(|p| p.as_path()).collect::<Vec<_>>());
-                return match result {
-                    Ok(result) => {
-                        if result.matched.is_empty() {
-                            self.set_queue(Queue::Custom {
-                                label: uri.to_string_lossy().to_string(),
-                                tracks: result.matched,
-                            })
-                        } else {
-                            error!("The playlist {uri:?} has no tracks");
-                            Err(Error::EmptyM3UPlaylist)
+            match tracks_from_m3u8(uri) {
+                Ok(Some(paths)) => {
+                    trace!("Loaded M3U8 playlist {uri:?}");
+                    let result = self
+                        .library
+                        .tracks_from_paths(&paths.iter().map(|p| p.as_path()).collect::<Vec<_>>());
+                    return match result {
+                        Ok(result) => {
+                            if !result.matched.is_empty() {
+                                self.set_queue(Queue::Custom {
+                                    label: uri.to_string_lossy().to_string(),
+                                    tracks: result.matched,
+                                })
+                            } else {
+                                error!("The playlist {uri:?} has no tracks");
+                                Err(Error::EmptyM3UPlaylist)
+                            }
                         }
-                    }
-                    Err(e) => {
-                        error!("Could not lookup tracks by paths: {e}");
-                        Err(Error::LibraryNotInitialized)
-                    }
-                };
-            } else {
-                trace!("The file does not appear to be an M3U8 playlist");
+                        Err(e) => {
+                            error!("Could not lookup tracks by paths: {e}");
+                            Err(Error::LibraryNotInitialized)
+                        }
+                    };
+                }
+                Ok(None) => trace!("The file does not appear to be an M3U8 playlist"),
+                Err(crate::music_lib::Error::PlaylistParseFailed(e)) => {
+                    let err = Error::PlaylistLoadFailed(e);
+                    error!("Couldn't load the playlist {uri:?}: {err}");
+                    return Err(err);
+                }
+                Err(e) => {
+                    warn!("Couldn't read {uri:?} to classify it: {e}; trying it as a track");
+                }
             }
             let label = uri.to_string_lossy().to_string();
 

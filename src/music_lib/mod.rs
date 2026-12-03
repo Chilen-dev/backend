@@ -365,6 +365,36 @@ impl Library {
         self.save()
     }
 
+    /// Drops every unavailable track id from the named playlist, returning how many were
+    /// dropped.
+    pub fn purge_unavailable_tracks(&self, name: &str) -> Result<usize, Error> {
+        let purged = {
+            let mut lib = self.library_mut()?;
+            lib.purge_unavailable_tracks(name)?
+        };
+        if purged > 0 {
+            self.save()?;
+        }
+        Ok(purged)
+    }
+
+    /// How many favorited items are unavailable in the current source scope.
+    pub fn unavailable_favorite_count(&self) -> Result<usize, Error> {
+        Ok(self.library_ref()?.unavailable_favorite_count())
+    }
+
+    /// Drops every unavailable favorited item, returning how many were dropped.
+    pub fn purge_unavailable_favorites(&self) -> Result<usize, Error> {
+        let purged = {
+            let mut lib = self.library_mut()?;
+            lib.purge_unavailable_favorites()
+        };
+        if purged > 0 {
+            self.save()?;
+        }
+        Ok(purged)
+    }
+
     /// Adds a new favorite item to the library.
     ///
     /// Fails if the library is not initialized.
@@ -519,7 +549,12 @@ impl AsGenre for &Genre {
 }
 
 // TEST: Check if import works correctly
-pub(crate) fn tracks_from_m3u8(path: &Path) -> Result<Vec<PathBuf>, Error> {
+/// Loads an M3U8 playlist, returning `Ok(None)` for files that are not media playlists.
+///
+/// The `#EXTM3U` sniff keeps a genuinely broken playlist (a real parse failure)
+/// distinguishable from an arbitrary non-playlist file, which callers fall back to their
+/// single-track path for.
+pub(crate) fn tracks_from_m3u8(path: &Path) -> Result<Option<Vec<PathBuf>>, Error> {
     trace!("Loading an M3U8 playlist from {path:?}");
     let data = match read(path) {
         Ok(data) => data,
@@ -530,6 +565,9 @@ pub(crate) fn tracks_from_m3u8(path: &Path) -> Result<Vec<PathBuf>, Error> {
         }
     };
     let content = String::from_utf8_lossy(&data);
+    if !content.trim_start().starts_with("#EXTM3U") {
+        return Ok(None);
+    }
     match m3u8_rs::parser::parse_media_playlist(&content) {
         Ok((_, pl)) => {
             let base_path = path.parent().unwrap_or(Path::new("./"));
@@ -542,7 +580,7 @@ pub(crate) fn tracks_from_m3u8(path: &Path) -> Result<Vec<PathBuf>, Error> {
                     path
                 })
                 .collect();
-            Ok(track_paths)
+            Ok(Some(track_paths))
         }
         Err(e) => {
             let e = Error::PlaylistParseFailed(e.to_string());
