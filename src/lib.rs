@@ -1,4 +1,4 @@
-mod config;
+pub mod config;
 pub(crate) mod event_pipeline;
 pub mod music_lib;
 pub(crate) mod persistence;
@@ -157,6 +157,7 @@ impl Backend {
             config.cache_dir,
             library.clone(),
             events.clone(),
+            persistence.clone(),
         )?);
 
         #[cfg(feature = "mpris")]
@@ -198,12 +199,15 @@ impl Backend {
         })
     }
 
-    /// Flush all persistent state to disk before the process exits.
+    /// Flush all persistent state to disk and evict stale cover files before the process exits.
     pub fn shutdown(self) -> Result<(), Error> {
         info!("Flushing the backend state to disk");
 
         // Stop the loop before flushing so no writer can come after the flush.
         self.player.stop_loop();
+        // Stop the cover dispatcher before sweeping: quiesced, nothing races the sweep
+        // or the recency table it rewrites, and this session's accesses are recorded.
+        self.covers.shutdown();
 
         let mut failures: Vec<String> = Vec::new();
         if let Err(e) = self.player.save_state_now() {

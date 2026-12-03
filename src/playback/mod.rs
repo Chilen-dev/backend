@@ -1,4 +1,4 @@
-mod config;
+pub mod config;
 #[cfg(feature = "mpris")]
 pub mod mpris;
 mod queue;
@@ -28,7 +28,7 @@ use crate::{
     music_lib::{Library, Track, tracks_from_m3u8},
     persistence::Persistence,
     playback::state::persistence::{
-        RestoreError, background_save_state, restore_state_from_cache, save_state,
+        RestoreError, background_save_state, restore_state_from_cache, save_state, state_file,
     },
 };
 
@@ -245,6 +245,7 @@ pub struct Player {
     state: Arc<RwLock<PlayerState>>,
     config: ConfigCells,
     paths: ResolvedPaths,
+    persistence: Persistence,
     dispatch: mpsc::Sender<Command>,
     loop_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -291,7 +292,12 @@ impl Player {
     /// `Backend::shutdown` writes the current state directly through [`save_state`].
     pub(crate) fn save_state_now(&self) -> Result<(), Error> {
         let state = self.player_state_ref().clone();
-        save_state(state, self.paths.cache_dir.clone())
+        let cache_dir = self.paths.cache_dir.clone();
+        save_state(state, cache_dir.clone())?;
+        // This write bypassed the saver, so drop its memory of the path: the unchanged-skip
+        // would otherwise keep comparing against bytes that are no longer on disk.
+        self.persistence.forget(state_file(cache_dir));
+        Ok(())
     }
 
     /// Signals the playback loop to exit and waits for it to finish the current command.
@@ -427,6 +433,7 @@ impl Player {
             state,
             config: ConfigCells::new(config),
             paths,
+            persistence,
             dispatch,
             loop_handle,
         })

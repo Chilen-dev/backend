@@ -1,21 +1,22 @@
 //! Lazy cover caching: extraction is driven by consumer requests, never done ahead of time.
 
 mod accessor;
-pub(crate) mod config;
+pub mod config;
 mod state;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Debug;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use image::DynamicImage;
 use lofty::picture::{Picture, PictureType};
 use log::{error, trace};
+use serde::{Deserialize, Serialize};
 
 pub use config::*;
 
@@ -23,6 +24,7 @@ use crate::event_pipeline::EventPipeline;
 use crate::music_lib::covers::accessor::CoverAccessor;
 use crate::music_lib::covers::state::CoverState;
 use crate::music_lib::{Library, Playlist, Track, TrackId};
+use crate::persistence::Persistence;
 use crate::utils::init_dir;
 use crate::{Error, Event};
 
@@ -71,7 +73,15 @@ enum DispatcherEvent {
     /// The task resulted in a permanent error and should not be retried until the cache has been
     /// purged.
     PermanentError(TaskKey),
+    /// A cover was served; the dispatcher records the access day of its pair's cache
+    /// stem in the persisted recency table.
+    CoverAccessed {
+        stem: CacheStem,
+        day: u32,
+    },
     CachePurgeRequested,
+    /// Stop the dispatcher: join in-flight extractions, flush the recency table, exit.
+    Shutdown,
 }
 
 /// Used to track running tasks by the manager thread.
@@ -91,11 +101,40 @@ impl Cover {
     pub fn new(cover: PathBuf, thumbnail: PathBuf) -> Self {
         Self { cover, thumbnail }
     }
+
+    /// The shared stem of this cover's two cache filenames (`<stem>-<res>.<ext>`), parsed
+    /// from the cover file's name so it cannot disagree with what is on disk.
+    fn cache_stem(&self) -> Option<CacheStem> {
+        let name = self.cover.file_name()?.to_str()?;
+        let (stem, _) = name.rsplit_once('-')?;
+        CacheStem::parse(stem)
+    }
+}
+
+/// The shared filename stem of a cover's cache pair: one value covers both files, and the
+/// recency table keys on it.
+///
+/// Deliberately distinct from [`CoverId`], which is a *track* cover's image hash: a
+/// playlist cover's stem is its name hash instead, and a stem is always read back from
+/// the cache filename rather than recomputed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+struct CacheStem(u64);
+
+impl CacheStem {
+    /// Parses a `<digits>` filename stem; anything else is not ours.
+    fn parse(stem: &str) -> Option<Self> {
+        if stem.is_empty() || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        stem.parse().ok().map(Self)
+    }
 }
 
 pub struct CoverCache {
     state: Arc<CoverState>,
     dispatch: DispatchHandle,
+    /// Taken and joined by [`CoverCache::shutdown`] so the sweep runs quiesced.
+    dispatcher: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 // Identity-only: the cache owns a dispatch thread and shared state tables.
@@ -124,32 +163,41 @@ impl CoverCache {
     /// new ones. Already running tasks are untouched, only the queued ones are affected.
     const QUEUED_TASK_COUNT_CAP: usize = 32;
 
+    /// How often the recency table is flushed to disk, measured between access events.
+    const RECENCY_WRITE_INTERVAL: Duration = Duration::from_secs(30);
+
     pub(crate) fn try_new(
         config: Config,
         cache_dir: PathBuf,
         library: Arc<Library>,
         events: EventPipeline,
+        persistence: Persistence,
     ) -> Result<Self, Error> {
         let state = Arc::new(CoverState::try_new(config, cache_dir, library, events)?);
         let (sender, receiver) = mpsc::channel();
         let handle = DispatchHandle::new(sender);
         let weak_sender = Arc::downgrade(&handle.dispatch);
 
-        if let Err(e) = {
+        let dispatcher = {
             let state = state.clone();
             thread::Builder::new()
                 .name("cover_extractor".to_string())
                 .spawn(move || {
-                    dispatcher_loop(state, weak_sender, receiver);
+                    dispatcher_loop(state, weak_sender, receiver, persistence);
                 })
-        } {
-            error!("Couldn't spawn the dispatch thread: {e}");
-            return Err(Error::CoverLoopFailed(e.to_string()));
-        }
+        };
+        let dispatcher = match dispatcher {
+            Ok(thread_handle) => Mutex::new(Some(thread_handle)),
+            Err(e) => {
+                error!("Couldn't spawn the dispatch thread: {e}");
+                return Err(Error::CoverLoopFailed(e.to_string()));
+            }
+        };
 
         Ok(Self {
             state: state.clone(),
             dispatch: handle,
+            dispatcher,
         })
     }
 
@@ -157,15 +205,41 @@ impl CoverCache {
     ///
     /// The dispatcher waits for all tasks to finish before proceeding with the purge to avoid all sorts
     /// of race condition issues.
+    ///
+    /// Purging is never automatic: the backend does not purge on cover-settings changes
+    /// either, since settings can change while it is not running. The frontend decides
+    /// when to purge.
     pub fn request_purge(&self) {
         self.dispatch.request_purge();
+    }
+
+    /// Stops the cover dispatcher and evicts stale cover files; called by
+    /// [`crate::Backend::shutdown`].
+    ///
+    /// Stopping first joins in-flight extractions and flushes the recency table, so the
+    /// sweep runs quiesced with this session's accesses already recorded.
+    pub(crate) fn shutdown(&self) {
+        self.dispatch.request_shutdown();
+        if let Some(handle) = self.dispatcher.lock().unwrap().take()
+            && let Err(e) = handle.join()
+        {
+            error!("The cover dispatcher panicked during shutdown: {e:?}");
+        }
+        self.state.sweep_stale_covers();
     }
 
     /// Fetches a library item's cover, scheduling extraction if it isn't cached yet.
     #[allow(private_bounds)]
     pub fn fetch(&self, accessor: impl CoverAccessor) -> Option<Cover> {
         let key = accessor.fetch_cover(&self.state, self.dispatch.clone());
-        key.and_then(|k| self.state.fetch_cover(self.dispatch.clone(), k))
+        let cover = key.and_then(|k| self.state.fetch_cover(self.dispatch.clone(), k));
+        if let Some(cover) = &cover
+            && let Some(stem) = cover.cache_stem()
+        {
+            // A message keeps this path lock-free: the dispatcher owns the recency table.
+            self.dispatch.cover_accessed(stem, access_day());
+        }
+        cover
     }
 }
 
@@ -187,6 +261,18 @@ impl DispatchHandle {
 
     fn request_purge(&self) {
         let _ = self.dispatch.send(DispatcherEvent::CachePurgeRequested);
+    }
+
+    /// Asks the dispatcher to stop; joined via [`CoverCache::shutdown`].
+    fn request_shutdown(&self) {
+        let _ = self.dispatch.send(DispatcherEvent::Shutdown);
+    }
+
+    /// Records that a cover was served.
+    fn cover_accessed(&self, stem: CacheStem, day: u32) {
+        let _ = self
+            .dispatch
+            .send(DispatcherEvent::CoverAccessed { stem, day });
     }
 
     /// Performs common actions after a cover image has been cached.
@@ -251,13 +337,81 @@ impl DispatchHandle {
     }
 }
 
+/// The access day recorded in the recency table: whole days since the Unix epoch, so the
+/// table stores which day a cover was served, never the instant.
+fn access_day() -> u32 {
+    let seconds = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    (seconds / 86_400) as u32
+}
+
+/// Records a cover's access day, keeping the newest mark; returns whether the table
+/// changed. A same-day repeat access is a no-op, so the persisted bytes stay stable
+/// between day rolls.
+fn mark_access(recency: &mut BTreeMap<CacheStem, u32>, stem: CacheStem, day: u32) -> bool {
+    match recency.get(&stem) {
+        Some(&existing) if existing >= day => false,
+        _ => {
+            recency.insert(stem, day);
+            true
+        }
+    }
+}
+
+/// Loads the persisted recency table; a missing, corrupt, or old path-keyed file starts it empty.
+fn load_recency(path: &Path) -> BTreeMap<CacheStem, u32> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(recency) => recency,
+            Err(e) => {
+                log::warn!(
+                    "The cover recency table at {} is corrupt, starting empty: {e}",
+                    path.display()
+                );
+                BTreeMap::new()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => {
+            log::warn!(
+                "Couldn't read the cover recency table at {}: {e}",
+                path.display()
+            );
+            BTreeMap::new()
+        }
+    }
+}
+
+/// Queues the recency table for the saver; the saver's unchanged-write gate skips
+/// redundant flushes, and a serialization failure is logged.
+fn queue_recency_save(persistence: &Persistence, path: &Path, recency: &BTreeMap<CacheStem, u32>) {
+    let bytes = match serde_json::to_vec(recency) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            error!("Couldn't serialize the cover recency table: {e}");
+            return;
+        }
+    };
+    persistence.queue_save(crate::persistence::SaveJob {
+        path: path.to_path_buf(),
+        bytes,
+    });
+}
+
 fn dispatcher_loop(
     state: Arc<CoverState>,
     handle: Weak<mpsc::Sender<DispatcherEvent>>,
     receiver: Receiver<DispatcherEvent>,
+    persistence: Persistence,
 ) {
     let mut queued_tasks: VecDeque<Task> = VecDeque::new();
     let mut running_tasks: HashMap<TaskKey, JoinHandle<()>> = HashMap::new();
+    let mut recency = load_recency(&state.recency_path);
+    let mut recency_dirty = false;
+    let mut last_recency_write = Instant::now();
+    let mut shutdown_requested = false;
 
     while let Ok(event) = receiver.recv() {
         match event {
@@ -304,6 +458,27 @@ fn dispatcher_loop(
                 running_tasks.remove(&key);
                 state.permanent_error(key);
             }
+            DispatcherEvent::CoverAccessed { stem, day } => {
+                if mark_access(&mut recency, stem, day) {
+                    recency_dirty = true;
+                }
+                if recency_dirty
+                    && last_recency_write.elapsed() >= CoverCache::RECENCY_WRITE_INTERVAL
+                {
+                    queue_recency_save(&persistence, &state.recency_path, &recency);
+                    recency_dirty = false;
+                    last_recency_write = Instant::now();
+                }
+            }
+            DispatcherEvent::Shutdown => {
+                for (_, handle) in running_tasks.drain() {
+                    let _ = handle.join();
+                }
+                if recency_dirty {
+                    queue_recency_save(&persistence, &state.recency_path, &recency);
+                }
+                break;
+            }
             DispatcherEvent::CachePurgeRequested => {
                 trace!("Cache purge requested, waiting for all extraction threads to finish...");
                 for (_, handle) in running_tasks.drain() {
@@ -315,6 +490,8 @@ fn dispatcher_loop(
                     match event {
                         DispatcherEvent::Task(task) => queued_tasks.push_back(task),
                         DispatcherEvent::CachePurgeRequested => {}
+                        DispatcherEvent::CoverAccessed { .. } => {}
+                        DispatcherEvent::Shutdown => shutdown_requested = true,
                         DispatcherEvent::Finished(key)
                         | DispatcherEvent::TransientError { key, .. }
                         | DispatcherEvent::PermanentError(key) => {
@@ -324,6 +501,12 @@ fn dispatcher_loop(
                 }
                 trace!("All extraction threads have finished, proceeding with the purge");
                 state.purge();
+                recency.clear();
+                queue_recency_save(&persistence, &state.recency_path, &recency);
+                recency_dirty = false;
+                if shutdown_requested {
+                    break;
+                }
             }
         }
 
@@ -452,5 +635,34 @@ fn encode_cover_to_path(
             let _ = std::fs::remove_file(&temporary);
             Err(image::ImageError::IoError(e))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recency_marks_are_day_granular_and_monotonic() {
+        let stem = CacheStem(7);
+        let mut recency = BTreeMap::new();
+
+        assert!(mark_access(&mut recency, stem, 100));
+        assert!(
+            !mark_access(&mut recency, stem, 100),
+            "a same-day repeat access must not dirty the table"
+        );
+        assert!(
+            !mark_access(&mut recency, stem, 99),
+            "an older day must not regress a newer mark"
+        );
+        assert!(mark_access(&mut recency, stem, 101));
+        assert_eq!(recency[&stem], 101);
+
+        // The persisted shape round-trips: cache stem -> day, nothing else. This also
+        // proves the newtype survives serde's string-keyed map encoding.
+        let bytes = serde_json::to_vec(&recency).unwrap();
+        let parsed: BTreeMap<CacheStem, u32> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed, recency);
     }
 }

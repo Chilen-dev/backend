@@ -1,6 +1,6 @@
 //! Scans the music directory in the background and installs the resulting library.
 
-mod config;
+pub mod config;
 
 use std::{
     path::{Path, PathBuf},

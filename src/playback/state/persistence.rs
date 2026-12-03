@@ -15,7 +15,7 @@ use crate::{
     },
 };
 
-fn state_file(mut cache_dir: PathBuf) -> PathBuf {
+pub(crate) fn state_file(mut cache_dir: PathBuf) -> PathBuf {
     cache_dir.push("player_state");
     cache_dir
 }

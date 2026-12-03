@@ -1,4 +1,4 @@
-mod config;
+pub mod config;
 pub mod covers;
 pub mod indexer;
 pub mod sorting;

@@ -27,10 +27,16 @@ pub struct SaveJob {
     pub bytes: Vec<u8>,
 }
 
+/// A message to the background saver: queue a write, or forget what was last written.
+enum PersistenceMessage {
+    Save(SaveJob),
+    Forget(PathBuf),
+}
+
 /// Queued access to the background state saver.
 #[derive(Debug, Clone)]
 pub struct Persistence {
-    sender: mpsc::Sender<SaveJob>,
+    sender: mpsc::Sender<PersistenceMessage>,
 }
 
 impl Persistence {
@@ -42,8 +48,15 @@ impl Persistence {
             .name("persistence".to_string())
             .spawn(move || {
                 let mut last_written: HashMap<PathBuf, Vec<u8>> = HashMap::new();
-                while let Ok(first) = receiver.recv() {
-                    for (path, bytes) in drain_latest(first, &receiver) {
+                while let Ok(message) = receiver.recv() {
+                    let first = match message {
+                        PersistenceMessage::Save(job) => job,
+                        PersistenceMessage::Forget(path) => {
+                            last_written.remove(&path);
+                            continue;
+                        }
+                    };
+                    for (path, bytes) in drain_latest(first, &receiver, &mut last_written) {
                         if let Err(e) = write_if_changed(&mut last_written, &path, bytes) {
                             error!("Could not save state to {}: {e}", path.display());
                         }
@@ -61,24 +74,46 @@ impl Persistence {
 
     /// Queues a serialized state snapshot for the saver thread.
     pub fn queue_save(&self, job: SaveJob) {
-        if self.sender.send(job).is_err() {
+        if self.sender.send(PersistenceMessage::Save(job)).is_err() {
+            error!("The persistence thread is gone, the state will not be saved");
+        }
+    }
+
+    /// Drops the saver's memory of the last bytes written to `path`, so the next queued
+    /// write for that path lands unconditionally. Needed after a file is written or
+    /// removed outside the saver: its unchanged-skip would otherwise keep comparing
+    /// against bytes that are no longer what is on disk.
+    pub fn forget(&self, path: PathBuf) {
+        if self.sender.send(PersistenceMessage::Forget(path)).is_err() {
             error!("The persistence thread is gone, the state will not be saved");
         }
     }
 }
 
-/// Takes `first` plus any immediately available jobs and returns the latest bytes per path,
-/// preserving the order in which the paths were first seen.
-fn drain_latest(first: SaveJob, receiver: &mpsc::Receiver<SaveJob>) -> Vec<(PathBuf, Vec<u8>)> {
+/// Takes `first` plus any immediately available messages: `Save` jobs keep only the
+/// newest bytes per path (preserving first-seen order), while `Forget`s drop entries from
+/// `last_written` as they are encountered, so a queued write after a forget always lands.
+fn drain_latest(
+    first: SaveJob,
+    receiver: &mpsc::Receiver<PersistenceMessage>,
+    last_written: &mut HashMap<PathBuf, Vec<u8>>,
+) -> Vec<(PathBuf, Vec<u8>)> {
     let mut order: Vec<PathBuf> = vec![first.path.clone()];
     let mut latest: HashMap<PathBuf, Vec<u8>> = HashMap::new();
     latest.insert(first.path, first.bytes);
 
-    while let Ok(SaveJob { path, bytes }) = receiver.try_recv() {
-        if !latest.contains_key(&path) {
-            order.push(path.clone());
+    while let Ok(message) = receiver.try_recv() {
+        match message {
+            PersistenceMessage::Save(job) => {
+                if !latest.contains_key(&job.path) {
+                    order.push(job.path.clone());
+                }
+                latest.insert(job.path, job.bytes);
+            }
+            PersistenceMessage::Forget(path) => {
+                last_written.remove(&path);
+            }
         }
-        latest.insert(path, bytes);
     }
 
     order
@@ -193,30 +228,39 @@ mod tests {
     }
 
     #[test]
-    fn drain_keeps_only_the_latest_bytes_per_path() {
-        let (sender, receiver) = mpsc::channel::<SaveJob>();
+    fn drain_keeps_only_the_latest_bytes_per_path_and_applies_forgets() {
+        let (sender, receiver) = mpsc::channel::<PersistenceMessage>();
         let first = SaveJob {
             path: scratch_path("a"),
             bytes: b"old".to_vec(),
         };
         sender
-            .send(SaveJob {
+            .send(PersistenceMessage::Save(SaveJob {
                 path: first.path.clone(),
                 bytes: b"new".to_vec(),
-            })
+            }))
             .unwrap();
         sender
-            .send(SaveJob {
+            .send(PersistenceMessage::Save(SaveJob {
                 path: scratch_path("b"),
                 bytes: b"other".to_vec(),
-            })
+            }))
+            .unwrap();
+        let mut last_written = HashMap::new();
+        last_written.insert(first.path.clone(), b"stale".to_vec());
+        sender
+            .send(PersistenceMessage::Forget(first.path.clone()))
             .unwrap();
         drop(sender);
 
-        let drained = drain_latest(first, &receiver);
+        let drained = drain_latest(first, &receiver, &mut last_written);
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0].1, b"new".to_vec());
         assert_eq!(drained[1].1, b"other".to_vec());
+        assert!(
+            !last_written.contains_key(&drained[0].0),
+            "a forget must drop the saver's memory for that path"
+        );
     }
 
     #[test]

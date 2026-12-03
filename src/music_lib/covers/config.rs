@@ -1,9 +1,12 @@
-//! Runtime-editable cover config properties (the hot config cells).
+//! Runtime-editable cover config properties.
 //!
-//! [`ConfigCells::new`] seeds the cells once at startup; individual properties may be
-//! edited at runtime afterwards - each setter validates and publishes atomically, and
-//! rejected values keep the previous one. Unseeded properties resolve to the defaults of
-//! [`super::Config`].
+//! The settings are initialized at stratup, individual properties may be edited at runtime
+//! afterwards.
+//!
+//! Changing output settings never purges cover files that are already on disk: settings
+//! can also change while the backend isn't running, so purge timing belongs to the frontend, which
+//! should call [`CoverCache::request_purge`](super::CoverCache::request_purge) where appropriate.
+
 use std::num::NonZero;
 use std::sync::RwLock;
 use std::thread::available_parallelism;

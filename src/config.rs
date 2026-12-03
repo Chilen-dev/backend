@@ -30,13 +30,13 @@ pub struct Config {
     /// The locale used for localized [sorting](crate::music_lib::sorting).
     ///
     /// This property can't directly be modified at runtime, however the collator constructed form
-    /// the locale can, which is effectively the same.
+    /// the locale can, which for all purposes is effectively the same.
     pub locale: Locale,
-    /// The config of the [playback](playback) module.
+    /// The config of the [playback] module.
     pub playback: playback::Config,
     /// The config of the [library](music_lib) module.
     pub library: music_lib::Config,
-    /// The config of the [covers](covers) module.
+    /// The config of the [covers] module.
     pub covers: covers::Config,
 }
 

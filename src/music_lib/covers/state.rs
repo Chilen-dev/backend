@@ -16,13 +16,15 @@ use crate::{
     music_lib::{
         Library, Playlist, Track, TrackId,
         covers::{
-            Config, ConfigCells, Cover, CoverCache, CoverId, DispatchHandle, Error, Event, Task,
-            TaskKey,
+            CacheStem, Config, ConfigCells, Cover, CoverCache, CoverId, DispatchHandle, Error,
+            Event, Task, TaskKey, access_day,
             accessor::{CoverKey, DerivedCoverKey},
-            encode_cover_to_path, get_cache_dir, needs_resize, pick_front_cover_or_replacement,
+            encode_cover_to_path, get_cache_dir, load_recency, needs_resize,
+            pick_front_cover_or_replacement,
         },
         indexer::{get_primary_tag, read_track_tag},
     },
+    persistence,
 };
 
 pub(crate) struct CoverState {
@@ -54,6 +56,8 @@ pub(crate) struct CoverState {
     /// among the members' extracted covers, computed once on first eligible fetch and then served
     /// from this table. Keyed by the view's identity (title/name) since those merge by title/name.
     derived_cover_choices: RwLock<HashMap<DerivedCoverKey, CoverKey>>,
+    /// Where the served-cover recency table is persisted (path -> access day).
+    pub(crate) recency_path: PathBuf,
 }
 
 impl CoverState {
@@ -69,6 +73,7 @@ impl CoverState {
         library: Arc<Library>,
         events: EventPipeline,
     ) -> Result<Self, Error> {
+        let recency_path = cache_dir.join("cover_recency.json");
         let track_cover_cache_dir =
             get_cache_dir(cache_dir.clone(), &["covers", "tracks", "hires"])?;
         let track_thumbnail_cache_dir =
@@ -86,6 +91,7 @@ impl CoverState {
             track_thumbnail_cache_dir,
             playlist_cover_cache_dir,
             playlist_thumbnail_cache_dir,
+            recency_path,
             track_cover_lookup_table: RwLock::new(HashMap::new()),
             transient_errors: RwLock::new(HashMap::new()),
             permanent_errors: RwLock::new(HashSet::new()),
@@ -819,6 +825,123 @@ impl CoverState {
             thumbnail: self.playlist_thumbnail_path(name),
         }
     }
+
+    /// The maximum amount of time a cover is kept in cache, in days.
+    ///
+    /// Covers that were accessed before this period are removed from cache on backend shutdown.
+    const COVER_RETENTION_DAYS: u32 = 30;
+
+    /// Removes cover files that are stale for the current output config.
+    ///
+    /// Two kinds of staleness: names no output config could derive, and files whose [`CacheStem`]
+    /// entry in the recency table is older than [`COVER_RETENTION_DAYS`]. Files without a recency
+    /// entry are kept - absence of history is not evidence of age.
+    pub(super) fn sweep_stale_covers(&self) {
+        let cover_resolution = self
+            .config
+            .cover_resolution()
+            .maximum_resolution()
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "original".to_string());
+        let thumbnail_resolution = self.config.thumbnail_resolution().to_string();
+        let format = self.config.format();
+        let extension = format.extension();
+
+        let table = load_recency(&self.recency_path);
+        let today = access_day();
+
+        fn remove_logged(path: PathBuf, removed: &mut usize) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => *removed += 1,
+                Err(e) => warn!("Couldn't remove the stale cover {}: {e}", path.display()),
+            }
+        }
+
+        let mut removed = 0usize;
+        for (dir, expected_resolution) in [
+            (&self.track_cover_cache_dir, cover_resolution.as_str()),
+            (&self.playlist_cover_cache_dir, cover_resolution.as_str()),
+            (
+                &self.track_thumbnail_cache_dir,
+                thumbnail_resolution.as_str(),
+            ),
+            (
+                &self.playlist_thumbnail_cache_dir,
+                thumbnail_resolution.as_str(),
+            ),
+        ] {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    warn!("Couldn't read the cover cache dir {dir:?} while sweeping: {e}");
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(stem) = cover_name_stem(&file_name, expected_resolution, extension) else {
+                    // The current config could never derive this name: remove it.
+                    remove_logged(entry.path(), &mut removed);
+                    continue;
+                };
+
+                let aged = CacheStem::parse(stem)
+                    .and_then(|key| table.get(&key))
+                    .is_some_and(|&day| today.saturating_sub(day) > Self::COVER_RETENTION_DAYS);
+                if aged {
+                    remove_logged(entry.path(), &mut removed);
+                }
+            }
+        }
+
+        let table_len = table.len();
+        let mut pruned = table;
+        pruned.retain(|stem, _| {
+            let cover_name = format!("{}-{cover_resolution}.{extension}", stem.0);
+            let thumb_name = format!("{}-{thumbnail_resolution}.{extension}", stem.0);
+            [
+                (&self.track_cover_cache_dir, &cover_name),
+                (&self.playlist_cover_cache_dir, &cover_name),
+                (&self.track_thumbnail_cache_dir, &thumb_name),
+                (&self.playlist_thumbnail_cache_dir, &thumb_name),
+            ]
+            .iter()
+            .any(|(dir, name)| dir.join(name).is_file())
+        });
+        if pruned.len() != table_len {
+            match serde_json::to_vec(&pruned) {
+                Ok(bytes) => {
+                    if let Err(e) = persistence::write_atomic(&self.recency_path, &bytes) {
+                        warn!("Couldn't rewrite the cover recency table: {e}");
+                    }
+                }
+                Err(e) => warn!("Couldn't serialize the pruned cover recency table: {e}"),
+            }
+        }
+        if removed > 0 {
+            trace!("Removed {removed} stale cover files at startup");
+        }
+    }
+}
+
+/// The stem of a cover-cache filename that matches the current output config, in the
+/// `<digits>-<resolution>.<extension>` shape the path helpers write.
+fn cover_name_stem<'a>(
+    name: &'a std::ffi::OsStr,
+    expected_resolution: &str,
+    expected_extension: &str,
+) -> Option<&'a str> {
+    let name = name.to_str()?;
+    let (stem, rest) = name.rsplit_once('-')?;
+    let (resolution, extension) = rest.rsplit_once('.')?;
+    (!stem.is_empty()
+        && stem.bytes().all(|byte| byte.is_ascii_digit())
+        && resolution == expected_resolution
+        && extension == expected_extension)
+        .then_some(stem)
 }
 
 fn tile_2x2(tiles: [&ImageBuffer<Rgb<u8>, Vec<u8>>; 4]) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
@@ -878,4 +1001,32 @@ fn is_unselected(selected: &[&Arc<Track>], candidate: &Arc<Track>) -> bool {
     !selected
         .iter()
         .any(|picked| picked.track_id() == candidate.track_id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_names_are_live_only_under_the_current_config() {
+        use std::ffi::OsStr;
+
+        // Matches the current config: stays (and yields its stem for pairing).
+        assert_eq!(
+            cover_name_stem(OsStr::new("12345-510.png"), "510", "png"),
+            Some("12345")
+        );
+        assert!(cover_name_stem(OsStr::new("999-original.webp"), "original", "webp").is_some());
+        // Another resolution or format: orphaned by a settings change.
+        assert!(cover_name_stem(OsStr::new("12345-256.png"), "510", "png").is_none());
+        assert!(cover_name_stem(OsStr::new("12345-510.jpg"), "510", "png").is_none());
+        // Legacy un-baked names and junk: never reachable under this config.
+        assert!(cover_name_stem(OsStr::new("12345.png"), "510", "png").is_none());
+        assert!(cover_name_stem(OsStr::new("cover.jpg"), "510", "png").is_none());
+        assert!(cover_name_stem(OsStr::new(""), "510", "png").is_none());
+        // Interrupted-write residue.
+        assert!(
+            cover_name_stem(OsStr::new("12345-510.png.ThreadId(3).tmp"), "510", "png").is_none()
+        );
+    }
 }

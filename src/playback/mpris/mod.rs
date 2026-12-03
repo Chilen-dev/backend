@@ -4,7 +4,7 @@
 // applied. Just because it's not visible doesn't mean it's not running. Run `playerctl --list-all`
 // for a full list of MPRIS servers.
 
-mod config;
+pub mod config;
 
 use std::{
     path::Path,
