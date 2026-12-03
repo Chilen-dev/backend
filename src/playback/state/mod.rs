@@ -196,9 +196,9 @@ impl PlayerState {
             }
         }
 
+        self.set_player_position(Duration::ZERO);
         self.events.emit(Event::PlayerStateChanged);
         self.on_track_changed();
-        self.set_player_position(Duration::ZERO);
     }
 
     pub(crate) fn append_tracks(&mut self, tracks: &mut Vec<Arc<Track>>) {

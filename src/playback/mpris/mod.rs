@@ -556,7 +556,7 @@ impl PlayerInterface for MprisInterface {
             false => ShuffleState::Off,
         };
         if let Err(e) = self.player.set_shuffle_state(shuffle_state) {
-            return Err(mpris_server::zbus::Error::Failure(e.to_string()));
+            return Err(get_error(e).into());
         }
         Ok(())
     }

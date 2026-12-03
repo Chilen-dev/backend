@@ -10,6 +10,7 @@ use std::thread::available_parallelism;
 
 use serde::{Deserialize, Serialize};
 
+/// The image filter used when resizing covers.
 pub use image::imageops::FilterType as CoverFilter;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -37,6 +37,9 @@ use crate::music_lib;
 ///
 /// Events usually don't carry any data - they're just a nudge for the client to do a fetch on the
 /// [backend handle](crate::Backend).
+///
+/// Emission order is load-bearing: within one operation the backend writes every affected
+/// field before notifying, and one operation's events arrive consecutively.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A client has requested the player to bring its user interface to the front using any appropriate mechanism available.

@@ -12,6 +12,8 @@ pub struct Config {
     ///
     /// Setting this to [`None`] disables the behavior completely.
     pub rewind_threshold: Option<Duration>,
+    /// MPRIS settings; only present in builds with the `mpris` feature enabled, so this
+    /// struct's shape follows the backend's feature set.
     #[cfg(feature = "mpris")]
     pub mpris: mpris::Config,
 }
