@@ -96,7 +96,7 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
                 identifier: "chilen_test".to_string(),
                 can_quit: true,
                 can_raise: true,
-                can_set_fullscreen: true,
+                can_toggle_fullscreen: true,
                 restart_cooldown: Duration::from_secs(5),
             },
         };

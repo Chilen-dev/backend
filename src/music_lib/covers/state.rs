@@ -16,8 +16,8 @@ use crate::{
     music_lib::{
         Library, Playlist, Track, TrackId,
         covers::{
-            CacheStem, Config, ConfigCells, Cover, CoverCache, CoverId, DispatchHandle, Error,
-            Event, Task, TaskKey, access_day,
+            CacheStem, ConfigCells, Cover, CoverCache, CoverId, DispatchHandle, Error, Event, Task,
+            TaskKey, access_day,
             accessor::{CoverKey, DerivedCoverKey},
             encode_cover_to_path, get_cache_dir, load_recency, needs_resize,
             pick_front_cover_or_replacement,
@@ -28,7 +28,7 @@ use crate::{
 };
 
 pub(crate) struct CoverState {
-    pub config: ConfigCells,
+    pub(super) config: Arc<ConfigCells>,
     library: Arc<Library>,
     events: EventPipeline,
     track_cover_cache_dir: PathBuf,
@@ -68,7 +68,7 @@ impl CoverState {
     const DERIVED_SEED_BATCH: usize = 4;
 
     pub fn try_new(
-        config: Config,
+        config: Arc<ConfigCells>,
         cache_dir: PathBuf,
         library: Arc<Library>,
         events: EventPipeline,
@@ -84,7 +84,7 @@ impl CoverState {
             get_cache_dir(cache_dir, &["thumbnails", "playlists", "hires"])?;
 
         Ok(Self {
-            config: ConfigCells::new(config),
+            config,
             library,
             events,
             track_cover_cache_dir,
@@ -590,18 +590,9 @@ impl CoverState {
                     Some(self.track_cover(cover_id))
                 } else {
                     let track = match self.library.find_track_by_id(id) {
-                        Ok(result) => {
-                            if let Some(track) = result {
-                                track
-                            } else {
-                                error!(
-                                    "The requested track {id:?} is not registered in the music library"
-                                );
-                                return None;
-                            }
-                        }
+                        Ok(track) => track,
                         Err(e) => {
-                            error!("Could not get the requested track {id:?}: {e}");
+                            error!("Could not resolve the requested track {id:?}: {e}");
                             return None;
                         }
                     };
@@ -613,18 +604,9 @@ impl CoverState {
             }
             CoverKey::Playlist(name) => {
                 let playlist = match self.library.find_playlist_by_name(&name) {
-                    Ok(result) => {
-                        if let Some(playlist) = result {
-                            playlist
-                        } else {
-                            error!(
-                                "The requested playlist \"{name}\" is not registered in the music library"
-                            );
-                            return None;
-                        }
-                    }
+                    Ok(playlist) => playlist,
                     Err(e) => {
-                        error!("Could not get the requested playlist \"{name}\": {e}");
+                        error!("Could not resolve the requested playlist \"{name}\": {e}");
                         return None;
                     }
                 };

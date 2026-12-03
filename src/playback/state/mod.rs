@@ -77,6 +77,11 @@ impl PlayerState {
         }
     }
 
+    /// The number of tracks in the queue.
+    pub fn queue_len(&self) -> usize {
+        self.tracks.len()
+    }
+
     pub fn queue_empty(&self) -> bool {
         self.tracks.is_empty()
     }
@@ -108,6 +113,29 @@ impl PlayerState {
             .collect()
     }
 
+    /// Maps an index in the queue to that track's index in the unshuffled order.
+    ///
+    /// The identity when shuffle is off; [`None`] when the index is out of bounds.
+    pub fn real_track_index(&self, index: usize) -> Option<usize> {
+        match self.shuffle_state {
+            ShuffleState::Off => {
+                if index >= self.tracks.len() {
+                    None
+                } else {
+                    Some(index)
+                }
+            }
+            ShuffleState::On => self.shuffled_track_indices.get(index).copied(),
+        }
+    }
+
+    /// The unshuffled index of the currently playing track.
+    ///
+    /// [`Self::real_track_index`] of the queue position; [`None`] when the queue is empty.
+    pub fn real_queue_index(&self) -> Option<usize> {
+        self.real_track_index(self.position)
+    }
+
     pub fn can_seek(&self) -> bool {
         self.playback_state != PlaybackState::Stopped
     }
@@ -119,6 +147,17 @@ impl PlayerState {
 
     pub fn can_pause(&self) -> bool {
         self.playback_state == PlaybackState::Playing
+    }
+
+    /// Whether toggling playback would succeed: always while playing, while paused
+    /// unless the queue is empty, and while stopped only when there is a current track
+    /// to resume.
+    pub fn can_toggle_playing(&self) -> bool {
+        match self.playback_state {
+            PlaybackState::Playing => true,
+            PlaybackState::Paused => !self.queue_empty(),
+            PlaybackState::Stopped => self.current().is_some(),
+        }
     }
 
     pub fn can_go_next(&self) -> bool {

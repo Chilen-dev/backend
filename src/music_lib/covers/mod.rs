@@ -131,6 +131,7 @@ impl CacheStem {
 }
 
 pub struct CoverCache {
+    pub config: Arc<ConfigCells>,
     state: Arc<CoverState>,
     dispatch: DispatchHandle,
     /// Taken and joined by [`CoverCache::shutdown`] so the sweep runs quiesced.
@@ -173,7 +174,13 @@ impl CoverCache {
         events: EventPipeline,
         persistence: Persistence,
     ) -> Result<Self, Error> {
-        let state = Arc::new(CoverState::try_new(config, cache_dir, library, events)?);
+        let config = Arc::new(ConfigCells::new(config));
+        let state = Arc::new(CoverState::try_new(
+            config.clone(),
+            cache_dir,
+            library,
+            events,
+        )?);
         let (sender, receiver) = mpsc::channel();
         let handle = DispatchHandle::new(sender);
         let weak_sender = Arc::downgrade(&handle.dispatch);
@@ -195,6 +202,7 @@ impl CoverCache {
         };
 
         Ok(Self {
+            config,
             state: state.clone(),
             dispatch: handle,
             dispatcher,
@@ -240,6 +248,20 @@ impl CoverCache {
             self.dispatch.cover_accessed(stem, access_day());
         }
         cover
+    }
+
+    /// Fetches only the high-resolution cover image, scheduling extraction if it isn't
+    /// cached yet: [`Self::fetch`] with the thumbnail half dropped.
+    #[allow(private_bounds)]
+    pub fn fetch_high_res(&self, accessor: impl CoverAccessor) -> Option<PathBuf> {
+        self.fetch(accessor).map(|cover| cover.cover)
+    }
+
+    /// Fetches only the thumbnail, scheduling extraction if it isn't cached yet:
+    /// [`Self::fetch`] with the high-resolution half dropped.
+    #[allow(private_bounds)]
+    pub fn fetch_thumbnail(&self, accessor: impl CoverAccessor) -> Option<PathBuf> {
+        self.fetch(accessor).map(|cover| cover.thumbnail)
     }
 }
 

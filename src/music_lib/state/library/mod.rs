@@ -32,6 +32,14 @@ pub struct IdMatchingResult {
     pub unmatched: Vec<TrackId>,
 }
 
+/// The result of looking up playlists by id: matches in input order, plus the ids that
+/// did not resolve (expected for session-scoped ids from a previous session).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaylistIdMatchingResult {
+    pub matched: Vec<Arc<Playlist>>,
+    pub unmatched: Vec<PlaylistId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Album {
     pub title: Box<str>,
@@ -519,6 +527,28 @@ impl LibraryState {
         self.playlists_by_name.get(name)
     }
 
+    /// Looks up a playlist by its session-scoped [`Playlist::id`].
+    ///
+    /// Ids are only valid until the next `load()`/`reindex()`: a reload re-derives them,
+    /// so the same playlist can get a different id and a persisted id resolves to
+    /// [`None`]. Key persistence on name/contents, never on ids.
+    pub fn find_playlist_by_id(&self, id: PlaylistId) -> Option<&Arc<Playlist>> {
+        self.playlists_by_id.get(&id)
+    }
+
+    /// Looks up playlists by id, preserving input order.
+    pub fn find_playlists_by_ids(&self, ids: &[PlaylistId]) -> PlaylistIdMatchingResult {
+        let mut matched = Vec::new();
+        let mut unmatched = Vec::new();
+        for &id in ids {
+            match self.playlists_by_id.get(&id) {
+                Some(playlist) => matched.push(playlist.clone()),
+                None => unmatched.push(id),
+            }
+        }
+        PlaylistIdMatchingResult { matched, unmatched }
+    }
+
     /// Finds the index of the playlist with the given name, or fails with
     /// [`Error::UnknownPlaylist`].
     fn playlist_index(&self, name: &str) -> Result<usize, Error> {
@@ -540,7 +570,7 @@ impl LibraryState {
     ///
     /// If a playlist with the default name exists, then a number will be added to the end of the
     /// playlist name so it's unique, eg. "New Playlist 1", "New Playlist 2", etc.
-    pub fn get_default_playlist_name(&self) -> String {
+    pub fn default_playlist_name(&self) -> String {
         let mut i = 0;
         let mut playlist_name = DEFAULT_PLAYLIST_NAME.to_string();
         while self.find_playlist_by_name(&playlist_name).is_some() {
@@ -709,7 +739,7 @@ impl LibraryState {
                         .unwrap_or(path.strip_suffix(".m3u").unwrap_or(&path))
                         .to_string()
                 } else {
-                    self.get_default_playlist_name()
+                    self.default_playlist_name()
                 }
             }
         };
@@ -764,6 +794,61 @@ impl LibraryState {
             self.events.emit(Event::LibraryChanged);
         }
         Ok(purged)
+    }
+
+    /// Favorited tracks, in library sort order.
+    pub fn favorite_tracks(&self) -> Vec<Arc<Track>> {
+        let mut tracks = self.favorite_items(|item| match item {
+            LibraryItem::Track(track) => Some(track.clone()),
+            _ => None,
+        });
+        self.sorter.sort_tracks(&mut tracks);
+        tracks
+    }
+
+    /// Favorited playlists, in library sort order.
+    pub fn favorite_playlists(&self) -> Vec<Arc<Playlist>> {
+        let mut playlists = self.favorite_items(|item| match item {
+            LibraryItem::Playlist(playlist) => Some(playlist.clone()),
+            _ => None,
+        });
+        self.sorter.sort_playlists(&mut playlists);
+        playlists
+    }
+
+    /// Favorited albums, in library sort order.
+    pub fn favorite_albums(&self) -> Vec<Arc<Album>> {
+        let mut albums = self.favorite_items(|item| match item {
+            LibraryItem::Album(album) => Some(album.clone()),
+            _ => None,
+        });
+        self.sorter.sort_albums(&mut albums);
+        albums
+    }
+
+    /// Favorited artists, in library sort order.
+    pub fn favorite_artists(&self) -> Vec<Arc<Artist>> {
+        let mut artists = self.favorite_items(|item| match item {
+            LibraryItem::Artist(artist) => Some(artist.clone()),
+            _ => None,
+        });
+        self.sorter.sort_artists(&mut artists);
+        artists
+    }
+
+    /// Favorited genres, in library sort order.
+    pub fn favorite_genres(&self) -> Vec<Arc<Genre>> {
+        let mut genres = self.favorite_items(|item| match item {
+            LibraryItem::Genre(genre) => Some(genre.clone()),
+            _ => None,
+        });
+        self.sorter.sort_genres(&mut genres);
+        genres
+    }
+
+    /// Favorites matching one [`LibraryItem`] variant, as owned clones, unsorted.
+    fn favorite_items<T>(&self, pick: impl Fn(&LibraryItem) -> Option<T>) -> Vec<T> {
+        self.favorites.iter().filter_map(pick).collect()
     }
 }
 

@@ -542,6 +542,12 @@ impl Player {
         self.player_state_ref().can_pause()
     }
 
+    /// Whether [`Self::toggle_playing`] would succeed right now: the probe for enabling
+    /// a play/pause control without issuing the command.
+    pub fn can_toggle_playing(&self) -> bool {
+        self.player_state_ref().can_toggle_playing()
+    }
+
     /// Whether skipping to the next track is possible.
     pub fn can_go_next(&self) -> bool {
         self.player_state_ref().can_go_next()
@@ -568,9 +574,29 @@ impl Player {
         self.player_state_ref().queue_tracks()
     }
 
+    /// Maps an index in the queue to that track's index in the unshuffled order.
+    ///
+    /// The identity when shuffle is off; [`None`] when the index is out of bounds.
+    pub fn real_track_index(&self, index: usize) -> Option<usize> {
+        self.player_state_ref().real_track_index(index)
+    }
+
+    /// The unshuffled index of the currently playing track: what
+    /// [`Self::real_track_index`] returns for [`Self::queue_position`]. [`None`] when the
+    /// queue is empty.
+    pub fn real_queue_index(&self) -> Option<usize> {
+        self.player_state_ref().real_queue_index()
+    }
+
     /// Where the current queue came from.
     pub fn queue_source(&self) -> QueueSource {
         self.player_state_ref().queue_source.clone()
+    }
+
+    /// The number of tracks in the queue: the length of [`Self::tracks`], so `0` means
+    /// empty and every index below the returned value is a valid queue index.
+    pub fn queue_len(&self) -> usize {
+        self.player_state_ref().queue_len()
     }
 
     /// Whether the queue holds no tracks.

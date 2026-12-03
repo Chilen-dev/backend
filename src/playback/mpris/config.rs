@@ -27,7 +27,7 @@ pub struct Config {
     /// Whether clients can request the player to [raise](crate::Event::Raise).
     pub can_raise: bool,
     /// Whether clients can request the player to [toggle fullscreen mode](crate::Event::SetFullscreen).
-    pub can_set_fullscreen: bool,
+    pub can_toggle_fullscreen: bool,
 }
 
 /// The runtime-configurable properties of an [`MprisServer`](super::MprisServer).
@@ -37,7 +37,7 @@ pub struct ConfigCells {
     identifier: RwLock<String>,
     can_quit: RwLock<bool>,
     can_raise: RwLock<bool>,
-    can_set_fullscreen: RwLock<bool>,
+    can_toggle_fullscreen: RwLock<bool>,
     restart_cooldown: RwLock<Duration>,
 }
 
@@ -71,7 +71,7 @@ impl ConfigCells {
             identifier: config.identifier.into(),
             can_quit: config.can_quit.into(),
             can_raise: config.can_raise.into(),
-            can_set_fullscreen: config.can_set_fullscreen.into(),
+            can_toggle_fullscreen: config.can_toggle_fullscreen.into(),
             restart_cooldown: config.restart_cooldown.into(),
         })
     }
@@ -111,12 +111,12 @@ impl ConfigCells {
         *self.can_raise.write().unwrap() = can_raise;
     }
 
-    pub fn can_set_fullscreen(&self) -> bool {
-        *self.can_set_fullscreen.read().unwrap()
+    pub fn can_toggle_fullscreen(&self) -> bool {
+        *self.can_toggle_fullscreen.read().unwrap()
     }
 
-    pub fn set_can_set_fullscreen(&self, can_set_fullscreen: bool) {
-        *self.can_set_fullscreen.write().unwrap() = can_set_fullscreen;
+    pub fn set_can_toggle_fullscreen(&self, can_toggle_fullscreen: bool) {
+        *self.can_toggle_fullscreen.write().unwrap() = can_toggle_fullscreen;
     }
 
     pub fn restart_cooldown(&self) -> Duration {

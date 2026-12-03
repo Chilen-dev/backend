@@ -42,10 +42,14 @@ pub struct PathMatchingResult {
 pub enum Error {
     LibraryNotInitialized,
     UnknownPlaylist(String),
+    UnknownPlaylistId(PlaylistId),
     PlaylistExportFailed(String),
     PlaylistReadFailed(String),
     PlaylistParseFailed(String),
     UnknownTrack(TrackId),
+    UnknownAlbum(String),
+    UnknownArtist(String),
+    UnknownGenre(String),
     InvalidPlaylistName(String),
     StateWriteFailed(String),
     StateNotReadable(String),
@@ -60,10 +64,22 @@ impl std::fmt::Display for Error {
             Error::UnknownPlaylist(name) => {
                 write!(f, "The playlist \"{name}\" does not exist in the library")
             }
+            Error::UnknownPlaylistId(id) => {
+                write!(f, "No playlist with id {id:?} in the library")
+            }
             Error::PlaylistExportFailed(e) => write!(f, "Could not export the playlist: {e}"),
             Error::PlaylistReadFailed(e) => write!(f, "Could not read the playlist file: {e}"),
             Error::PlaylistParseFailed(e) => write!(f, "Could not parse the playlist file: {e}"),
             Error::UnknownTrack(id) => write!(f, "No track with id {id:?} in the library"),
+            Error::UnknownAlbum(title) => {
+                write!(f, "The album \"{title}\" does not exist in the library")
+            }
+            Error::UnknownArtist(name) => {
+                write!(f, "The artist \"{name}\" does not exist in the library")
+            }
+            Error::UnknownGenre(name) => {
+                write!(f, "The genre \"{name}\" does not exist in the library")
+            }
             Error::InvalidPlaylistName(name) => {
                 write!(f, "The playlist name \"{name}\" is invalid")
             }
@@ -79,7 +95,7 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct Library {
-    data: Arc<RwLock<Option<LibraryState>>>,
+    state: Arc<RwLock<Option<LibraryState>>>,
     indexer: Indexer,
     config: Arc<ConfigCells>,
     paths: ResolvedPaths,
@@ -131,14 +147,14 @@ impl Library {
         sorter: Sorter,
         persistence: Persistence,
     ) -> Result<Self, crate::Error> {
-        let data = Arc::new(RwLock::new(None));
+        let state = Arc::new(RwLock::new(None));
         let config = Arc::new(ConfigCells::try_new(config)?);
 
         Ok(Self {
-            data: data.clone(),
+            state: state.clone(),
             indexer: Indexer::try_new(
                 config.clone(),
-                data,
+                state,
                 events,
                 sorter,
                 paths.data_dir.clone(),
@@ -154,18 +170,22 @@ impl Library {
         self.indexer.request_indexing();
     }
 
+    pub fn is_initialized(&self) -> bool {
+        self.library_ref().is_ok()
+    }
+
     /// Test-only: install a synchronously-loaded library, bypassing the indexer worker so
     /// tests never race the async load.
     #[cfg(test)]
     pub(crate) fn install_for_tests(&self, library: LibraryState) {
-        *self.data.write().unwrap() = Some(library);
+        *self.state.write().unwrap() = Some(library);
     }
 
     /// Reads the [`LibraryState`], acquiring the lock here so call sites cannot forget it.
     ///
     /// Fails with [`Error::LibraryNotInitialized`] if the library was not initialized yet.
     pub(crate) fn library_ref(&self) -> Result<LibraryStateRef<'_>, Error> {
-        let guard = self.data.read().unwrap();
+        let guard = self.state.read().unwrap();
         if guard.is_some() {
             Ok(LibraryStateRef(guard))
         } else {
@@ -175,7 +195,7 @@ impl Library {
 
     /// The mutable counterpart of [`Library::library_ref`].
     pub(crate) fn library_mut(&self) -> Result<LibraryStateMut<'_>, Error> {
-        let guard = self.data.write().unwrap();
+        let guard = self.state.write().unwrap();
         if guard.is_some() {
             Ok(LibraryStateMut(guard))
         } else {
@@ -221,19 +241,71 @@ impl Library {
         Ok(lib.find_tracks_by_paths(paths))
     }
 
-    pub fn find_playlist_by_name(&self, name: &str) -> Result<Option<Arc<Playlist>>, Error> {
+    /// Finds the playlist with the given name, or fails with
+    /// [`Error::UnknownPlaylist`] when no playlist has that name.
+    pub fn find_playlist_by_name(&self, name: &str) -> Result<Arc<Playlist>, Error> {
         let lib = self.library_ref()?;
-        Ok(lib.find_playlist_by_name(name).cloned())
+        lib.find_playlist_by_name(name)
+            .cloned()
+            .ok_or_else(|| Error::UnknownPlaylist(name.to_string()))
     }
 
-    pub fn find_track_by_id(&self, id: TrackId) -> Result<Option<Arc<Track>>, Error> {
+    /// Finds the playlist with the given id; see [`PlaylistId`] for its session scope.
+    /// Fails with [`Error::UnknownPlaylistId`] when the id does not resolve.
+    pub fn find_playlist_by_id(&self, id: PlaylistId) -> Result<Arc<Playlist>, Error> {
         let lib = self.library_ref()?;
-        Ok(lib.find_track_by_id(id).cloned())
+        lib.find_playlist_by_id(id)
+            .cloned()
+            .ok_or(Error::UnknownPlaylistId(id))
+    }
+
+    /// Finds the track with the given id, or fails with [`Error::UnknownTrack`].
+    pub fn find_track_by_id(&self, id: TrackId) -> Result<Arc<Track>, Error> {
+        let lib = self.library_ref()?;
+        lib.find_track_by_id(id)
+            .cloned()
+            .ok_or(Error::UnknownTrack(id))
     }
 
     pub fn find_tracks_by_ids(&self, tracks: &[TrackId]) -> Result<IdMatchingResult, Error> {
         let lib = self.library_ref()?;
         Ok(lib.find_tracks_by_ids(tracks))
+    }
+
+    /// Looks up playlists by id, preserving input order. Ids that do not resolve are
+    /// reported separately; misses are expected for session-scoped ids.
+    pub fn find_playlists_by_ids(
+        &self,
+        ids: &[PlaylistId],
+    ) -> Result<PlaylistIdMatchingResult, Error> {
+        Ok(self.library_ref()?.find_playlists_by_ids(ids))
+    }
+
+    /// Finds the album with the given title, or fails with [`Error::UnknownAlbum`]
+    /// when no album has that title.
+    pub fn find_album(&self, title: &str) -> Result<Arc<Album>, Error> {
+        let lib = self.library_ref()?;
+        lib.find_album(title)
+            .cloned()
+            .ok_or_else(|| Error::UnknownAlbum(title.to_string()))
+    }
+
+    /// Finds the artist with the given name, or fails with [`Error::UnknownArtist`]
+    /// when no artist has that name.
+    pub fn find_artist(&self, name: &str) -> Result<Arc<Artist>, Error> {
+        let lib = self.library_ref()?;
+        lib.find_artist(name)
+            .cloned()
+            .ok_or_else(|| Error::UnknownArtist(name.to_string()))
+    }
+
+    /// Finds the genre with the given name, or fails with [`Error::UnknownGenre`]
+    /// when no genre has that name.
+    pub fn find_genre(&self, name: &str) -> Result<Arc<Genre>, Error> {
+        let lib = self.library_ref()?;
+        lib.find_genre(name)
+            .cloned()
+            .ok_or_else(|| Error::UnknownGenre(name.to_string()))
     }
 
     /// A clone of every indexed track.
@@ -250,6 +322,31 @@ impl Library {
     /// insertion order; sort for display.
     pub fn favorites(&self) -> Result<Vec<LibraryItem>, Error> {
         Ok(self.library_ref()?.favorites.iter().cloned().collect())
+    }
+
+    /// Favorited tracks, in library sort order.
+    pub fn favorite_tracks(&self) -> Result<Vec<Arc<Track>>, Error> {
+        Ok(self.library_ref()?.favorite_tracks())
+    }
+
+    /// Favorited playlists, in library sort order.
+    pub fn favorite_playlists(&self) -> Result<Vec<Arc<Playlist>>, Error> {
+        Ok(self.library_ref()?.favorite_playlists())
+    }
+
+    /// Favorited albums, in library sort order.
+    pub fn favorite_albums(&self) -> Result<Vec<Arc<Album>>, Error> {
+        Ok(self.library_ref()?.favorite_albums())
+    }
+
+    /// Favorited artists, in library sort order.
+    pub fn favorite_artists(&self) -> Result<Vec<Arc<Artist>>, Error> {
+        Ok(self.library_ref()?.favorite_artists())
+    }
+
+    /// Favorited genres, in library sort order.
+    pub fn favorite_genres(&self) -> Result<Vec<Arc<Genre>>, Error> {
+        Ok(self.library_ref()?.favorite_genres())
     }
 
     /// A clone of every album.
@@ -270,6 +367,123 @@ impl Library {
     /// The summed duration of every indexed track.
     pub fn total_duration(&self) -> Result<Duration, Error> {
         Ok(self.library_ref()?.total_duration)
+    }
+
+    /// The number of indexed tracks.
+    pub fn track_count(&self) -> Result<usize, Error> {
+        Ok(self.library_ref()?.tracks.len())
+    }
+
+    /// The number of playlists.
+    pub fn playlist_count(&self) -> Result<usize, Error> {
+        Ok(self.library_ref()?.playlists.len())
+    }
+
+    /// The number of favorited items.
+    pub fn favorite_count(&self) -> Result<usize, Error> {
+        Ok(self.library_ref()?.favorites.len())
+    }
+
+    /// The number of albums.
+    pub fn album_count(&self) -> Result<usize, Error> {
+        Ok(self.library_ref()?.albums.len())
+    }
+
+    /// The number of artists.
+    pub fn artist_count(&self) -> Result<usize, Error> {
+        Ok(self.library_ref()?.artists.len())
+    }
+
+    /// The number of genres.
+    pub fn genre_count(&self) -> Result<usize, Error> {
+        Ok(self.library_ref()?.genres.len())
+    }
+
+    /// The number of favorites matching one [`LibraryItem`] variant.
+    fn favorite_count_where(&self, pick: impl Fn(&LibraryItem) -> bool) -> Result<usize, Error> {
+        Ok(self
+            .library_ref()?
+            .favorites
+            .iter()
+            .filter(|item| pick(item))
+            .count())
+    }
+
+    /// The number of favorited tracks.
+    pub fn favorite_track_count(&self) -> Result<usize, Error> {
+        self.favorite_count_where(|item| matches!(item, LibraryItem::Track(_)))
+    }
+
+    /// The number of favorited playlists.
+    pub fn favorite_playlist_count(&self) -> Result<usize, Error> {
+        self.favorite_count_where(|item| matches!(item, LibraryItem::Playlist(_)))
+    }
+
+    /// The number of favorited albums.
+    pub fn favorite_album_count(&self) -> Result<usize, Error> {
+        self.favorite_count_where(|item| matches!(item, LibraryItem::Album(_)))
+    }
+
+    /// The number of favorited artists.
+    pub fn favorite_artist_count(&self) -> Result<usize, Error> {
+        self.favorite_count_where(|item| matches!(item, LibraryItem::Artist(_)))
+    }
+
+    /// The number of favorited genres.
+    pub fn favorite_genre_count(&self) -> Result<usize, Error> {
+        self.favorite_count_where(|item| matches!(item, LibraryItem::Genre(_)))
+    }
+
+    /// Case-insensitive substring search over album titles, in library sort order. An
+    /// empty query matches everything.
+    pub fn search_albums(&self, query: &str) -> Result<Vec<Arc<Album>>, Error> {
+        let query = query.to_lowercase();
+        Ok(self
+            .library_ref()?
+            .albums
+            .iter()
+            .filter(|album| album.title.to_lowercase().contains(&query))
+            .cloned()
+            .collect())
+    }
+
+    /// Case-insensitive substring search over playlist names, in library sort order. An
+    /// empty query matches everything.
+    pub fn search_playlists(&self, query: &str) -> Result<Vec<Arc<Playlist>>, Error> {
+        let query = query.to_lowercase();
+        Ok(self
+            .library_ref()?
+            .playlists
+            .iter()
+            .filter(|playlist| playlist.name.to_lowercase().contains(&query))
+            .cloned()
+            .collect())
+    }
+
+    /// Case-insensitive substring search over artist names, in library sort order. An
+    /// empty query matches everything.
+    pub fn search_artists(&self, query: &str) -> Result<Vec<Arc<Artist>>, Error> {
+        let query = query.to_lowercase();
+        Ok(self
+            .library_ref()?
+            .artists
+            .iter()
+            .filter(|artist| artist.name.to_lowercase().contains(&query))
+            .cloned()
+            .collect())
+    }
+
+    /// Case-insensitive substring search over genre names, in library sort order. An
+    /// empty query matches everything.
+    pub fn search_genres(&self, query: &str) -> Result<Vec<Arc<Genre>>, Error> {
+        let query = query.to_lowercase();
+        Ok(self
+            .library_ref()?
+            .genres
+            .iter()
+            .filter(|genre| genre.name.to_lowercase().contains(&query))
+            .cloned()
+            .collect())
     }
 
     // TODO: Reject empty playlists
@@ -325,6 +539,11 @@ impl Library {
         }
     }
 
+    /// The suggested name for a new playlist, numbered past existing ones.
+    pub fn default_playlist_name(&self) -> Result<String, Error> {
+        Ok(self.library_ref()?.default_playlist_name())
+    }
+
     pub fn create_playlist(
         &self,
         name: &str,
@@ -334,7 +553,7 @@ impl Library {
         let name = {
             let lib = self.library_ref()?;
             if name.is_empty() {
-                lib.get_default_playlist_name()
+                lib.default_playlist_name()
             } else {
                 name.to_string()
             }

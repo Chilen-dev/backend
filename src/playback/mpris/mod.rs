@@ -413,11 +413,11 @@ impl RootInterface for MprisInterface {
     }
 
     async fn can_set_fullscreen(&self) -> mpris_server::zbus::fdo::Result<bool> {
-        Ok(self.config.can_set_fullscreen())
+        Ok(self.config.can_toggle_fullscreen())
     }
 
     async fn set_fullscreen(&self, fullscreen: bool) -> mpris_server::zbus::Result<()> {
-        if self.config.can_set_fullscreen() {
+        if self.config.can_toggle_fullscreen() {
             self.events.emit(Event::SetFullscreen(fullscreen));
             Ok(())
         } else {
