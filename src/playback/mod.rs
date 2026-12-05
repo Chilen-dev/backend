@@ -578,9 +578,17 @@ impl Player {
         self.player_state_ref().can_go_next()
     }
 
-    /// Whether going to the previous track is possible.
+    /// Whether [`Self::skip_previous`] would do something: with loop off, a step past
+    /// the first track, or a restart of the current one once past the rewind threshold.
     pub fn can_go_previous(&self) -> bool {
-        self.player_state_ref().can_go_previous()
+        let state = self.player_state_ref();
+        if state.can_go_previous() {
+            return true;
+        }
+        let Some(threshold) = self.config.rewind_threshold() else {
+            return false;
+        };
+        !state.queue_empty() && state.player_position > threshold
     }
 
     /// Whether seeking within the current track is possible.

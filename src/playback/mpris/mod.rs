@@ -210,37 +210,41 @@ fn mpris_loop(interface: MprisInterface, receiver: mpsc::Receiver<Command>) {
             // one place that holds both the state and the cover cache.
             let properties = match command {
                 Command::PlaybackStatusChanged => {
+                    let can_go = can_go_properties(&interface.player);
                     let state = interface.player.player_state_ref();
-                    vec![
+                    let mut properties = vec![
                         Property::PlaybackStatus(state.playback_state.into()),
                         Property::CanPlay(state.can_play()),
                         Property::CanPause(state.can_pause()),
                         Property::CanSeek(state.can_seek()),
-                    ]
+                    ];
+                    properties.extend(can_go);
+                    properties
                 }
                 Command::ShuffleChanged => {
-                    let state = interface.player.player_state_ref();
-                    vec![
-                        Property::Shuffle(state.shuffle_enabled()),
-                        Property::CanGoPrevious(state.can_go_previous()),
-                        Property::CanGoNext(state.can_go_next()),
-                    ]
+                    let shuffle = interface.player.player_state_ref().shuffle_enabled();
+                    let mut properties = vec![Property::Shuffle(shuffle)];
+                    properties.extend(can_go_properties(&interface.player));
+                    properties
                 }
                 Command::LoopChanged => {
-                    let state = interface.player.player_state_ref();
-                    vec![
-                        Property::LoopStatus(state.loop_state.into()),
-                        Property::CanGoPrevious(state.can_go_previous()),
-                        Property::CanGoNext(state.can_go_next()),
-                    ]
+                    let loop_status = interface.player.player_state_ref().loop_state;
+                    let mut properties = vec![Property::LoopStatus(loop_status.into())];
+                    properties.extend(can_go_properties(&interface.player));
+                    properties
                 }
                 Command::VolumeChanged => {
                     vec![Property::Volume(interface.player.volume().get())]
                 }
                 Command::RefreshMetadata => {
+                    // A track change moves the play position, so the navigation
+                    // capabilities move with it; read them alongside the new metadata.
+                    let can_go = can_go_properties(&interface.player);
                     let meta =
                         current_meta(&interface.player, &interface.cover_cache).unwrap_or_default();
-                    vec![Property::Metadata(meta)]
+                    let mut properties = vec![Property::Metadata(meta)];
+                    properties.extend(can_go);
+                    properties
                 }
                 Command::Seeked => {
                     let position = interface.player.player_state_ref().player_position;
@@ -617,6 +621,16 @@ impl PlayerInterface for MprisInterface {
     }
 }
 
+/// The navigation capability properties, read fresh from the handle: they move with the
+/// queue and the play position, so every batch that can move either reports them, and
+/// `CanGoPrevious` must account for the rewind-threshold restart.
+fn can_go_properties(player: &Player) -> [Property; 2] {
+    [
+        Property::CanGoPrevious(player.can_go_previous()),
+        Property::CanGoNext(player.can_go_next()),
+    ]
+}
+
 /// Whether the error means the D-Bus connection is dead and the server must be restarted.
 fn needs_restart(error: &mpris_server::zbus::Error) -> bool {
     use std::io::ErrorKind;
@@ -650,13 +664,11 @@ async fn start_server(
 
     let state = interface.player.player_state_ref().clone();
 
-    let properties = vec![
+    let mut properties = vec![
         Property::PlaybackStatus(state.playback_state.into()),
         Property::LoopStatus(state.loop_state.into()),
         Property::Shuffle(state.shuffle_enabled()),
         Property::Volume(interface.player.volume().get()),
-        Property::CanGoNext(state.can_go_next()),
-        Property::CanGoPrevious(state.can_go_previous()),
         Property::CanPlay(state.can_play()),
         Property::CanPause(state.can_pause()),
         Property::CanSeek(state.can_seek()),
@@ -664,6 +676,7 @@ async fn start_server(
             current_meta(&interface.player, &interface.cover_cache).unwrap_or_default(),
         ),
     ];
+    properties.extend(can_go_properties(&interface.player));
 
     if let Err(e) = server.properties_changed(properties).await {
         error!("Could not set the initial server properties: {e}");
