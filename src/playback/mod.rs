@@ -241,6 +241,10 @@ impl PlayerVolume {
 
 pub struct Player {
     player_handle: Arc<rodio::Player>,
+    /// The device sink owning the OS audio stream; dropping it stops all audio, so it
+    /// lives exactly as long as this handle (opened in [`Player::try_new`]). Never read,
+    /// held purely for its `Drop`.
+    _device_sink: rodio::MixerDeviceSink,
     library: Arc<Library>,
     state: Arc<RwLock<PlayerState>>,
     config: ConfigCells,
@@ -390,13 +394,16 @@ impl Player {
 
         // TODO: This doesn't seem to default to the sample rate of the audio device?
         // TODO: Allow setting custom sinks
-        let handle = match rodio::DeviceSinkBuilder::open_default_sink() {
+        let mut handle = match rodio::DeviceSinkBuilder::open_default_sink() {
             Ok(sink) => sink,
             Err(e) => {
                 error!("Could not open the default sink: {e}");
                 return Err(crate::Error::SinkOpenFailed(e.to_string()));
             }
         };
+        // Ownership is deliberate (the `device_sink` field keeps the stream alive), so
+        // rodio's drop warning would only ever fire at a clean shutdown.
+        handle.log_on_drop(false);
         let player = rodio::Player::connect_new(handle.mixer());
         player.set_volume(state.player_volume.get());
         let player = Arc::new(player);
@@ -429,6 +436,7 @@ impl Player {
 
         Ok(Self {
             player_handle: player,
+            _device_sink: handle,
             library,
             state,
             config: ConfigCells::new(config),
@@ -1150,72 +1158,77 @@ fn execute(
             load_current(player, state, persistence, cache_dir);
         }
         Command::SetPosition(pos) => {
-            let mut s = state.write().unwrap();
-            if s.playback_state == PlaybackState::Stopped || s.queue_empty() {
-                return;
-            }
-            if matches!(s.current(), Some(track) if pos > track.duration) {
-                drop(s);
+            let past_end = {
+                let s = state.read().unwrap();
+                if s.playback_state == PlaybackState::Stopped || s.queue_empty() {
+                    return;
+                }
+                matches!(s.current(), Some(track) if pos > track.duration)
+            };
+            if past_end {
                 skip_next_exec(player, state, persistence, cache_dir);
             } else {
-                // Sink ops stay under the state lock so no reader observes a position
-                // the sink has not applied. An empty sink gets the position anyway; the
-                // load path seeks to it.
+                // The sink seek runs with no lock held: `try_seek` waits on the audio
+                // callback, and holding the state lock across that wait would freeze
+                // every reader if the callback stalls. Publishing the position only
+                // after the sink applies it keeps the invariant readers care about:
+                // never a state position the sink has not reached. An empty sink gets
+                // the position anyway; the load path seeks to it.
                 if !player.empty()
                     && let Err(e) = player.try_seek(pos)
                 {
                     error!("Could not set player position: {e}");
                     // Prevent MPRIS from showing incorrect data if seek is not supported
                     #[cfg(feature = "mpris")]
-                    s.notify_seek_failed();
+                    state.write().unwrap().notify_seek_failed();
                     return;
                 }
-                s.set_player_position(pos);
+                state.write().unwrap().set_player_position(pos);
             }
         }
         Command::Seek(delta) => {
-            let mut s = state.write().unwrap();
-            let Some(current) = s.current().cloned() else {
-                return;
-            };
-            let base = s.player_position;
-            let target = match delta {
-                SignedDuration::Positive(positive_dur) => {
-                    let sum = positive_dur.saturating_add(base);
-                    if sum
-                        > current
-                            .duration
-                            .saturating_sub(Player::SEEK_ROUND_THRESHOLD)
-                    {
-                        None
-                    } else {
-                        trace!("Seeking player by {positive_dur:?}");
-                        Some(sum)
+            let target = {
+                let s = state.read().unwrap();
+                let Some(current) = s.current().cloned() else {
+                    return;
+                };
+                let base = s.player_position;
+                match delta {
+                    SignedDuration::Positive(positive_dur) => {
+                        let sum = positive_dur.saturating_add(base);
+                        if sum
+                            > current
+                                .duration
+                                .saturating_sub(Player::SEEK_ROUND_THRESHOLD)
+                        {
+                            None
+                        } else {
+                            trace!("Seeking player by {positive_dur:?}");
+                            Some(sum)
+                        }
                     }
-                }
-                SignedDuration::Negative(negative_dur) => {
-                    trace!("Seeking player by -{negative_dur:?}");
-                    let sub = base.saturating_sub(negative_dur);
-                    Some(if sub < Player::SEEK_ROUND_THRESHOLD {
-                        Duration::ZERO
-                    } else {
-                        sub
-                    })
+                    SignedDuration::Negative(negative_dur) => {
+                        trace!("Seeking player by -{negative_dur:?}");
+                        let sub = base.saturating_sub(negative_dur);
+                        Some(if sub < Player::SEEK_ROUND_THRESHOLD {
+                            Duration::ZERO
+                        } else {
+                            sub
+                        })
+                    }
                 }
             };
             match target {
-                None => {
-                    drop(s);
-                    skip_next_exec(player, state, persistence, cache_dir);
-                }
+                None => skip_next_exec(player, state, persistence, cache_dir),
                 Some(pos) => {
+                    // See `Command::SetPosition`: no lock across the sink's callback wait.
                     if !player.empty()
                         && let Err(e) = player.try_seek(pos)
                     {
                         error!("Could not set player position: {e}");
                         return;
                     }
-                    s.set_player_position(pos);
+                    state.write().unwrap().set_player_position(pos);
                 }
             }
         }
