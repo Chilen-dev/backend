@@ -28,7 +28,8 @@ use crate::{
     music_lib::{Library, Track, tracks_from_m3u8},
     persistence::Persistence,
     playback::state::persistence::{
-        RestoreError, background_save_state, restore_state_from_cache, save_state, state_file,
+        PlayerStateStored, RestoreError, background_save_state, read_cached_state, save_state,
+        state_file,
     },
 };
 
@@ -353,43 +354,32 @@ impl Player {
     ) -> Result<Self, crate::Error> {
         trace!("Initializing the playback module");
 
-        #[cfg(feature = "mpris")]
-        let result = restore_state_from_cache(
-            paths.cache_dir.clone(),
-            &library,
-            events.clone(),
-            mpris_connection.dispatch.clone(),
-        );
-        #[cfg(not(feature = "mpris"))]
-        let result = restore_state_from_cache(paths.cache_dir.clone(), &library, events.clone());
-
-        let state = match result {
-            Ok(state) => {
-                debug!("Restored player state from cache");
-                state
+        // Resolving the cached queue needs the library, which the indexer installs later.
+        let (pending_restore, cache_corrupt) = match read_cached_state(paths.cache_dir.clone()) {
+            Ok(stored) => {
+                if stored.is_some() {
+                    debug!("Decoded the cached player state; it applies once the library loads");
+                }
+                (stored, false)
             }
-            Err(restore_error) => {
-                // Only a corrupt cache file is overwritten with a fresh state after this; an I/O
-                // failure leaves the existing file untouched, since it is not known to be broken.
-                #[cfg(feature = "mpris")]
-                let state = PlayerState::empty(events.clone(), mpris_connection.dispatch.clone());
-                #[cfg(not(feature = "mpris"))]
-                let state = PlayerState::empty(events.clone());
-                if matches!(restore_error, RestoreError::Corrupt(_)) {
-                    debug!("Creating a new state and attempting to save it in cache");
-                    background_save_state(&persistence, state.clone(), paths.cache_dir.clone());
-                }
-                match restore_error {
-                    RestoreError::Unreadable(e) => {
-                        error!("Could not restore player state from cache: {e}")
-                    }
-                    RestoreError::Corrupt(e) => {
-                        error!("Player state cache is corrupt, recreating: {e}")
-                    }
-                }
-                state
+            Err(RestoreError::Unreadable(e)) => {
+                error!("Could not restore player state from cache: {e}");
+                (None, false)
+            }
+            Err(RestoreError::Corrupt(e)) => {
+                error!("Player state cache is corrupt, recreating: {e}");
+                (None, true)
             }
         };
+
+        #[cfg(feature = "mpris")]
+        let state = PlayerState::empty(events.clone(), mpris_connection.dispatch.clone());
+        #[cfg(not(feature = "mpris"))]
+        let state = PlayerState::empty(events.clone());
+        if cache_corrupt {
+            debug!("Creating a new state and attempting to save it in cache");
+            background_save_state(&persistence, state.clone(), paths.cache_dir.clone());
+        }
         trace!("Player state ready!");
 
         // TODO: This doesn't seem to default to the sample rate of the audio device?
@@ -420,10 +410,18 @@ impl Player {
             let state = state.clone();
             let cache_dir = paths.cache_dir.clone();
             let persistence = persistence.clone();
+            let library = library.clone();
             thread::Builder::new()
                 .name("playback_loop".to_owned())
                 .spawn(move || {
-                    playback_loop(player, state, cache_dir, persistence, command_receiver)
+                    playback_loop(
+                        player,
+                        state,
+                        cache_dir,
+                        persistence,
+                        library,
+                        command_receiver,
+                    )
                 })
         };
         let loop_handle = match loop_handle {
@@ -433,6 +431,25 @@ impl Player {
                 return Err(crate::Error::PlaybackLoopFailed(e.to_string()));
             }
         };
+
+        if let Some(stored) = pending_restore {
+            let ready = library.ready_receiver();
+            let sender = dispatch.clone();
+            if let Err(e) = thread::Builder::new()
+                .name("player_state_restore".to_owned())
+                .spawn(move || {
+                    // Wakes on the indexer's install, or errors when the library handle
+                    // is dropped without ever loading; either way nothing is overwritten.
+                    if ready.recv().is_err() {
+                        trace!("The library never loaded; keeping the cached player state");
+                    } else if sender.send(Command::RestoreStored(stored)).is_err() {
+                        trace!("The playback loop is gone; keeping the cached player state");
+                    }
+                })
+            {
+                error!("Couldn't start the player state restore: {e}");
+            }
+        }
 
         Ok(Self {
             player_handle: player,
@@ -931,6 +948,9 @@ enum Command {
     CycleLoopState,
     SetShuffleState(ShuffleState),
     ToggleShuffleState,
+    /// Applies the decoded cache once the library has loaded; sent by the one-shot
+    /// restore thread in [`Player::try_new`].
+    RestoreStored(PlayerStateStored),
     #[cfg(test)]
     Barrier(mpsc::Sender<()>),
     Shutdown,
@@ -941,6 +961,7 @@ fn playback_loop(
     state: Arc<RwLock<PlayerState>>,
     cache_dir: PathBuf,
     persistence: Persistence,
+    library: Arc<Library>,
     receiver: mpsc::Receiver<Command>,
 ) {
     // The player position is enqueued for persistence periodically, so a crash loses at most
@@ -965,7 +986,7 @@ fn playback_loop(
                 let _ = reply.send(());
             }
             Ok(command) => {
-                execute(&player, &state, &persistence, &cache_dir, command);
+                execute(&player, &state, &persistence, &cache_dir, &library, command);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 ticks_since_save += 1;
@@ -1025,6 +1046,7 @@ fn execute(
     state: &RwLock<PlayerState>,
     persistence: &Persistence,
     cache_dir: &Path,
+    library: &Library,
     command: Command,
 ) {
     match command {
@@ -1276,6 +1298,21 @@ fn execute(
                 player.stop();
                 player.clear();
             }
+        }
+        Command::RestoreStored(stored) => {
+            let applied = {
+                let mut s = state.write().unwrap();
+                stored.apply(&mut s, library)
+            };
+            if let Err(e) = applied {
+                // Not corruption: the cache file stays untouched so the next startup can
+                // try again against a loaded library.
+                error!("Could not apply the cached player state: {e}");
+                return;
+            }
+            info!("Restored the cached player state");
+            // The sink was created from the empty state's volume, not the restored one.
+            player.set_volume(state.read().unwrap().player_volume.get());
         }
         // Intercepted by the loop before execution; listed for exhaustiveness only.
         Command::Shutdown => return,

@@ -12,7 +12,7 @@ use std::{
     io::Write,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc},
     time::Duration,
 };
 
@@ -96,6 +96,9 @@ impl std::error::Error for Error {}
 #[derive(Debug)]
 pub struct Library {
     state: Arc<RwLock<Option<LibraryState>>>,
+    /// One-shot wakeups for consumers waiting on the first install; drained by the
+    /// indexer (and [`Library::install_for_tests`]) once the state lands.
+    ready: Arc<Mutex<Vec<mpsc::Sender<()>>>>,
     indexer: Indexer,
     config: Arc<ConfigCells>,
     paths: ResolvedPaths,
@@ -148,6 +151,7 @@ impl Library {
         persistence: Persistence,
     ) -> Result<Self, crate::Error> {
         let state = Arc::new(RwLock::new(None));
+        let ready = Arc::new(Mutex::new(Vec::new()));
         let config = Arc::new(ConfigCells::try_new(config)?);
 
         Ok(Self {
@@ -155,11 +159,13 @@ impl Library {
             indexer: Indexer::try_new(
                 config.clone(),
                 state,
+                ready.clone(),
                 events,
                 sorter,
                 paths.data_dir.clone(),
                 persistence.clone(),
             )?,
+            ready,
             config,
             paths,
             persistence,
@@ -174,11 +180,32 @@ impl Library {
         self.library_ref().is_ok()
     }
 
+    /// A one-shot signal for "the library state has landed": fires immediately if it
+    /// already has, otherwise when the indexer first installs it. If the library never
+    /// loads, the sender drops with this handle and the receiver errors instead of
+    /// blocking forever.
+    ///
+    /// The check and the registration happen under the state lock, so an install can
+    /// not slip between them and strand a waiter.
+    pub(crate) fn ready_receiver(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        let state = self.state.read().unwrap();
+        if state.is_some() {
+            let _ = tx.send(());
+        } else {
+            self.ready.lock().unwrap().push(tx);
+        }
+        rx
+    }
+
     /// Test-only: install a synchronously-loaded library, bypassing the indexer worker so
     /// tests never race the async load.
     #[cfg(test)]
     pub(crate) fn install_for_tests(&self, library: LibraryState) {
         *self.state.write().unwrap() = Some(library);
+        for tx in std::mem::take(&mut *self.ready.lock().unwrap()) {
+            let _ = tx.send(());
+        }
     }
 
     /// Reads the [`LibraryState`], acquiring the lock here so call sites cannot forget it.

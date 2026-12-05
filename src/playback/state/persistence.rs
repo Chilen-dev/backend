@@ -4,10 +4,7 @@ use log::{error, trace, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Serializer};
 
-#[cfg(feature = "mpris")]
-use crate::playback::mpris::MprisDispatch;
 use crate::{
-    event_pipeline::EventPipeline,
     music_lib::{self, Library, Track, TrackId},
     persistence::Persistence,
     playback::{
@@ -21,7 +18,7 @@ pub(crate) fn state_file(mut cache_dir: PathBuf) -> PathBuf {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PlayerStateStored {
+pub(crate) struct PlayerStateStored {
     position: usize,
     player_position: Duration,
     player_volume: PlayerVolume,
@@ -60,12 +57,15 @@ impl PlayerStateStored {
 }
 
 impl PlayerStateStored {
-    pub fn restore(
-        self,
+    /// Resolves the stored ids against the loaded library and writes the result into
+    /// `state`, leaving its event pipeline and MPRIS dispatch untouched.
+    ///
+    /// Notifications fire last, so listeners never observe a half-applied state.
+    pub(crate) fn apply(
+        &self,
+        state: &mut PlayerState,
         library: &Library,
-        events: EventPipeline,
-        #[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch,
-    ) -> Result<PlayerState, music_lib::Error> {
+    ) -> Result<(), music_lib::Error> {
         let (tracks, shuffled_track_indices) = {
             let result = library.find_tracks_by_ids(&self.track_ids)?;
             if !result.unmatched.is_empty() {
@@ -73,10 +73,10 @@ impl PlayerStateStored {
                 let indices = result.matched.iter().enumerate().map(|(i, _)| i).collect();
                 (result.matched, indices)
             } else {
-                let mut indices_deduped = self.shuffled_track_indices;
+                let mut indices_deduped = self.shuffled_track_indices.clone();
                 indices_deduped.dedup();
                 if result.matched.len() == indices_deduped.len()
-                    && indices_deduped.iter().max().unwrap_or(&0) < &result.matched.len()
+                    && indices_deduped.iter().copied().max().unwrap_or(0) < result.matched.len()
                 {
                     (result.matched, indices_deduped)
                 } else {
@@ -90,21 +90,19 @@ impl PlayerStateStored {
         } else {
             PlaybackState::Paused
         };
-        let position = self.position.min(tracks.len().saturating_sub(1));
-        Ok(PlayerState {
-            position,
-            player_position: self.player_position,
-            player_volume: self.player_volume,
-            playback_state,
-            tracks,
-            shuffled_track_indices,
-            queue_source: self.queue_source,
-            shuffle_state: self.shuffle_state,
-            loop_state: self.loop_state,
-            events,
-            #[cfg(feature = "mpris")]
-            mpris_dispatch,
-        })
+        state.position = self.position.min(tracks.len().saturating_sub(1));
+        state.player_position = self.player_position;
+        state.player_volume = self.player_volume;
+        state.tracks = tracks;
+        state.shuffled_track_indices = shuffled_track_indices;
+        state.queue_source = self.queue_source.clone();
+        state.shuffle_state = self.shuffle_state;
+        state.loop_state = self.loop_state;
+        state.set_playback_state(playback_state);
+        if !state.tracks.is_empty() {
+            state.on_track_changed();
+        }
+        Ok(())
     }
 }
 
@@ -158,15 +156,15 @@ impl std::fmt::Display for RestoreError {
 
 impl std::error::Error for RestoreError {}
 
-pub(crate) fn restore_state_from_cache(
+/// Reads the cached player state without touching the library: `Ok(None)` when there is
+/// no cache file. Resolving the queue happens later, via [`PlayerStateStored::apply`],
+/// once the library has loaded, so a library that is still indexing never fails this.
+pub(crate) fn read_cached_state(
     cache_dir: PathBuf,
-    library: &Library,
-    events: EventPipeline,
-    #[cfg(feature = "mpris")] mpris_dispatch: MprisDispatch,
-) -> Result<PlayerState, RestoreError> {
+) -> Result<Option<PlayerStateStored>, RestoreError> {
     let state_file = state_file(cache_dir);
 
-    trace!("Restoring player state from {state_file:?}");
+    trace!("Reading player state from {state_file:?}");
 
     let state_exists = match state_file.try_exists() {
         Ok(exists) => exists,
@@ -176,43 +174,23 @@ pub(crate) fn restore_state_from_cache(
         }
     };
 
-    if state_exists {
-        let data = match read(state_file) {
-            Ok(data) => data,
-            Err(e) => {
-                error!("Could not read the player state cache: {e}");
-                return Err(RestoreError::Unreadable(e.to_string()));
-            }
-        };
+    if !state_exists {
+        return Ok(None);
+    }
 
-        let state_raw = match PlayerStateStored::deserialize(&mut Deserializer::from_slice(&data)) {
-            Ok(data) => data,
-            Err(e) => {
-                error!("Could not decode the contents of the player state file: {e}");
-                return Err(RestoreError::Corrupt(e.to_string()));
-            }
-        };
-
-        #[cfg(feature = "mpris")]
-        let result = state_raw.restore(library, events, mpris_dispatch);
-        #[cfg(not(feature = "mpris"))]
-        let result = state_raw.restore(library, events);
-
-        match result {
-            Ok(state) => Ok(state),
-            Err(e) => {
-                error!("Could not restore player state from cache: {e}");
-                Err(RestoreError::Corrupt(e.to_string()))
-            }
+    let data = match read(state_file) {
+        Ok(data) => data,
+        Err(e) => {
+            error!("Could not read the player state cache: {e}");
+            return Err(RestoreError::Unreadable(e.to_string()));
         }
-    } else {
-        #[cfg(feature = "mpris")]
-        {
-            Ok(PlayerState::empty(events, mpris_dispatch))
-        }
-        #[cfg(not(feature = "mpris"))]
-        {
-            Ok(PlayerState::empty(events))
+    };
+
+    match PlayerStateStored::deserialize(&mut Deserializer::from_slice(&data)) {
+        Ok(stored) => Ok(Some(stored)),
+        Err(e) => {
+            error!("Could not decode the contents of the player state file: {e}");
+            Err(RestoreError::Corrupt(e.to_string()))
         }
     }
 }

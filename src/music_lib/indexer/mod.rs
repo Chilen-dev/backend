@@ -46,6 +46,7 @@ impl Indexer {
     pub(crate) fn try_new(
         config: Arc<music_lib::ConfigCells>,
         library: Arc<RwLock<Option<LibraryState>>>,
+        ready: Arc<Mutex<Vec<mpsc::Sender<()>>>>,
         events: EventPipeline,
         sorter: Sorter,
         data_dir: PathBuf,
@@ -62,6 +63,7 @@ impl Indexer {
                         receiver,
                         config,
                         library,
+                        ready,
                         events,
                         sorter,
                         data_dir,
@@ -86,10 +88,12 @@ impl Indexer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn indexer_dispatch(
     receiver: mpsc::Receiver<Task>,
     config: Arc<music_lib::ConfigCells>,
     library: Arc<RwLock<Option<LibraryState>>>,
+    ready: Arc<Mutex<Vec<mpsc::Sender<()>>>>,
     events: EventPipeline,
     sorter: Sorter,
     data_dir: PathBuf,
@@ -108,6 +112,12 @@ fn indexer_dispatch(
                 ) {
                     Ok(new_lib) => {
                         *library.write().unwrap() = Some(new_lib.clone());
+                        // Wake anyone waiting for the first install. A waiter either saw
+                        // the state above and resolved on its own, or registered under
+                        // the read lock before this write, so no wakeup can be lost.
+                        for tx in std::mem::take(&mut *ready.lock().unwrap()) {
+                            let _ = tx.send(());
+                        }
                         let _ = save_library(&persistence, new_lib, data_dir.clone());
                     }
                     Err(e) => {
