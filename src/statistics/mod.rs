@@ -38,12 +38,16 @@ pub struct Statistics {
     handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
-// TODO: The statistics mechanism must be aware of this so as not to carry stats from the previous day to the next one.
 /// Returns the path of the statistics file for the day `time` falls on.
 ///
 /// Statistics are collected per day: as time passes, one file would grow larger and
 /// larger, leading to all sorts of issues, so one file per day completely alleviates
-/// this issue by keeping every write small and sealed days immutable.
+/// this issue by keeping every write small and sealed days immutable. The day is the
+/// UTC day since the Unix epoch.
+///
+/// Each file is a full snapshot as of its last write that day: state intentionally
+/// carries across days, and the payload's exact timestamps make any window derivable
+/// (newest file = current truth; file N minus file N-1 = that day's activity).
 fn stats_file_path(base: &Path, time: SystemTime) -> PathBuf {
     let days = time
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -245,8 +249,9 @@ fn stats_loop(
             }
             Command::LibraryChanged => {
                 if let Some(library) = &library {
-                    if let Some(library) = library.state.read().unwrap().clone() {
-                        state.write().unwrap().set_library_contents(library.into());
+                    let live = library.state.read().unwrap();
+                    if let Some(live) = live.as_ref() {
+                        state.write().unwrap().set_library_contents(live);
                     } else {
                         error!("The library state is not initialized");
                     }

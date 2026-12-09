@@ -7,7 +7,7 @@ use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    music_lib::{LibraryStateStored, TrackId},
+    music_lib::{LibraryItem, LibraryState, PlaylistId, TrackId},
     playback::QueueSource,
 };
 
@@ -56,12 +56,99 @@ struct QueueEvent {
     at: SystemTime,
 }
 
+/// One playlist as recorded in a snapshot: the durable id for identity, the name for
+/// display (and rename history across snapshots).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PlaylistRef {
+    id: PlaylistId,
+    name: String,
+}
+
+/// The favorites recorded in a snapshot, split per kind so a count is one `len()`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct FavoritesRef {
+    tracks: Vec<TrackId>,
+    playlists: Vec<PlaylistRef>,
+    albums: Vec<String>,
+    artists: Vec<String>,
+    genres: Vec<String>,
+}
+
+/// A point-in-time copy of the library's shape: every list a frontend might count or
+/// chart over time. Counts derive from these lists at query time, and day deltas
+/// between sealed snapshot files give per-day counts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LibrarySnapshot {
+    tracks: Vec<TrackId>,
+    albums: Vec<String>,
+    artists: Vec<String>,
+    genres: Vec<String>,
+    playlists: Vec<PlaylistRef>,
+    favorites: FavoritesRef,
+}
+
+impl LibrarySnapshot {
+    /// Copies the library's shape out of the live state while its read lock is held:
+    /// lists only, never the index maps, so an event costs kilobytes instead of a
+    /// full-state clone.
+    pub(super) fn capture(live: &LibraryState) -> Self {
+        let mut favorites = FavoritesRef::default();
+        for item in &live.favorites {
+            match item {
+                LibraryItem::Track(track) => favorites.tracks.push(track.track_id()),
+                LibraryItem::Playlist(playlist) => favorites.playlists.push(PlaylistRef {
+                    id: playlist.playlist_id(),
+                    name: playlist.name.to_string(),
+                }),
+                LibraryItem::Album(album) => favorites.albums.push(album.title.to_string()),
+                LibraryItem::Artist(artist) => favorites.artists.push(artist.name.to_string()),
+                LibraryItem::Genre(genre) => favorites.genres.push(genre.name.to_string()),
+            }
+        }
+        // The favorites set is unordered: sort so identical contents serialize to
+        // identical bytes and the saver's unchanged-write gate actually skips.
+        favorites.tracks.sort_unstable();
+        favorites.playlists.sort_by(|a, b| a.name.cmp(&b.name));
+        favorites.albums.sort_unstable();
+        favorites.artists.sort_unstable();
+        favorites.genres.sort_unstable();
+
+        Self {
+            tracks: live.tracks.iter().map(|track| track.track_id()).collect(),
+            albums: live
+                .albums
+                .iter()
+                .map(|album| album.title.to_string())
+                .collect(),
+            artists: live
+                .artists
+                .iter()
+                .map(|artist| artist.name.to_string())
+                .collect(),
+            genres: live
+                .genres
+                .iter()
+                .map(|genre| genre.name.to_string())
+                .collect(),
+            playlists: live
+                .playlists
+                .iter()
+                .map(|playlist| PlaylistRef {
+                    id: playlist.playlist_id(),
+                    name: playlist.name.to_string(),
+                })
+                .collect(),
+            favorites,
+        }
+    }
+}
+
 /// Contains the transient state + the data to be saved on disk.
 #[derive(Debug, Clone)]
 pub(super) struct State {
     transient: TransientState,
     /// The contents of the music library. Can be `None` if the library isn't initialized yet.
-    library_contents: Option<LibraryStateStored>,
+    library_contents: Option<LibrarySnapshot>,
     listening_duration: HashMap<TrackId, ListeningInfo>,
     /// Recorded queue starts, oldest first, capped at [`QUEUE_EVENT_CAP`].
     queue_events: Vec<QueueEvent>,
@@ -159,11 +246,12 @@ impl State {
         }
     }
 
-    /// Replaces the stored library snapshot with the current contents.
+    /// Replaces the stored library snapshot, captured from the live state under a
+    /// borrow (lists only, no full-state clone).
     ///
     /// Callers skip this while the library is still loading; the next change retries.
-    pub fn set_library_contents(&mut self, library: LibraryStateStored) {
-        self.library_contents = Some(library);
+    pub fn set_library_contents(&mut self, live: &LibraryState) {
+        self.library_contents = Some(LibrarySnapshot::capture(live));
     }
 
     /// Records that a queue started: one event per queue start, not per track.
@@ -178,7 +266,7 @@ impl State {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StateStored {
-    library_contents: Option<LibraryStateStored>,
+    library_contents: Option<LibrarySnapshot>,
     listening_duration: HashMap<TrackId, ListeningInfo>,
     /// Defaults, so files written before queue events existed still load.
     #[serde(default)]
@@ -199,7 +287,7 @@ impl From<&State> for StateStored {
 mod tests {
     use super::*;
 
-    use crate::music_lib::{LibraryState, LibraryStateStored, PlaylistId};
+    use crate::music_lib::{LibraryState, PlaylistId};
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -294,15 +382,17 @@ mod tests {
             .find_playlist_by_name("keeper")
             .expect("missing")
             .playlist_id();
-        state.set_library_contents(LibraryStateStored::from(lib));
+        state.set_library_contents(&lib);
 
         let stored = StateStored::from(&state);
         let bytes = serde_json::to_vec(&stored).expect("serialize");
         let restored: StateStored = serde_json::from_slice(&bytes).expect("deserialize");
 
         let snapshot = restored.library_contents.expect("snapshot kept");
-        let json = serde_json::to_string(&snapshot).expect("snapshot json");
-        assert!(json.contains("keeper"), "the playlist rides along");
-        assert!(json.contains(&id.0.to_string()), "so does its durable id");
+        assert_eq!(snapshot.playlists.len(), 1);
+        assert_eq!(snapshot.playlists[0].name, "keeper");
+        assert_eq!(snapshot.playlists[0].id, id, "the durable id rides along");
+        assert!(snapshot.tracks.is_empty());
+        assert!(snapshot.favorites.tracks.is_empty());
     }
 }
