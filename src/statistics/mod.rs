@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 enum Command {
     Played { track: TrackId, queue: QueueSource },
     Paused,
+    Heartbeat,
     Shutdown,
 }
 
@@ -171,11 +172,16 @@ impl Statistics {
     pub(crate) fn paused(&self) {
         let _ = self.dispatch.send(Command::Paused);
     }
+
+    /// Playback continued: closes the open listening span so a later sleep or silent
+    /// stop cannot grow it into hours of dead air.
+    pub(crate) fn heartbeat(&self) {
+        let _ = self.dispatch.send(Command::Heartbeat);
+    }
 }
 
 fn state_bytes(state: &Arc<RwLock<State>>) -> Option<Vec<u8>> {
-    let state = state.read().unwrap().clone();
-    let stored = StateStored::from(state);
+    let stored = StateStored::from(&*state.read().unwrap());
     let mut bytes = Vec::new();
     if let Err(e) = stored.serialize(&mut serde_json::Serializer::new(&mut bytes)) {
         error!("Could not serialize the statistics data: {e}");
@@ -204,6 +210,10 @@ fn stats_loop(
             Command::Paused => {
                 let mut state = state.write().unwrap();
                 state.paused(now);
+            }
+            Command::Heartbeat => {
+                let mut state = state.write().unwrap();
+                state.heartbeat(now);
             }
             Command::Shutdown => {
                 break;

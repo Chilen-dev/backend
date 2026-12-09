@@ -981,9 +981,15 @@ fn playback_loop(
     // saves, so the cost is negligible; paused sessions skip the periodic save entirely.
     const POSITION_SAVE_TICKS: u32 = 100;
 
+    // The statistics module is heartbeated this often while playing: short listening
+    // spans let its gap rule tell real listening from a device that slept while the
+    // clock kept ticking.
+    const HEARTBEAT_TICKS: u32 = 300; // 30 s at SLEEP_DURATION
+
     /// The duration between ticks.
     const SLEEP_DURATION: Duration = Duration::from_millis(100);
     let mut ticks_since_save: u32 = 0;
+    let mut ticks_since_heartbeat: u32 = 0;
 
     loop {
         // Commands execute the moment they arrive; the timeout only fires the periodic
@@ -1012,6 +1018,13 @@ fn playback_loop(
                 ticks_since_save += 1;
                 #[cfg(not(test))]
                 run_tick(&player, &state, &statistics, &persistence, &cache_dir);
+                ticks_since_heartbeat += 1;
+                if ticks_since_heartbeat >= HEARTBEAT_TICKS {
+                    ticks_since_heartbeat = 0;
+                    if state.read().unwrap().is_playing() {
+                        statistics.heartbeat();
+                    }
+                }
                 if ticks_since_save >= POSITION_SAVE_TICKS {
                     let snapshot = {
                         let s = state.read().unwrap();
