@@ -95,7 +95,7 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct Library {
-    state: Arc<RwLock<Option<LibraryState>>>,
+    pub(crate) state: Arc<RwLock<Option<LibraryState>>>,
     /// One-shot wakeups for consumers waiting on the first install; drained by the
     /// indexer (and [`Library::install_for_tests`]) once the state lands.
     ready: Arc<Mutex<Vec<mpsc::Sender<()>>>>,

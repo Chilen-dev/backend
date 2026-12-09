@@ -12,7 +12,7 @@ use crate::music_lib::{
 ///
 /// **Durable**: minted randomly once and persisted with the playlist, so it stays the
 /// same across sessions, reindexes, and renames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PlaylistId(pub(crate) u64);
 

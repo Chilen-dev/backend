@@ -396,12 +396,12 @@ impl LibraryState {
         let mut unavailable_favorites = HashSet::new();
         for favorite in &loaded.favorites {
             match favorite {
-                LibraryItemStored::Playlist(name) => match lib.find_playlist_by_name(name) {
+                LibraryItemStored::Playlist(id) => match lib.find_playlist_by_id(*id) {
                     Some(playlist) => {
                         favorites.insert(playlist.clone().into());
                     }
                     None => {
-                        unavailable_favorites.insert(LibraryItemStored::Playlist(name.to_string()));
+                        unavailable_favorites.insert(LibraryItemStored::Playlist(*id));
                     }
                 },
                 LibraryItemStored::Album(title) => match lib.find_album(title) {
@@ -850,7 +850,7 @@ impl LibraryState {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) enum LibraryItemStored {
     Track(TrackId),
-    Playlist(String),
+    Playlist(PlaylistId),
     Album(String),
     Artist(String),
     Genre(String),
@@ -860,7 +860,7 @@ impl From<LibraryItem> for LibraryItemStored {
     fn from(value: LibraryItem) -> Self {
         match value {
             LibraryItem::Track(track) => Self::Track(track.track_id()),
-            LibraryItem::Playlist(playlist) => Self::Playlist(playlist.name.clone().into_string()),
+            LibraryItem::Playlist(playlist) => Self::Playlist(playlist.playlist_id()),
             LibraryItem::Album(album) => Self::Album(album.title.clone().into_string()),
             LibraryItem::Artist(artist) => Self::Artist(artist.name.clone().into_string()),
             LibraryItem::Genre(genre) => Self::Genre(genre.name.clone().into_string()),

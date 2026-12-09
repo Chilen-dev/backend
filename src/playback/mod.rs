@@ -1151,6 +1151,7 @@ fn execute(
                 let track = s.current().map(|t| t.track_id());
                 if let Some(track) = track {
                     s.set_playback_state(PlaybackState::Playing);
+                    statistics.queue_started(s.queue_source.clone());
                     statistics.played(track, s.queue_source.clone());
                     true
                 } else {
@@ -1170,6 +1171,9 @@ fn execute(
             {
                 let mut s = state.write().unwrap();
                 s.set_queue(queue);
+                if !s.queue_empty() {
+                    statistics.queue_started(s.queue_source.clone());
+                }
             }
             statistics.paused();
             player.stop();

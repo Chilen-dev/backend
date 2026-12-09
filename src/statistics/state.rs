@@ -6,7 +6,10 @@ use std::{
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 
-use crate::{music_lib::TrackId, playback::QueueSource};
+use crate::{
+    music_lib::{LibraryStateStored, TrackId},
+    playback::QueueSource,
+};
 
 /// The largest gap that still counts as listening when a span is credited.
 ///
@@ -15,6 +18,11 @@ use crate::{music_lib::TrackId, playback::QueueSource};
 /// stopped with the clock still ticking, and crediting it could inflate a track with
 /// hours of dead air.
 const MAX_EVENT_GAP: Duration = Duration::from_secs(120);
+
+/// How many queue-start events stay in the list. Queue starts are rare compared to
+/// track plays (tens per day), so this covers months; it also bounds the serialized
+/// state the 30 s saver rewrites during playback.
+const QUEUE_EVENT_CAP: usize = 2_000;
 
 /// Used to track the current state of the player. Not saved on disk.
 #[derive(Debug, Clone)]
@@ -40,9 +48,12 @@ struct ListeningInfo {
     last_played: SystemTime,
 }
 
+/// One recorded start of a queue: "this library item was played", with
+/// its exact start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LibraryContents {
-    tracks: Vec<TrackId>,
+struct QueueEvent {
+    queue: QueueSource,
+    at: SystemTime,
 }
 
 /// Contains the transient state + the data to be saved on disk.
@@ -50,8 +61,10 @@ struct LibraryContents {
 pub(super) struct State {
     transient: TransientState,
     /// The contents of the music library. Can be `None` if the library isn't initialized yet.
-    library_contents: Option<LibraryContents>,
+    library_contents: Option<LibraryStateStored>,
     listening_duration: HashMap<TrackId, ListeningInfo>,
+    /// Recorded queue starts, oldest first, capped at [`QUEUE_EVENT_CAP`].
+    queue_events: Vec<QueueEvent>,
 }
 
 impl State {
@@ -61,6 +74,7 @@ impl State {
             transient: TransientState::empty(),
             library_contents: None,
             listening_duration: HashMap::new(),
+            queue_events: Vec::new(),
         }
     }
 
@@ -69,6 +83,7 @@ impl State {
             transient: TransientState::empty(),
             library_contents: stored.library_contents,
             listening_duration: stored.listening_duration,
+            queue_events: stored.queue_events,
         }
     }
 
@@ -147,15 +162,27 @@ impl State {
     /// Replaces the stored library snapshot with the current contents.
     ///
     /// Callers skip this while the library is still loading; the next change retries.
-    pub fn set_library_contents(&mut self, tracks: Vec<TrackId>) {
-        self.library_contents = Some(LibraryContents { tracks });
+    pub fn set_library_contents(&mut self, library: LibraryStateStored) {
+        self.library_contents = Some(library);
+    }
+
+    /// Records that a queue started: one event per queue start, not per track.
+    pub fn queue_started(&mut self, queue: QueueSource, now: SystemTime) {
+        self.queue_events.push(QueueEvent { queue, at: now });
+        if self.queue_events.len() > QUEUE_EVENT_CAP {
+            let excess = self.queue_events.len() - QUEUE_EVENT_CAP;
+            self.queue_events.drain(0..excess);
+        }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StateStored {
-    library_contents: Option<LibraryContents>,
+    library_contents: Option<LibraryStateStored>,
     listening_duration: HashMap<TrackId, ListeningInfo>,
+    /// Defaults, so files written before queue events existed still load.
+    #[serde(default)]
+    queue_events: Vec<QueueEvent>,
 }
 
 impl From<&State> for StateStored {
@@ -163,6 +190,7 @@ impl From<&State> for StateStored {
         Self {
             library_contents: value.library_contents.clone(),
             listening_duration: value.listening_duration.clone(),
+            queue_events: value.queue_events.clone(),
         }
     }
 }
@@ -170,6 +198,8 @@ impl From<&State> for StateStored {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::music_lib::PlaylistId;
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -210,16 +240,47 @@ mod tests {
     }
 
     #[test]
-    fn library_contents_snapshot_roundtrips() {
+    fn queue_starts_are_recorded_with_timestamps_and_roundtrip() {
         let mut state = State::empty();
-        assert!(state.library_contents.is_none());
+        state.queue_started(
+            QueueSource::Playlist {
+                id: PlaylistId(7),
+                name: "mix".into(),
+            },
+            at(12_345),
+        );
+        state.queue_started(QueueSource::Library, at(12_400));
 
-        state.set_library_contents(vec![TrackId(3), TrackId(4)]);
+        assert_eq!(state.queue_events.len(), 2);
 
         let stored = StateStored::from(&state);
+        let bytes = serde_json::to_vec(&stored).expect("serialize");
+        let restored: StateStored = serde_json::from_slice(&bytes).expect("deserialize");
+
+        assert_eq!(restored.queue_events.len(), 2);
+        assert_eq!(restored.queue_events[0].at, at(12_345));
         assert_eq!(
-            stored.library_contents.map(|contents| contents.tracks),
-            Some(vec![TrackId(3), TrackId(4)])
+            restored.queue_events[0].queue,
+            QueueSource::Playlist {
+                id: PlaylistId(7),
+                name: "mix".into()
+            },
+            "the durable playlist id survives the roundtrip"
+        );
+    }
+
+    #[test]
+    fn queue_events_are_capped_oldest_first() {
+        let mut state = State::empty();
+        for i in 0..(QUEUE_EVENT_CAP as u64 + 1) {
+            state.queue_started(QueueSource::Library, at(i));
+        }
+
+        assert_eq!(state.queue_events.len(), QUEUE_EVENT_CAP);
+        assert_eq!(
+            state.queue_events[0].at,
+            at(1),
+            "the oldest event is dropped first"
         );
     }
 }

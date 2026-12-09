@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 enum Command {
     Played { track: TrackId, queue: QueueSource },
+    QueueStarted(QueueSource),
     Paused,
     Heartbeat,
     AttachLibrary(Arc<Library>),
@@ -191,6 +192,12 @@ impl Statistics {
     pub(crate) fn library_changed(&self) {
         let _ = self.dispatch.send(Command::LibraryChanged);
     }
+
+    /// A queue started: recorded as an explicit queue-set event ("this playlist was
+    /// played"), separate from the per-track listening spans.
+    pub(crate) fn queue_started(&self, queue: QueueSource) {
+        let _ = self.dispatch.send(Command::QueueStarted(queue));
+    }
 }
 
 fn state_bytes(state: &Arc<RwLock<State>>) -> Option<Vec<u8>> {
@@ -221,6 +228,10 @@ fn stats_loop(
                 let mut state = state.write().unwrap();
                 state.played(track, queue, now);
             }
+            Command::QueueStarted(queue) => {
+                let mut state = state.write().unwrap();
+                state.queue_started(queue, now);
+            }
             Command::Paused => {
                 let mut state = state.write().unwrap();
                 state.paused(now);
@@ -232,16 +243,17 @@ fn stats_loop(
             Command::AttachLibrary(attached) => {
                 library = Some(attached);
             }
-            Command::LibraryChanged => match library.as_ref() {
-                Some(library) => match library.tracks() {
-                    Ok(tracks) => {
-                        let ids = tracks.iter().map(|track| track.track_id()).collect();
-                        state.write().unwrap().set_library_contents(ids);
+            Command::LibraryChanged => {
+                if let Some(library) = &library {
+                    if let Some(library) = library.state.read().unwrap().clone() {
+                        state.write().unwrap().set_library_contents(library.into());
+                    } else {
+                        error!("The library state is not initialized");
                     }
-                    Err(e) => debug!("Could not snapshot the library contents: {e}"),
-                },
-                None => debug!("Ignoring a library change before the library was attached"),
-            },
+                } else {
+                    error!("The library handle was never assigned");
+                }
+            }
             Command::Shutdown => {
                 break;
             }
