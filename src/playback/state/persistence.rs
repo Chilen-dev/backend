@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Serializer};
 
 use crate::{
-    music_lib::{self, Library, PlaylistId, Track, TrackId},
+    music_lib::{self, Library, Track, TrackId},
     persistence::Persistence,
     playback::{
         Error, LoopState, PlaybackState, PlayerState, PlayerVolume, QueueSource, ShuffleState,
@@ -96,18 +96,6 @@ impl PlayerStateStored {
         state.tracks = tracks;
         state.shuffled_track_indices = shuffled_track_indices;
         state.queue_source = self.queue_source.clone();
-        // Files written before queue sources carried a playlist id hold the default; a
-        // name lookup restores the real one. A miss keeps the stored values: the
-        // playlist may have been renamed while the backend was off.
-        if let QueueSource::Playlist { id, name } = state.queue_source.clone()
-            && id == PlaylistId::default()
-            && let Ok(playlist) = library.find_playlist_by_name(&name)
-        {
-            state.queue_source = QueueSource::Playlist {
-                id: playlist.playlist_id(),
-                name,
-            };
-        }
         state.shuffle_state = self.shuffle_state;
         state.loop_state = self.loop_state;
         state.set_playback_state(playback_state);

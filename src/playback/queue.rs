@@ -81,18 +81,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_playlist_sources_parse_without_an_id() {
-        // player-state files written before queue sources carried an id.
-        let legacy = br#"{"Playlist":{"name":"old"}}"#;
-        let source: QueueSource = serde_json::from_slice(legacy).expect("legacy parses");
+    fn playlist_sources_roundtrip_with_their_id() {
+        let source = QueueSource::Playlist {
+            id: PlaylistId(1_234),
+            name: "mix".into(),
+        };
 
-        assert_eq!(
-            source,
-            QueueSource::Playlist {
-                id: PlaylistId::default(),
-                name: "old".into()
-            }
-        );
+        let bytes = serde_json::to_vec(&source).expect("serialize");
+        let parsed: QueueSource = serde_json::from_slice(&bytes).expect("deserialize");
+
+        assert_eq!(parsed, source, "the durable id rides the player-state wire");
     }
 }
 
@@ -111,10 +109,7 @@ pub enum QueueSource {
     /// A specific playlist was played.
     Playlist {
         /// The playlist's durable id, so rename-sensitive records (statistics' queue-set
-        /// events) survive renames. `None`-defaulted on the wire: files written before
-        /// this field existed parse, and the backend re-resolves the id by name at
-        /// restore time.
-        #[serde(default)]
+        /// events) survive renames.
         id: PlaylistId,
         name: String,
     },

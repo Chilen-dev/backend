@@ -155,24 +155,6 @@ fn playlist_ids_survive_a_save_and_reload() {
 }
 
 #[test]
-fn legacy_playlists_without_ids_mint_once_and_stick() {
-    // Written before ids were persisted: no `id` field at all.
-    let legacy = br#"{"playlists":[{"name":"old","track_ids":[]}],"favorites":[]}"#;
-    let stored: LibraryStateStored = serde_json::from_slice(legacy).expect("legacy parses");
-    let lib = LibraryState::load(stored, Vec::new(), EventPipeline::mock(), Sorter::none());
-    let id = lib.find_playlist_by_name("old").expect("missing").id;
-
-    let bytes = serde_json::to_vec(&LibraryStateStored::from(lib)).expect("serialize");
-    let reparsed: LibraryStateStored = serde_json::from_slice(&bytes).expect("deserialize");
-    assert!(
-        String::from_utf8_lossy(&bytes).contains("\"id\":"),
-        "the minted id is written back"
-    );
-    let lib = LibraryState::load(reparsed, Vec::new(), EventPipeline::mock(), Sorter::none());
-    assert_eq!(lib.find_playlist_by_name("old").expect("missing").id, id);
-}
-
-#[test]
 fn renaming_keeps_the_playlist_id() {
     let mut lib = LibraryState::new_testing(Vec::new());
     lib.create_playlist("before", None)

@@ -199,7 +199,7 @@ impl From<&State> for StateStored {
 mod tests {
     use super::*;
 
-    use crate::music_lib::PlaylistId;
+    use crate::music_lib::{LibraryState, LibraryStateStored, PlaylistId};
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -282,5 +282,27 @@ mod tests {
             at(1),
             "the oldest event is dropped first"
         );
+    }
+
+    #[test]
+    fn library_snapshot_survives_the_state_roundtrip() {
+        let mut state = State::empty();
+        let mut lib = LibraryState::new_testing(Vec::new());
+        lib.create_playlist("keeper", None)
+            .expect("Couldn't create");
+        let id = lib
+            .find_playlist_by_name("keeper")
+            .expect("missing")
+            .playlist_id();
+        state.set_library_contents(LibraryStateStored::from(lib));
+
+        let stored = StateStored::from(&state);
+        let bytes = serde_json::to_vec(&stored).expect("serialize");
+        let restored: StateStored = serde_json::from_slice(&bytes).expect("deserialize");
+
+        let snapshot = restored.library_contents.expect("snapshot kept");
+        let json = serde_json::to_string(&snapshot).expect("snapshot json");
+        assert!(json.contains("keeper"), "the playlist rides along");
+        assert!(json.contains(&id.0.to_string()), "so does its durable id");
     }
 }

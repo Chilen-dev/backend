@@ -12,7 +12,7 @@ use crate::music_lib::{
 ///
 /// **Durable**: minted randomly once and persisted with the playlist, so it stays the
 /// same across sessions, reindexes, and renames.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PlaylistId(pub(crate) u64);
 
@@ -49,13 +49,12 @@ impl Playlist {
         }
         let duration = result.matched.iter().map(|t| t.duration).sum();
 
-        let id = loaded.id.unwrap_or_else(PlaylistId::mint);
         Self {
             name: loaded.name.into(),
             tracks: result.matched.into(),
             duration,
             unmatched: result.unmatched.into(),
-            id,
+            id: loaded.id,
         }
     }
 
@@ -114,11 +113,7 @@ impl Playlist {
 pub(crate) struct PlaylistStored {
     name: String,
     track_ids: Vec<TrackId>,
-    /// The durable id. `None` only in files written before ids were persisted: such
-    /// playlists get a fresh random mint at load and the id is written back on the
-    /// next save.
-    #[serde(default)]
-    id: Option<PlaylistId>,
+    id: PlaylistId,
 }
 
 impl From<Playlist> for PlaylistStored {
@@ -128,7 +123,7 @@ impl From<Playlist> for PlaylistStored {
         Self {
             name: value.name.to_string(),
             track_ids,
-            id: Some(value.id),
+            id: value.id,
         }
     }
 }
