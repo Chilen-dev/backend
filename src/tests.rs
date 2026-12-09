@@ -11,6 +11,7 @@ use crate::{
     event_pipeline::EventPipeline,
     music_lib::{self, Config as MusicLibConfig, ConfigCells, Library, Track, sorting::Sorter},
     playback::{Config as PlaybackConfig, Player},
+    statistics::Statistics,
 };
 
 #[cfg(feature = "mpris")]
@@ -114,6 +115,7 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
             library,
             EventPipeline::mock(),
             paths,
+            Arc::new(Statistics::mock()),
             crate::persistence::Persistence::try_new().expect("Couldn't create the test saver"),
             &connection,
         )
@@ -124,6 +126,7 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
             library,
             EventPipeline::mock(),
             paths,
+            Arc::new(Statistics::mock()),
             crate::persistence::Persistence::try_new().expect("Couldn't create the test saver"),
         )
         .expect("Couldn't create the test player");

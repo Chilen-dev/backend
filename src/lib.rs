@@ -3,6 +3,7 @@ pub(crate) mod event_pipeline;
 pub mod music_lib;
 pub(crate) mod persistence;
 pub mod playback;
+pub mod statistics;
 #[cfg(test)]
 mod tests;
 pub(crate) mod utils;
@@ -19,6 +20,7 @@ use crate::{
     event_pipeline::EventPipeline,
     music_lib::{Library, covers::CoverCache, sorting::Sorter},
     playback::Player,
+    statistics::Statistics,
 };
 
 pub use config::*;
@@ -31,6 +33,8 @@ pub enum Error {
     DataDirInaccessible(String),
     /// The cache directory could not be opened.
     CacheDirInaccessible(String),
+    /// The statistics directory could not be opened.
+    StatsDirInaccessible(String),
     /// The cover dispatcher could not be started.
     CoverLoopFailed(String),
     /// The audio sink could not be opened.
@@ -43,13 +47,12 @@ pub enum Error {
     IndexerFailed(String),
     /// The state saver could not be started.
     PersistenceFailed(String),
+    /// The statistics module could not be started.
+    StatsFailed(String),
     /// A value separator is an empty string.
     EmptyValueSeparator,
+    /// The [`mpris`] module could not be initialized.
     #[cfg(feature = "mpris")]
-    #[cfg_attr(
-        feature = "mpris",
-        doc = "The [`mpris`] module could not be initialized."
-    )]
     MprisLaunchFailed(String),
     /// The MPRIS identifier does not form a valid bus name.
     #[cfg(feature = "mpris")]
@@ -71,6 +74,7 @@ impl std::fmt::Display for Error {
             Error::CacheDirInaccessible(e) => {
                 write!(f, "The cache directory is inaccessible: {e}")
             }
+            Error::StatsDirInaccessible(e) => write!(f, "The stats directory is inaccessible: {e}"),
             Error::CoverLoopFailed(e) => {
                 write!(f, "Could not start the cover dispatcher: {e}")
             }
@@ -85,6 +89,7 @@ impl std::fmt::Display for Error {
             Error::PersistenceFailed(e) => {
                 write!(f, "Could not start the state saver: {e}")
             }
+            Error::StatsFailed(e) => write!(f, "Could not start the statistics module: {e}"),
             Error::EmptyValueSeparator => {
                 write!(f, "Value separators must not be empty")
             }
@@ -119,6 +124,8 @@ pub struct Backend {
     pub mpris: mpris::MprisServer,
     /// Handle to the playback module.
     pub player: Arc<Player>,
+    /// Handle to the statistics tracking module.
+    pub statistics: Arc<Statistics>,
     /// Handle to the sorter module.
     pub sorter: Sorter,
     /// Handle to the lazy cover cache module.
@@ -142,6 +149,8 @@ impl Backend {
         let sorter = Sorter::new(config.locale);
 
         let persistence = persistence::Persistence::try_new()?;
+
+        let statistics = Arc::new(Statistics::try_new(&paths.data_dir, persistence.clone())?);
 
         let library = Arc::new(Library::try_new(
             config.library,
@@ -168,6 +177,7 @@ impl Backend {
                 library.clone(),
                 events.clone(),
                 paths.clone(),
+                statistics.clone(),
                 persistence.clone(),
                 &mpris_connection,
             )?);
@@ -180,6 +190,7 @@ impl Backend {
             library.clone(),
             events.clone(),
             paths.clone(),
+            statistics.clone(),
             persistence.clone(),
         )?);
 
@@ -196,18 +207,18 @@ impl Backend {
                 mpris_connection,
             )?,
             sorter,
+            statistics,
         })
     }
 
     /// Flush all persistent state to disk and evict stale cover files before the process exits.
     pub fn shutdown(self) -> Result<(), Error> {
-        info!("Flushing the backend state to disk");
+        info!("Flushing the state to disk");
 
         // Stop the loop before flushing so no writer can come after the flush.
         self.player.stop_loop();
-        // Stop the cover dispatcher before sweeping: quiesced, nothing races the sweep
-        // or the recency table it rewrites, and this session's accesses are recorded.
         self.covers.shutdown();
+        self.statistics.shutdown();
 
         let mut failures: Vec<String> = Vec::new();
         if let Err(e) = self.player.save_state_now() {

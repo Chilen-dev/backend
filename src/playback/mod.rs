@@ -31,6 +31,7 @@ use crate::{
         PlayerStateStored, RestoreError, background_save_state, read_cached_state, save_state,
         state_file,
     },
+    statistics::Statistics,
 };
 
 pub use config::*;
@@ -349,6 +350,7 @@ impl Player {
         library: Arc<Library>,
         events: EventPipeline,
         paths: ResolvedPaths,
+        statistics: Arc<Statistics>,
         persistence: Persistence,
         #[cfg(feature = "mpris")] mpris_connection: &MprisConnection,
     ) -> Result<Self, crate::Error> {
@@ -418,6 +420,7 @@ impl Player {
                         player,
                         state,
                         cache_dir,
+                        statistics,
                         persistence,
                         library,
                         command_receiver,
@@ -968,6 +971,7 @@ fn playback_loop(
     player: Arc<rodio::Player>,
     state: Arc<RwLock<PlayerState>>,
     cache_dir: PathBuf,
+    statistics: Arc<Statistics>,
     persistence: Persistence,
     library: Arc<Library>,
     receiver: mpsc::Receiver<Command>,
@@ -994,12 +998,20 @@ fn playback_loop(
                 let _ = reply.send(());
             }
             Ok(command) => {
-                execute(&player, &state, &persistence, &cache_dir, &library, command);
+                execute(
+                    &player,
+                    &state,
+                    &statistics,
+                    &persistence,
+                    &cache_dir,
+                    &library,
+                    command,
+                );
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 ticks_since_save += 1;
                 #[cfg(not(test))]
-                run_tick(&player, &state, &persistence, &cache_dir);
+                run_tick(&player, &state, &statistics, &persistence, &cache_dir);
                 if ticks_since_save >= POSITION_SAVE_TICKS {
                     let snapshot = {
                         let s = state.read().unwrap();
@@ -1021,6 +1033,7 @@ fn playback_loop(
 fn run_tick(
     player: &rodio::Player,
     state: &RwLock<PlayerState>,
+    statistics: &Statistics,
     persistence: &Persistence,
     cache_dir: &Path,
 ) {
@@ -1035,7 +1048,7 @@ fn run_tick(
             return;
         }
         drop(s);
-        load_current(player, state, persistence, cache_dir);
+        load_current(player, state, statistics, persistence, cache_dir);
         return;
     }
     if !player.is_paused() && !player.empty() {
@@ -1052,6 +1065,7 @@ fn run_tick(
 fn execute(
     player: &rodio::Player,
     state: &RwLock<PlayerState>,
+    statistics: &Statistics,
     persistence: &Persistence,
     cache_dir: &Path,
     library: &Library,
@@ -1062,13 +1076,15 @@ fn execute(
             Some(id) => {
                 {
                     let mut s = state.write().unwrap();
-                    if s.play_track(id).is_none() {
+                    if let Some(track) = s.play_track(id).map(|t| t.track_id()) {
+                        s.set_playback_state(PlaybackState::Playing);
+                        statistics.played(track, s.queue_source.clone());
+                    } else {
                         error!("No track at index {id}");
                         return;
                     }
-                    s.set_playback_state(PlaybackState::Playing);
                 }
-                load_current(player, state, persistence, cache_dir);
+                load_current(player, state, statistics, persistence, cache_dir);
             }
             None => {
                 let mut s = state.write().unwrap();
@@ -1077,10 +1093,13 @@ fn execute(
                     return;
                 }
                 s.set_playback_state(PlaybackState::Playing);
+                if let Some(track) = s.current().map(|t| t.track_id()) {
+                    statistics.played(track, s.queue_source.clone());
+                }
                 let needs_load = player.empty();
                 drop(s);
                 if needs_load {
-                    load_current(player, state, persistence, cache_dir);
+                    load_current(player, state, statistics, persistence, cache_dir);
                 } else {
                     player.play();
                 }
@@ -1091,6 +1110,7 @@ fn execute(
             if s.playback_state == PlaybackState::Paused {
                 return;
             }
+            statistics.paused();
             // FIX: Audio popping by adding a 10ms fade out effect here
             // NOTE: This is a missing feature in Rodio, see https://github.com/RustAudio/rodio/issues/889
             player.pause();
@@ -1104,6 +1124,7 @@ fn execute(
                 }
                 s.set_playback_state(PlaybackState::Stopped);
             }
+            statistics.paused();
             player.stop();
             player.clear();
         }
@@ -1111,17 +1132,20 @@ fn execute(
             let has_target = {
                 let mut s = state.write().unwrap();
                 s.play_new_queue(queue, index);
-                let has_target = !s.queue_empty();
-                if has_target {
+                let track = s.current().map(|t| t.track_id());
+                if let Some(track) = track {
                     s.set_playback_state(PlaybackState::Playing);
+                    statistics.played(track, s.queue_source.clone());
+                    true
+                } else {
+                    false
                 }
-                has_target
             };
             if has_target {
-                load_current(player, state, persistence, cache_dir);
+                load_current(player, state, statistics, persistence, cache_dir);
             } else {
-                // Empty queue: drop the outgoing track and leave the transport as the
-                // state mutation left it.
+                // Drop the outgoing track and leave the transport as the state mutation left it
+                statistics.paused();
                 player.stop();
                 player.clear();
             }
@@ -1131,6 +1155,7 @@ fn execute(
                 let mut s = state.write().unwrap();
                 s.set_queue(queue);
             }
+            statistics.paused();
             player.stop();
             player.clear();
         }
@@ -1144,48 +1169,52 @@ fn execute(
                 let previous_state = s.playback_state;
                 let previous = s.current().cloned();
                 if s.remove_tracks(indices).is_err() {
-                    // The state function logged the offending index.
                     return;
                 }
                 if previous.as_ref() == s.current() {
                     (false, false)
                 } else if previous_state == PlaybackState::Playing {
-                    if s.current().is_none() {
-                        s.set_playback_state(PlaybackState::Stopped);
-                        (true, false)
-                    } else {
+                    if let Some(track) = s.current().map(|t| t.track_id()) {
                         s.set_player_position(Duration::ZERO);
+                        statistics.played(track, s.queue_source.clone());
                         (false, true)
+                    } else {
+                        s.set_playback_state(PlaybackState::Stopped);
+                        statistics.paused();
+                        (true, false)
                     }
                 } else {
                     // Keep a removed track from resuming; the resume paths reload on
                     // demand (an `append` to a paused sink blocks).
                     s.set_player_position(Duration::ZERO);
                     s.set_playback_state(previous_state);
+                    statistics.paused();
                     (true, false)
                 }
             };
             if load {
-                load_current(player, state, persistence, cache_dir);
+                load_current(player, state, statistics, persistence, cache_dir);
             } else if clear {
                 player.stop();
                 player.clear();
             }
         }
         Command::SkipNext => {
-            skip_next_exec(player, state, persistence, cache_dir);
+            skip_next_exec(player, state, statistics, persistence, cache_dir);
         }
         Command::SkipPrevious => {
             {
                 let mut s = state.write().unwrap();
-                if s.previous_track().is_none() {
+                if let Some(track) = s.previous_track().map(|t| t.track_id()) {
+                    statistics.played(track, s.queue_source.clone());
+                } else {
                     info!("Cannot go to the previous track");
                     return;
                 }
                 s.set_player_position(Duration::ZERO);
                 s.set_playback_state(PlaybackState::Playing);
             }
-            load_current(player, state, persistence, cache_dir);
+            load_current(player, state, statistics, persistence, cache_dir);
         }
         Command::SetPosition(pos) => {
             let past_end = {
@@ -1196,7 +1225,7 @@ fn execute(
                 matches!(s.current(), Some(track) if pos > track.duration)
             };
             if past_end {
-                skip_next_exec(player, state, persistence, cache_dir);
+                skip_next_exec(player, state, statistics, persistence, cache_dir);
             } else {
                 // The sink seek runs with no lock held: `try_seek` waits on the audio
                 // callback, and holding the state lock across that wait would freeze
@@ -1208,7 +1237,7 @@ fn execute(
                     && let Err(e) = player.try_seek(pos)
                 {
                     error!("Could not set player position: {e}");
-                    // Prevent MPRIS from showing incorrect data if seek is not supported
+                    // Prevent MPRIS from showing incorrect info
                     #[cfg(feature = "mpris")]
                     state.write().unwrap().notify_seek_failed();
                     return;
@@ -1249,7 +1278,7 @@ fn execute(
                 }
             };
             match target {
-                None => skip_next_exec(player, state, persistence, cache_dir),
+                None => skip_next_exec(player, state, statistics, persistence, cache_dir),
                 Some(pos) => {
                     // See `Command::SetPosition`: no lock across the sink's callback wait.
                     if !player.empty()
@@ -1342,19 +1371,22 @@ fn execute(
 fn skip_next_exec(
     player: &rodio::Player,
     state: &RwLock<PlayerState>,
+    statistics: &Statistics,
     persistence: &Persistence,
     cache_dir: &Path,
 ) {
     {
         let mut s = state.write().unwrap();
-        if s.next_track().is_none() {
+        if let Some(track) = s.next_track().map(|t| t.track_id()) {
+            statistics.played(track, s.queue_source.clone());
+        } else {
             info!("Cannot skip to the next track");
             return;
         }
         s.set_player_position(Duration::ZERO);
         s.set_playback_state(PlaybackState::Playing);
     }
-    load_current(player, state, persistence, cache_dir);
+    load_current(player, state, statistics, persistence, cache_dir);
 }
 
 /// Test builds compile source opening out entirely: tests assert on state, and test
@@ -1363,6 +1395,7 @@ fn skip_next_exec(
 fn load_current(
     _player: &rodio::Player,
     _state: &RwLock<PlayerState>,
+    _statistics: &Statistics,
     _persistence: &Persistence,
     _cache_dir: &Path,
 ) {
@@ -1387,6 +1420,7 @@ fn open_track_source(
 fn load_current(
     player: &rodio::Player,
     state: &RwLock<PlayerState>,
+    statistics: &Statistics,
     persistence: &Persistence,
     cache_dir: &Path,
 ) {
@@ -1405,6 +1439,7 @@ fn load_current(
             player.clear();
             let mut s = state.write().unwrap();
             s.set_playback_state(PlaybackState::Stopped);
+            statistics.paused();
             background_save_state(persistence, s.clone(), cache_dir.to_path_buf());
             return;
         }
