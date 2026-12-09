@@ -89,8 +89,6 @@ impl State {
 
         self.transient.currently_playing = Some((track, queue));
         self.transient.last_event = Some(now);
-
-        todo!()
     }
 
     pub fn paused(&mut self, now: SystemTime) {
@@ -120,8 +118,6 @@ impl State {
 
         self.transient.currently_playing = None;
         self.transient.last_event = Some(now);
-
-        todo!()
     }
 }
 

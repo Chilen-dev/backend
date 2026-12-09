@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock, mpsc},
+    sync::{Arc, Mutex, RwLock, mpsc},
     thread,
     time::{Duration, SystemTime},
 };
@@ -29,29 +29,46 @@ enum Command {
 
 #[derive(Debug)]
 pub struct Statistics {
-    data_dir: PathBuf,
     state: Arc<RwLock<State>>,
     dispatch: Arc<mpsc::Sender<Command>>,
+    handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 // TODO: The statistics mechanism must be aware of this so as not to carry stats from the previous day to the next one.
-/// Returns the path to today's statistics file.
+/// Returns the path of the statistics file for the day `time` falls on.
 ///
-/// Statistics are collected per day, as with time, the size of the written file would grow larger
-/// and larger, leading to all sorts of issues. Sawing one file per day completely alleviates
-/// this issue.
-fn stats_file_path(base: &Path) -> PathBuf {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+/// Statistics are collected per day: as time passes, one file would grow larger and
+/// larger, leading to all sorts of issues, so one file per day completely alleviates
+/// this issue by keeping every write small and sealed days immutable.
+fn stats_file_path(base: &Path, time: SystemTime) -> PathBuf {
+    let days = time
+        .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis();
+        .as_secs()
+        / 86_400;
+    let (year, month, day) = civil_from_days(days as u32);
     let mut path = base.to_path_buf();
-    path.push(format!("statistics-{millis}.json"));
+    path.push(format!("statistics-{year:04}-{month:02}-{day:02}.json"));
     path
 }
 
+/// Converts days since the Unix epoch into a `(year, month, day)` tuple: the inverse of
+/// the well-known `days_from_civil` algorithm. UTC only, no time zones involved.
+fn civil_from_days(days: u32) -> (i64, u32, u32) {
+    let z = i64::from(days) + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 fn load_state(stats_dir: &Path) -> Option<StateStored> {
-    let path = stats_file_path(stats_dir);
+    let path = stats_file_path(stats_dir, SystemTime::now());
 
     let mut buf = Vec::new();
     let mut file = match File::open(&path) {
@@ -99,20 +116,25 @@ impl Statistics {
         let (sender, receiver) = mpsc::channel();
         let sender = Arc::new(sender);
 
-        if let Err(e) = {
+        let handle = {
             let state = state.clone();
-            let data_dir = data_dir.to_path_buf();
-            thread::Builder::new()
+            let stats_dir = stats_dir.clone();
+            match thread::Builder::new()
                 .name("statistics".to_owned())
-                .spawn(move || stats_loop(receiver, data_dir, state, persistence))
-        } {
-            return Err(Error::StatsFailed(e.to_string()));
-        }
+                .spawn(move || stats_loop(receiver, stats_dir, state, persistence))
+            {
+                Ok(handle) => Mutex::new(Some(handle)),
+                Err(e) => {
+                    error!("Couldn't start the statistics loop: {e}");
+                    return Err(Error::StatsFailed(e.to_string()));
+                }
+            }
+        };
 
         Ok(Self {
-            data_dir: data_dir.to_path_buf(),
             state,
             dispatch: sender,
+            handle,
         })
     }
 
@@ -122,19 +144,21 @@ impl Statistics {
         Self {
             state: Arc::new(RwLock::new(State::empty())),
             dispatch: Arc::new(sender),
-            data_dir: PathBuf::new(),
+            handle: Mutex::new(None),
         }
     }
 
+    /// Asks the statistics loop to drain everything queued before the shutdown, flush
+    /// the drained state, and waits for it.
+    ///
+    /// The final flush belongs to the loop: it is the single writer, so flushing here
+    /// would race commands the loop has not consumed yet.
     pub(crate) fn shutdown(&self) {
         let _ = self.dispatch.send(Command::Shutdown);
-
-        debug!("Received the shutdown command, doing the final flush");
-
-        if let Some(bytes) = state_bytes(&self.state)
-            && let Err(e) = write_atomic(&stats_file_path(&self.data_dir), &bytes)
+        if let Some(handle) = self.handle.lock().unwrap().take()
+            && let Err(e) = handle.join()
         {
-            error!("Could not flush the stats data: {e}");
+            error!("The statistics loop panicked during shutdown: {e:?}");
         }
     }
 
@@ -162,12 +186,13 @@ fn state_bytes(state: &Arc<RwLock<State>>) -> Option<Vec<u8>> {
 
 fn stats_loop(
     receiver: mpsc::Receiver<Command>,
-    data_dir: PathBuf,
+    stats_dir: PathBuf,
     state: Arc<RwLock<State>>,
     persistence: Persistence,
 ) {
     const SAVE_INTERVAL: Duration = Duration::from_secs(30);
     let mut last_save: Option<SystemTime> = None;
+    let mut last_path: Option<PathBuf> = None;
 
     while let Ok(command) = receiver.recv() {
         let now = SystemTime::now();
@@ -196,14 +221,60 @@ fn stats_loop(
         if should_save {
             last_save = Some(now);
 
+            let path = stats_file_path(&stats_dir, now);
+            if last_path.as_deref() != Some(path.as_path())
+                && let Some(previous) = last_path.replace(path.clone())
+            {
+                persistence.forget(previous);
+            }
+
             if let Some(bytes) = state_bytes(&state) {
-                persistence.queue_save(SaveJob {
-                    path: stats_file_path(&data_dir),
-                    bytes,
-                });
+                persistence.queue_save(SaveJob { path, bytes });
             }
         }
     }
 
+    debug!("Statistics loop stopping, performing the final flush");
+    if let Some(bytes) = state_bytes(&state) {
+        let path = stats_file_path(&stats_dir, SystemTime::now());
+        if let Err(e) = write_atomic(&path, &bytes) {
+            error!("Could not flush the statistics data: {e}");
+        }
+    }
+
     trace!("Quit");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_from_days_matches_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn day_paths_are_stable_within_a_day() {
+        let base = Path::new("/stats");
+        let morning = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * 19_723 + 3_600);
+        let evening = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * 19_723 + 82_800);
+        let next_day = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * 19_724);
+
+        assert_eq!(
+            stats_file_path(base, morning),
+            stats_file_path(base, evening),
+            "two moments of the same UTC day must share one path"
+        );
+        assert_ne!(
+            stats_file_path(base, evening),
+            stats_file_path(base, next_day)
+        );
+        assert_eq!(
+            stats_file_path(base, morning),
+            Path::new("/stats/statistics-2024-01-01.json")
+        );
+    }
 }
