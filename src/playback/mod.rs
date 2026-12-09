@@ -1055,9 +1055,12 @@ fn run_tick(
         // Commands always leave the sink holding what they loaded, so an empty sink
         // while Playing can only be a natural end: advance per the repeat mode.
         s.set_player_position(Duration::ZERO);
-        if s.next_track().is_none() {
+        if let Some(track) = s.next_track().map(|t| t.track_id()) {
+            statistics.played(track, s.queue_source.clone());
+        } else {
             info!("Playback reached the end of the queue");
             s.set_playback_state(PlaybackState::Stopped);
+            statistics.paused();
             return;
         }
         drop(s);
@@ -1325,6 +1328,7 @@ fn execute(
                 let reshuffled = s.set_shuffle_state(shuffle_state);
                 if reshuffled && s.playback_state != PlaybackState::Stopped {
                     s.set_playback_state(PlaybackState::Stopped);
+                    statistics.paused();
                 }
                 reshuffled
             };
@@ -1341,6 +1345,7 @@ fn execute(
                 let reshuffled = s.set_shuffle_state(shuffle_state);
                 if reshuffled && s.playback_state != PlaybackState::Stopped {
                     s.set_playback_state(PlaybackState::Stopped);
+                    statistics.paused();
                 }
                 reshuffled
             };
