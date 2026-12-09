@@ -33,7 +33,7 @@ pub struct IdMatchingResult {
 }
 
 /// The result of looking up playlists by id: matches in input order, plus the ids that
-/// did not resolve (expected for session-scoped ids from a previous session).
+/// did not resolve (expected for ids whose playlist has been deleted).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaylistIdMatchingResult {
     pub matched: Vec<Arc<Playlist>>,
@@ -115,7 +115,6 @@ pub(crate) struct LibraryState {
     pub artists: Vec<Arc<Artist>>,
     pub genres: Vec<Arc<Genre>>,
     pub total_duration: Duration,
-    playlist_id_counter: u64,
     tracks_by_path: HashMap<Box<Path>, Arc<Track>>,
     tracks_by_id: HashMap<TrackId, Arc<Track>>,
     /// Favorited items whose backing files/items are unavailable in the current source scope.
@@ -360,7 +359,6 @@ impl LibraryState {
             albums,
             artists,
             genres,
-            playlist_id_counter: 0,
             tracks_by_path: track_path_map,
             tracks_by_id: track_id_map,
             unavailable_favorites: HashSet::new(),
@@ -391,7 +389,7 @@ impl LibraryState {
             playlists.push(playlist.clone());
             lib.playlists_by_name
                 .insert(playlist.name.clone(), playlist.clone());
-            lib.playlists_by_id.insert(playlist.id, playlist);
+            lib.playlists_by_id.insert(playlist.playlist_id(), playlist);
         }
 
         let mut favorites = HashSet::with_capacity(loaded.favorites.len());
@@ -460,11 +458,6 @@ impl LibraryState {
         Self::new(tracks, EventPipeline::mock(), Sorter::none())
     }
 
-    pub(super) fn get_playlist_id(&mut self) -> PlaylistId {
-        self.playlist_id_counter += 1;
-        PlaylistId(self.playlist_id_counter)
-    }
-
     fn check_name(&self, name: &str) -> Result<(), Error> {
         let name = name.trim();
         if name.is_empty() {
@@ -493,7 +486,8 @@ impl LibraryState {
         self.playlists_by_name.remove(old_name.as_ref());
         self.playlists_by_name
             .insert(playlist.name.clone(), playlist.clone());
-        self.playlists_by_id.insert(playlist.id, playlist);
+        self.playlists_by_id
+            .insert(playlist.playlist_id(), playlist);
         if old_name != new_name {
             self.sorter.sort_playlists(&mut self.playlists);
         }
@@ -527,11 +521,11 @@ impl LibraryState {
         self.playlists_by_name.get(name)
     }
 
-    /// Looks up a playlist by its session-scoped [`Playlist::id`].
+    /// Looks up a playlist by its [`Playlist::id`].
     ///
-    /// Ids are only valid until the next `load()`/`reindex()`: a reload re-derives them,
-    /// so the same playlist can get a different id and a persisted id resolves to
-    /// [`None`]. Key persistence on name/contents, never on ids.
+    /// Ids survive sessions, reindexes, and renames (they are persisted with the
+    /// playlist), so an id recorded elsewhere resolves as long as the playlist still
+    /// exists; a deleted playlist's id stops resolving.
     pub fn find_playlist_by_id(&self, id: PlaylistId) -> Option<&Arc<Playlist>> {
         self.playlists_by_id.get(&id)
     }
@@ -609,7 +603,7 @@ impl LibraryState {
 
         for name in &playlists {
             let index = self.playlist_index(name)?;
-            let id = self.playlists[index].id;
+            let id = self.playlists[index].playlist_id();
             self.playlists.remove(index);
             self.playlists_by_name.remove(*name);
             self.playlists_by_id.remove(&id);
@@ -650,11 +644,12 @@ impl LibraryState {
             tracks: tracks.into(),
             duration,
             unmatched: Box::new([]),
-            id: self.get_playlist_id(),
+            id: PlaylistId::mint(),
         });
         self.playlists.push(playlist.clone());
         self.playlists_by_name.insert(name.into(), playlist.clone());
-        self.playlists_by_id.insert(playlist.id, playlist);
+        self.playlists_by_id
+            .insert(playlist.playlist_id(), playlist);
         self.sorter.sort_playlists(&mut self.playlists);
         self.events.emit(Event::LibraryChanged);
         Ok(())

@@ -277,13 +277,21 @@ impl Library {
             .ok_or_else(|| Error::UnknownPlaylist(name.to_string()))
     }
 
-    /// Finds the playlist with the given id; see [`PlaylistId`] for its session scope.
-    /// Fails with [`Error::UnknownPlaylistId`] when the id does not resolve.
+    /// Finds the playlist with the given id.
     pub fn find_playlist_by_id(&self, id: PlaylistId) -> Result<Arc<Playlist>, Error> {
         let lib = self.library_ref()?;
         lib.find_playlist_by_id(id)
             .cloned()
             .ok_or(Error::UnknownPlaylistId(id))
+    }
+
+    /// Looks up playlists by id, preserving input order. Ids that do not resolve are
+    /// reported separately; misses are expected for ids whose playlist has been deleted.
+    pub fn find_playlists_by_ids(
+        &self,
+        ids: &[PlaylistId],
+    ) -> Result<PlaylistIdMatchingResult, Error> {
+        Ok(self.library_ref()?.find_playlists_by_ids(ids))
     }
 
     /// Finds the track with the given id, or fails with [`Error::UnknownTrack`].
@@ -297,15 +305,6 @@ impl Library {
     pub fn find_tracks_by_ids(&self, tracks: &[TrackId]) -> Result<IdMatchingResult, Error> {
         let lib = self.library_ref()?;
         Ok(lib.find_tracks_by_ids(tracks))
-    }
-
-    /// Looks up playlists by id, preserving input order. Ids that do not resolve are
-    /// reported separately; misses are expected for session-scoped ids.
-    pub fn find_playlists_by_ids(
-        &self,
-        ids: &[PlaylistId],
-    ) -> Result<PlaylistIdMatchingResult, Error> {
-        Ok(self.library_ref()?.find_playlists_by_ids(ids))
     }
 
     /// Finds the album with the given title, or fails with [`Error::UnknownAlbum`]

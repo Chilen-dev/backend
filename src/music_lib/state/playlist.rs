@@ -10,24 +10,30 @@ use crate::music_lib::{
 
 /// Unique ID for identifying the playlist in the library.
 ///
-/// This ID is **valid within the current session only**. It's not dependent on the content of the
-/// playlist or its name, and once a playlist with a specific ID has been created, no new playlist
-/// in the same session can reclaim it.
-///
-/// It's most useful for tracking playlist renames, as the ID remains the same after a playlist
-/// rename. Names should otherwise be treated as the only stable identifiers.
+/// **Durable**: minted randomly once and persisted with the playlist, so it stays the
+/// same across sessions, reindexes, and renames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PlaylistId(pub(crate) u64);
+
+impl PlaylistId {
+    /// Mints a fresh random id.
+    ///
+    /// Random rather than name-derived: a rename frees a name while the old playlist
+    /// keeps its id, so a derived mint would collide the new playlist with the renamed
+    /// one. The value is persisted at the first save, so the randomness only has to
+    /// hold until then: nothing can reference an id that was never saved.
+    pub(crate) fn mint() -> Self {
+        Self(rand::random())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Playlist {
     pub name: Box<str>,
     pub tracks: Box<[Arc<Track>]>,
     pub duration: Duration,
-    /// Unique ID for identifying the playlist in the library, **valid within the current session
-    /// only**.
-    pub id: PlaylistId,
+    pub(crate) id: PlaylistId,
     pub(crate) unmatched: Box<[TrackId]>,
 }
 
@@ -43,13 +49,20 @@ impl Playlist {
         }
         let duration = result.matched.iter().map(|t| t.duration).sum();
 
+        let id = loaded.id.unwrap_or_else(PlaylistId::mint);
         Self {
             name: loaded.name.into(),
             tracks: result.matched.into(),
             duration,
             unmatched: result.unmatched.into(),
-            id: lib.get_playlist_id(),
+            id,
         }
+    }
+
+    /// Unique ID for identifying the playlist in the library; durable, minted once and
+    /// persisted with the playlist (see [`PlaylistId`]).
+    pub fn playlist_id(&self) -> PlaylistId {
+        self.id
     }
 
     /// Track ids stored in this playlist that no longer resolve in the current library.
@@ -101,6 +114,11 @@ impl Playlist {
 pub(crate) struct PlaylistStored {
     name: String,
     track_ids: Vec<TrackId>,
+    /// The durable id. `None` only in files written before ids were persisted: such
+    /// playlists get a fresh random mint at load and the id is written back on the
+    /// next save.
+    #[serde(default)]
+    id: Option<PlaylistId>,
 }
 
 impl From<Playlist> for PlaylistStored {
@@ -110,6 +128,7 @@ impl From<Playlist> for PlaylistStored {
         Self {
             name: value.name.to_string(),
             track_ids,
+            id: Some(value.id),
         }
     }
 }

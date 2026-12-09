@@ -135,3 +135,69 @@ fn playlist_duration_follows_add_and_remove() {
         .expect("Couldn't remove tracks");
     assert_eq!(lib.playlists[0].duration, Duration::from_secs(2)); // 0s + 2s
 }
+
+#[test]
+fn playlist_ids_survive_a_save_and_reload() {
+    let mut lib = LibraryState::new_testing(Vec::new());
+    lib.create_playlist("keeper", None)
+        .expect("Couldn't create");
+    let original = lib.find_playlist_by_name("keeper").expect("missing").id;
+
+    let bytes = serde_json::to_vec(&LibraryStateStored::from(lib)).expect("serialize");
+    let reparsed: LibraryStateStored = serde_json::from_slice(&bytes).expect("deserialize");
+    let lib = LibraryState::load(reparsed, Vec::new(), EventPipeline::mock(), Sorter::none());
+
+    assert_eq!(
+        lib.find_playlist_by_name("keeper").expect("missing").id,
+        original,
+        "the id must not change across a save and reload"
+    );
+}
+
+#[test]
+fn legacy_playlists_without_ids_mint_once_and_stick() {
+    // Written before ids were persisted: no `id` field at all.
+    let legacy = br#"{"playlists":[{"name":"old","track_ids":[]}],"favorites":[]}"#;
+    let stored: LibraryStateStored = serde_json::from_slice(legacy).expect("legacy parses");
+    let lib = LibraryState::load(stored, Vec::new(), EventPipeline::mock(), Sorter::none());
+    let id = lib.find_playlist_by_name("old").expect("missing").id;
+
+    let bytes = serde_json::to_vec(&LibraryStateStored::from(lib)).expect("serialize");
+    let reparsed: LibraryStateStored = serde_json::from_slice(&bytes).expect("deserialize");
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("\"id\":"),
+        "the minted id is written back"
+    );
+    let lib = LibraryState::load(reparsed, Vec::new(), EventPipeline::mock(), Sorter::none());
+    assert_eq!(lib.find_playlist_by_name("old").expect("missing").id, id);
+}
+
+#[test]
+fn renaming_keeps_the_playlist_id() {
+    let mut lib = LibraryState::new_testing(Vec::new());
+    lib.create_playlist("before", None)
+        .expect("Couldn't create");
+    let original = lib.find_playlist_by_name("before").expect("missing").id;
+
+    lib.rename_playlist("before", "after")
+        .expect("Couldn't rename");
+
+    assert_eq!(
+        lib.find_playlist_by_name("after").expect("missing").id,
+        original,
+        "a rename must not disturb the durable id"
+    );
+
+    // Regression: a rename frees the old name. A fresh playlist reusing it must get
+    // its own id, or it would shadow the renamed one in the by-id map.
+    lib.create_playlist("before", None)
+        .expect("Couldn't recreate");
+    let reused = lib
+        .find_playlist_by_name("before")
+        .expect("missing")
+        .playlist_id();
+    assert_ne!(
+        reused, original,
+        "a reused name must not inherit the renamed playlist's id"
+    );
+}
