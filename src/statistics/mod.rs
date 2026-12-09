@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     Error,
-    music_lib::TrackId,
+    music_lib::{Library, TrackId},
     persistence::{Persistence, SaveJob, write_atomic},
     playback::QueueSource,
     statistics::state::{State, StateStored},
@@ -25,6 +25,8 @@ enum Command {
     Played { track: TrackId, queue: QueueSource },
     Paused,
     Heartbeat,
+    AttachLibrary(Arc<Library>),
+    LibraryChanged,
     Shutdown,
 }
 
@@ -178,6 +180,17 @@ impl Statistics {
     pub(crate) fn heartbeat(&self) {
         let _ = self.dispatch.send(Command::Heartbeat);
     }
+
+    /// Hands the loop the library to snapshot; sent before indexing starts, so channel
+    /// order puts it ahead of every later library change.
+    pub(crate) fn attach_library(&self, library: Arc<Library>) {
+        let _ = self.dispatch.send(Command::AttachLibrary(library));
+    }
+
+    /// The library was loaded or changed: the loop re-snapshots its track ids.
+    pub(crate) fn library_changed(&self) {
+        let _ = self.dispatch.send(Command::LibraryChanged);
+    }
 }
 
 fn state_bytes(state: &Arc<RwLock<State>>) -> Option<Vec<u8>> {
@@ -199,6 +212,7 @@ fn stats_loop(
     const SAVE_INTERVAL: Duration = Duration::from_secs(30);
     let mut last_save: Option<SystemTime> = None;
     let mut last_path: Option<PathBuf> = None;
+    let mut library: Option<Arc<Library>> = None;
 
     while let Ok(command) = receiver.recv() {
         let now = SystemTime::now();
@@ -215,6 +229,19 @@ fn stats_loop(
                 let mut state = state.write().unwrap();
                 state.heartbeat(now);
             }
+            Command::AttachLibrary(attached) => {
+                library = Some(attached);
+            }
+            Command::LibraryChanged => match library.as_ref() {
+                Some(library) => match library.tracks() {
+                    Ok(tracks) => {
+                        let ids = tracks.iter().map(|track| track.track_id()).collect();
+                        state.write().unwrap().set_library_contents(ids);
+                    }
+                    Err(e) => debug!("Could not snapshot the library contents: {e}"),
+                },
+                None => debug!("Ignoring a library change before the library was attached"),
+            },
             Command::Shutdown => {
                 break;
             }

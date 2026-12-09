@@ -143,6 +143,13 @@ impl State {
             self.transient.span_start = Some(now);
         }
     }
+
+    /// Replaces the stored library snapshot with the current contents.
+    ///
+    /// Callers skip this while the library is still loading; the next change retries.
+    pub fn set_library_contents(&mut self, tracks: Vec<TrackId>) {
+        self.library_contents = Some(LibraryContents { tracks });
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,5 +207,19 @@ mod tests {
         state.played(track, QueueSource::None, at(1_000));
 
         assert_eq!(total(&state, track), Duration::from_secs(100));
+    }
+
+    #[test]
+    fn library_contents_snapshot_roundtrips() {
+        let mut state = State::empty();
+        assert!(state.library_contents.is_none());
+
+        state.set_library_contents(vec![TrackId(3), TrackId(4)]);
+
+        let stored = StateStored::from(&state);
+        assert_eq!(
+            stored.library_contents.map(|contents| contents.tracks),
+            Some(vec![TrackId(3), TrackId(4)])
+        );
     }
 }

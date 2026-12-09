@@ -144,13 +144,21 @@ impl Backend {
     ) -> Result<Self, Error> {
         let paths = ResolvedPaths::try_new(config.cache_dir.clone(), config.data_dir.clone())?;
 
-        let events = EventPipeline::new(handle_event);
-
         let sorter = Sorter::new(config.locale);
 
         let persistence = persistence::Persistence::try_new()?;
 
         let statistics = Arc::new(Statistics::try_new(&paths.data_dir, persistence.clone())?);
+
+        // Statistics snapshots the library's track ids on every library change, so this
+        // event doubles as that module's input alongside the frontend's handler.
+        let stats_for_events = statistics.clone();
+        let events = EventPipeline::new(move |event| {
+            if matches!(event, Event::LibraryChanged) {
+                stats_for_events.library_changed();
+            }
+            handle_event(event);
+        });
 
         let library = Arc::new(Library::try_new(
             config.library,
@@ -159,6 +167,7 @@ impl Backend {
             sorter.clone(),
             persistence.clone(),
         )?);
+        statistics.attach_library(library.clone());
         library.request_indexing();
 
         let covers = Arc::new(CoverCache::try_new(
