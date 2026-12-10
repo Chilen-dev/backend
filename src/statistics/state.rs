@@ -48,43 +48,51 @@ struct ListeningInfo {
     last_played: SystemTime,
 }
 
+/// One track's listening record as handed to consumers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Listened {
+    pub track: TrackId,
+    pub total_duration: Duration,
+    pub last_played: SystemTime,
+}
+
 /// One recorded start of a queue: "this library item was played", with
 /// its exact start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct QueueEvent {
-    queue: QueueSource,
-    at: SystemTime,
+pub struct QueueEvent {
+    pub queue: QueueSource,
+    pub at: SystemTime,
 }
 
 /// One playlist as recorded in a snapshot: the durable id for identity, the name for
 /// display (and rename history across snapshots).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PlaylistRef {
-    id: PlaylistId,
-    name: String,
+pub struct PlaylistRef {
+    pub id: PlaylistId,
+    pub name: String,
 }
 
 /// The favorites recorded in a snapshot, split per kind so a count is one `len()`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct FavoritesRef {
-    tracks: Vec<TrackId>,
-    playlists: Vec<PlaylistRef>,
-    albums: Vec<String>,
-    artists: Vec<String>,
-    genres: Vec<String>,
+pub struct FavoritesRef {
+    pub tracks: Vec<TrackId>,
+    pub playlists: Vec<PlaylistRef>,
+    pub albums: Vec<String>,
+    pub artists: Vec<String>,
+    pub genres: Vec<String>,
 }
 
 /// A point-in-time copy of the library's shape: every list a frontend might count or
 /// chart over time. Counts derive from these lists at query time, and day deltas
 /// between sealed snapshot files give per-day counts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LibrarySnapshot {
-    tracks: Vec<TrackId>,
-    albums: Vec<String>,
-    artists: Vec<String>,
-    genres: Vec<String>,
-    playlists: Vec<PlaylistRef>,
-    favorites: FavoritesRef,
+pub struct LibrarySnapshot {
+    pub tracks: Vec<TrackId>,
+    pub albums: Vec<String>,
+    pub artists: Vec<String>,
+    pub genres: Vec<String>,
+    pub playlists: Vec<PlaylistRef>,
+    pub favorites: FavoritesRef,
 }
 
 impl LibrarySnapshot {
@@ -262,6 +270,17 @@ impl State {
             self.queue_events.drain(0..excess);
         }
     }
+
+    /// Seals the day: clears the activity buckets so the next save starts a fresh day
+    /// file, keeping the library snapshot (it describes the library, not the day).
+    ///
+    /// The open listening span is left alone: playback may continue across midnight,
+    /// and its next credit lands in the new day, so at most one span's worth of time
+    /// can straddle the boundary.
+    pub fn start_new_day(&mut self) {
+        self.listening_duration.clear();
+        self.queue_events.clear();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,7 +289,7 @@ pub(super) struct StateStored {
     listening_duration: HashMap<TrackId, ListeningInfo>,
     /// Defaults, so files written before queue events existed still load.
     #[serde(default)]
-    queue_events: Vec<QueueEvent>,
+    pub(crate) queue_events: Vec<QueueEvent>,
 }
 
 impl From<&State> for StateStored {
@@ -281,6 +300,73 @@ impl From<&State> for StateStored {
             queue_events: value.queue_events.clone(),
         }
     }
+}
+
+impl StateStored {
+    /// Lifetime listening summed across day buckets, sorted by total descending (ties
+    /// by track id). Parts are disjoint days, with the in-memory part standing in for
+    /// today's file, so summing never double-counts.
+    pub(super) fn summed_listening(parts: &[StateStored]) -> Vec<Listened> {
+        let mut totals: HashMap<TrackId, (Duration, SystemTime)> = HashMap::new();
+        for part in parts {
+            for (track, info) in &part.listening_duration {
+                let entry = totals
+                    .entry(*track)
+                    .or_insert((Duration::ZERO, SystemTime::UNIX_EPOCH));
+                if let Some(total) = entry.0.checked_add(info.total_duration) {
+                    entry.0 = total;
+                } else {
+                    warn!("Overflow while summing duration");
+                }
+                if info.last_played > entry.1 {
+                    entry.1 = info.last_played;
+                }
+            }
+        }
+        sorted_listened(
+            totals
+                .into_iter()
+                .map(|(track, (total_duration, last_played))| Listened {
+                    track,
+                    total_duration,
+                    last_played,
+                })
+                .collect(),
+        )
+    }
+
+    /// Queue events in `[from, to]` across parts, oldest first. Parts are disjoint days
+    /// (memory replaces today's file), so no deduplication is needed; the exact
+    /// timestamps make partial days precise anyway.
+    pub(super) fn concat_queue_events(
+        parts: &[StateStored],
+        from: SystemTime,
+        to: SystemTime,
+    ) -> Vec<QueueEvent> {
+        let mut events: Vec<QueueEvent> = parts
+            .iter()
+            .flat_map(|part| part.queue_events.iter())
+            .filter(|event| event.at >= from && event.at <= to)
+            .cloned()
+            .collect();
+        events.sort_by_key(|a| a.at);
+        events
+    }
+
+    /// The library snapshot recorded here, if any.
+    pub(super) fn snapshot(&self) -> Option<LibrarySnapshot> {
+        self.library_contents.clone()
+    }
+}
+
+/// Total descending, ties by track id: identical data always reads back in one order.
+fn sorted_listened(mut listened: Vec<Listened>) -> Vec<Listened> {
+    listened.sort_by(|a, b| {
+        b.total_duration
+            .cmp(&a.total_duration)
+            .then(a.track.cmp(&b.track))
+    });
+    listened
 }
 
 #[cfg(test)]
@@ -394,5 +480,79 @@ mod tests {
         assert_eq!(snapshot.playlists[0].id, id, "the durable id rides along");
         assert!(snapshot.tracks.is_empty());
         assert!(snapshot.favorites.tracks.is_empty());
+    }
+
+    #[test]
+    fn day_rollover_keeps_the_snapshot_and_clears_activity() {
+        let mut state = State::empty();
+        state.queue_started(QueueSource::Library, at(0));
+        state.played(TrackId(1), QueueSource::None, at(0));
+        state.paused(at(10));
+        state.library_contents = Some(LibrarySnapshot {
+            tracks: vec![TrackId(9)],
+            albums: Vec::new(),
+            artists: Vec::new(),
+            genres: Vec::new(),
+            playlists: Vec::new(),
+            favorites: FavoritesRef::default(),
+        });
+
+        state.start_new_day();
+
+        assert!(state.listening_duration.is_empty(), "listening resets");
+        assert!(state.queue_events.is_empty(), "queue events reset");
+        assert_eq!(
+            state.library_contents.as_ref().map(|s| s.tracks.clone()),
+            Some(vec![TrackId(9)]),
+            "the library snapshot rides into the new day"
+        );
+    }
+
+    #[test]
+    fn listening_sums_across_day_buckets() {
+        let mut day_one = State::empty();
+        day_one.played(TrackId(1), QueueSource::None, at(0));
+        day_one.paused(at(30));
+
+        let mut day_two = State::empty();
+        day_two.played(TrackId(1), QueueSource::None, at(0));
+        day_two.paused(at(5));
+        day_two.played(TrackId(2), QueueSource::None, at(50));
+        day_two.paused(at(60));
+
+        let parts = [StateStored::from(&day_one), StateStored::from(&day_two)];
+        let summed = StateStored::summed_listening(&parts);
+
+        assert_eq!(summed.len(), 2);
+        assert_eq!(summed[0].track, TrackId(1));
+        assert_eq!(summed[0].total_duration, Duration::from_secs(35)); // 30 + 5
+        assert_eq!(summed[0].last_played, at(30), "keeps the newest mark");
+        assert_eq!(summed[1].track, TrackId(2));
+        assert_eq!(summed[1].total_duration, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn queue_events_concat_in_time_order_across_buckets() {
+        let mut day_one = State::empty();
+        day_one.queue_started(QueueSource::Library, at(100));
+        let mut day_two = State::empty();
+        day_two.queue_started(
+            QueueSource::Custom {
+                label: "mix".into(),
+            },
+            at(50),
+        );
+
+        // Deliberately out of chronological part order: the result must still sort.
+        let parts = [StateStored::from(&day_one), StateStored::from(&day_two)];
+        let events = StateStored::concat_queue_events(&parts, at(0), at(200));
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].at, at(50));
+        assert_eq!(events[1].at, at(100));
+        assert!(
+            StateStored::concat_queue_events(&parts, at(60), at(90)).is_empty(),
+            "outside the window"
+        );
     }
 }
