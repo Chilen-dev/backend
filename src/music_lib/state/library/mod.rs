@@ -487,10 +487,35 @@ impl LibraryState {
         self.playlists_by_name
             .insert(playlist.name.clone(), playlist.clone());
         self.playlists_by_id
-            .insert(playlist.playlist_id(), playlist);
+            .insert(playlist.playlist_id(), playlist.clone());
+        self.refresh_favorited_playlist(&playlist);
         if old_name != new_name {
             self.sorter.sort_playlists(&mut self.playlists);
         }
+    }
+
+    /// Re-points a favorited playlist at the value [`replace_playlist`] just installed.
+    ///
+    /// Favorites hold their own `Arc<Playlist>` clone, and `Playlist`'s derived equality
+    /// covers the name and track list - so without this the set keeps describing the old
+    /// value: after a rename `contains` misses the live playlist (toggling then adds a
+    /// duplicate favorite) and favorite reads show the stale name until the next reload
+    /// re-resolves favorites by id. No-op when the playlist isn't favorited.
+    fn refresh_favorited_playlist(&mut self, playlist: &Arc<Playlist>) {
+        let id = playlist.playlist_id();
+        let was_favorited = self
+            .favorites
+            .iter()
+            .any(|item| matches!(item, LibraryItem::Playlist(fav) if fav.playlist_id() == id));
+        if !was_favorited {
+            return;
+        }
+        // Retain drops every stale same-id copy (including duplicates left by the old
+        // behavior), the insert restores the single current one.
+        self.favorites
+            .retain(|item| !matches!(item, LibraryItem::Playlist(fav) if fav.playlist_id() == id));
+        self.favorites
+            .insert(LibraryItem::Playlist(playlist.clone()));
     }
 
     pub fn find_track_by_path(&self, path: &Path) -> Option<Arc<Track>> {
