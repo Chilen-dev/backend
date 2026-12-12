@@ -687,12 +687,14 @@ async fn start_server(
     Ok(server)
 }
 
-/// Builds the metadata for the current track, or `None` when the queue has no current track.
+/// Builds the metadata for the current track, or `None` when the queue has no current track or its ID no longer resolves.
 fn current_meta(player: &Player, cover_cache: &Arc<CoverCache>) -> Option<mpris_server::Metadata> {
-    let state = player.player_state_ref();
-    state
-        .current()
-        .map(|track| get_meta(cover_cache, track, state.position))
+    let (id, position) = {
+        let state = player.player_state_ref();
+        (state.current_id()?, state.position)
+    };
+    let track = player.library.find_track_by_id(id).ok()?;
+    Some(get_meta(cover_cache, &track, position))
 }
 
 /// Builds the MPRIS metadata for a track, including cover art when it is cached.

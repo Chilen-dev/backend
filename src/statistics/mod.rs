@@ -13,7 +13,7 @@ use crate::{
     Error,
     music_lib::{Library, TrackId},
     persistence::{Persistence, SaveJob, write_atomic},
-    playback::QueueSource,
+    playback::QueueSourceKey,
     statistics::state::{State, StateStored},
     utils::init_dir,
 };
@@ -24,8 +24,11 @@ use serde::{Deserialize, Serialize};
 pub use state::{FavoritesRef, LibrarySnapshot, Listened, PlaylistRef, QueueEvent};
 
 enum Command {
-    Played { track: TrackId, queue: QueueSource },
-    QueueStarted(QueueSource),
+    Played {
+        track: TrackId,
+        queue: QueueSourceKey,
+    },
+    QueueStarted(QueueSourceKey),
     Paused,
     Heartbeat,
     AttachLibrary(Arc<Library>),
@@ -263,7 +266,7 @@ impl Statistics {
     }
 
     /// A track was played.
-    pub(crate) fn played(&self, track: TrackId, queue: QueueSource) {
+    pub(crate) fn played(&self, track: TrackId, queue: QueueSourceKey) {
         let _ = self.dispatch.send(Command::Played { track, queue });
     }
 
@@ -291,7 +294,7 @@ impl Statistics {
 
     /// A queue started: recorded as an explicit queue-set event ("this playlist was
     /// played"), separate from the per-track listening spans.
-    pub(crate) fn queue_started(&self, queue: QueueSource) {
+    pub(crate) fn queue_started(&self, queue: QueueSourceKey) {
         let _ = self.dispatch.send(Command::QueueStarted(queue));
     }
 
@@ -539,7 +542,7 @@ mod tests {
         let yesterday = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
 
         let mut old = State::empty();
-        old.played(TrackId(1), QueueSource::None, SystemTime::UNIX_EPOCH);
+        old.played(TrackId(1), QueueSourceKey::None, SystemTime::UNIX_EPOCH);
         old.paused(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
         let bytes = serde_json::to_vec(&StateStored::from(&old)).expect("serialize");
         std::fs::write(stats_file_path(&dir, yesterday), bytes).expect("write");
@@ -551,7 +554,7 @@ mod tests {
 
         let mut current = State::empty();
         current.queue_started(
-            QueueSource::Library,
+            QueueSourceKey::Library,
             SystemTime::UNIX_EPOCH + Duration::from_secs(999),
         );
         let bytes = serde_json::to_vec(&StateStored::from(&current)).expect("serialize");

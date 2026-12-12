@@ -4,7 +4,7 @@ pub(crate) mod persistence;
 #[cfg(test)]
 mod tests;
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use log::{error, trace};
 
@@ -13,27 +13,31 @@ use rand::seq::SliceRandom;
 use crate::{
     Event,
     event_pipeline::EventPipeline,
-    music_lib::Track,
-    playback::{Error, LoopState, PlaybackState, PlayerVolume, Queue, QueueSource, ShuffleState},
+    music_lib::TrackId,
+    playback::{
+        Error, LoopState, PlaybackState, PlayerVolume, QueueEntry, QueueSourceKey, ShuffleState,
+    },
 };
 
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::MprisDispatch;
 
-/// Data structure used to store playback state on the disc and in the RAM at runtime.
+/// Tracks the current playback state of the player. Shuffle status, playback status, player position, queue, etc.
+///
+/// The queue holds track ids with their provenance; tracks are resolved on demand.
 #[derive(Debug, Clone)]
 pub(crate) struct PlayerState {
     /// The index of the current track.
     ///
-    /// It can either point to the `tracks` variable or `shuffled_tracks` is shuffle is supported
-    /// and set to [`ShuffleState::On`].
+    /// It can either point to the `entries` variable or `shuffled_track_indices` if shuffle is
+    /// supported and set to [`ShuffleState::On`]. It always addresses the *play* order.
     pub position: usize,
     pub player_position: Duration,
     pub player_volume: PlayerVolume,
     pub playback_state: PlaybackState,
-    pub tracks: Vec<Arc<Track>>,
+    pub entries: Vec<QueueEntry>,
     pub shuffled_track_indices: Vec<usize>,
-    pub queue_source: QueueSource,
+    pub queue_source: QueueSourceKey,
     pub shuffle_state: ShuffleState,
     pub loop_state: LoopState,
     #[cfg(feature = "mpris")]
@@ -51,9 +55,9 @@ impl PlayerState {
             player_position: Duration::default(),
             player_volume: PlayerVolume::default(),
             playback_state: PlaybackState::default(),
-            tracks: Vec::default(),
+            entries: Vec::default(),
             shuffled_track_indices: Vec::default(),
-            queue_source: QueueSource::default(),
+            queue_source: QueueSourceKey::default(),
             shuffle_state: ShuffleState::default(),
             loop_state: LoopState::default(),
             #[cfg(feature = "mpris")]
@@ -77,40 +81,27 @@ impl PlayerState {
         }
     }
 
-    /// The number of tracks in the queue.
-    pub fn queue_len(&self) -> usize {
-        self.tracks.len()
-    }
-
     pub fn queue_empty(&self) -> bool {
-        self.tracks.is_empty()
+        self.entries.is_empty()
     }
 
-    pub fn current(&self) -> Option<&Arc<Track>> {
+    /// The current entry in play order, doesn't check that the ID still resolves.
+    pub fn current_entry(&self) -> Option<&QueueEntry> {
         match self.shuffle_state {
-            ShuffleState::Off => {
-                return self.tracks.get(self.position);
-            }
+            ShuffleState::Off => self.entries.get(self.position),
             ShuffleState::On => {
                 if let Some(index) = self.shuffled_track_indices.get(self.position) {
-                    return self.tracks.get(*index);
+                    self.entries.get(*index)
+                } else {
+                    None
                 }
             }
         }
-        None
     }
 
-    /// A clone of the queue in play order: the shuffled order when shuffle is on,
-    /// insertion order otherwise. Insertion order stays internal; clients only ever see
-    /// the order tracks play in.
-    pub(crate) fn queue_tracks(&self) -> Vec<Arc<Track>> {
-        if !self.shuffle_enabled() || self.shuffled_track_indices.len() != self.tracks.len() {
-            return self.tracks.clone();
-        }
-        self.shuffled_track_indices
-            .iter()
-            .map(|&index| self.tracks[index].clone())
-            .collect()
+    /// The current track's identity: [`Self::current_entry`] without the provenance.
+    pub fn current_id(&self) -> Option<TrackId> {
+        self.current_entry().map(|entry| entry.id)
     }
 
     /// Maps an index in the queue to that track's index in the unshuffled order.
@@ -119,7 +110,7 @@ impl PlayerState {
     pub fn real_track_index(&self, index: usize) -> Option<usize> {
         match self.shuffle_state {
             ShuffleState::Off => {
-                if index >= self.tracks.len() {
+                if index >= self.entries.len() {
                     None
                 } else {
                     Some(index)
@@ -142,7 +133,7 @@ impl PlayerState {
 
     pub fn can_play(&self) -> bool {
         // MPRIS `CanPlay` is a capability ("there is a current track"), not "nothing is playing"
-        self.position < self.tracks.len()
+        self.position < self.entries.len()
     }
 
     pub fn can_pause(&self) -> bool {
@@ -156,21 +147,21 @@ impl PlayerState {
         match self.playback_state {
             PlaybackState::Playing => true,
             PlaybackState::Paused => !self.queue_empty(),
-            PlaybackState::Stopped => self.current().is_some(),
+            PlaybackState::Stopped => self.current_id().is_some(),
         }
     }
 
     pub fn can_go_next(&self) -> bool {
         match self.loop_state {
-            LoopState::Off => !self.tracks.is_empty() && self.position < self.tracks.len() - 1,
-            _ => !self.tracks.is_empty(),
+            LoopState::Off => !self.entries.is_empty() && self.position < self.entries.len() - 1,
+            _ => !self.entries.is_empty(),
         }
     }
 
     pub fn can_go_previous(&self) -> bool {
         match self.loop_state {
-            LoopState::Off => !self.tracks.is_empty() && self.position > 0,
-            _ => !self.tracks.is_empty(),
+            LoopState::Off => !self.entries.is_empty() && self.position > 0,
+            _ => !self.entries.is_empty(),
         }
     }
 
@@ -199,10 +190,10 @@ impl PlayerState {
         self.mpris_dispatch.playback_status_changed();
     }
 
-    pub(crate) fn set_queue(&mut self, queue: Queue) {
+    pub(crate) fn set_queue(&mut self, source: QueueSourceKey, tracks: Vec<TrackId>) {
         self.position = 0;
-        self.queue_source = queue.source();
-        self.tracks = queue.tracks();
+        self.queue_source = source.clone();
+        self.entries = QueueEntry::batch(&source, &tracks);
         self.set_playback_state(PlaybackState::Stopped);
         if self.shuffle_enabled() {
             self.shuffle();
@@ -211,15 +202,19 @@ impl PlayerState {
         self.on_track_changed();
     }
 
-    pub(crate) fn play_new_queue(&mut self, queue: impl Into<Queue>, index: Option<usize>) {
+    pub(crate) fn play_new_queue(
+        &mut self,
+        source: QueueSourceKey,
+        tracks: Vec<TrackId>,
+        index: Option<usize>,
+    ) {
         trace!("Setting a new queue");
-        let queue = queue.into();
-        self.queue_source = queue.source();
-        self.tracks = queue.tracks();
+        self.queue_source = source.clone();
+        self.entries = QueueEntry::batch(&source, &tracks);
 
         self.position = index
             .unwrap_or_default()
-            .min(self.tracks.len().saturating_sub(1));
+            .min(self.entries.len().saturating_sub(1));
         if self.shuffle_enabled() {
             if index.is_some() {
                 self.shuffle();
@@ -233,10 +228,11 @@ impl PlayerState {
         self.on_track_changed();
     }
 
-    pub(crate) fn append_tracks(&mut self, tracks: &mut Vec<Arc<Track>>) {
+    pub(crate) fn append_entries(&mut self, source: QueueSourceKey, tracks: Vec<TrackId>) {
         let start = self.shuffled_track_indices.len();
-        let count = tracks.len();
-        self.tracks.append(tracks);
+        let appended = QueueEntry::batch(&source, &tracks);
+        let count = appended.len();
+        self.entries.extend(appended);
         self.shuffled_track_indices.extend(start..start + count);
 
         self.events.emit(Event::PlayerStateChanged);
@@ -248,7 +244,7 @@ impl PlayerState {
         indices.sort_unstable();
         indices.dedup();
         let position_shift = indices.iter().filter(|i| **i < self.position).count();
-        let mut to_remove = vec![false; self.tracks.len()];
+        let mut to_remove = vec![false; self.entries.len()];
         for i in &indices {
             if let Some(val) = to_remove.get_mut(*i) {
                 *val = true;
@@ -257,17 +253,17 @@ impl PlayerState {
                 return Err(Error::NoTrackAtIndex(*i));
             }
         }
-        let prev_track = self.current().cloned();
+        let prev_track = self.current_id();
         if self.shuffle_enabled() {
-            let mut remove_real = vec![false; self.tracks.len()];
+            let mut remove_real = vec![false; self.entries.len()];
             for &queue_index in &indices {
                 let real_index = self.shuffled_track_indices[queue_index];
                 remove_real[real_index] = true;
             }
 
-            let mut remap = vec![0; self.tracks.len()];
+            let mut remap = vec![0; self.entries.len()];
             let mut new_index = 0;
-            for old_index in 0..self.tracks.len() {
+            for old_index in 0..self.entries.len() {
                 if !remove_real[old_index] {
                     remap[old_index] = new_index;
                     new_index += 1;
@@ -282,20 +278,20 @@ impl PlayerState {
                 })
                 .collect();
 
-            self.tracks = std::mem::take(&mut self.tracks)
+            self.entries = std::mem::take(&mut self.entries)
                 .into_iter()
                 .enumerate()
-                .filter_map(|(real_index, track)| (!remove_real[real_index]).then_some(track))
+                .filter_map(|(real_index, entry)| (!remove_real[real_index]).then_some(entry))
                 .collect();
         } else {
-            self.tracks = std::mem::take(&mut self.tracks)
+            self.entries = std::mem::take(&mut self.entries)
                 .into_iter()
                 .enumerate()
-                .filter_map(|(i, track)| (!to_remove[i]).then_some(track))
+                .filter_map(|(i, entry)| (!to_remove[i]).then_some(entry))
                 .collect();
         }
         self.position = self.position.saturating_sub(position_shift);
-        if prev_track != self.current().cloned() {
+        if prev_track != self.current_id() {
             self.set_player_position(Duration::ZERO);
             self.on_track_changed();
         }
@@ -306,13 +302,13 @@ impl PlayerState {
 
     /// Shuffles all tracks in the queue, without preserving the currently playing track.
     fn full_shuffle(&mut self) {
-        if self.tracks.is_empty() {
+        if self.entries.is_empty() {
             use log::warn;
             warn!("Refusing to shuffle an empty queue");
             return;
         }
 
-        self.shuffled_track_indices = self.tracks.iter().enumerate().map(|(i, _)| i).collect();
+        self.shuffled_track_indices = (0..self.entries.len()).collect();
         let mut rng = rand::rng();
         self.shuffled_track_indices.shuffle(&mut rng);
 
@@ -324,14 +320,14 @@ impl PlayerState {
     /// This operation will preserve the current track, but it will be put first in the queue
     /// (position will reset to 0).
     pub(crate) fn shuffle(&mut self) {
-        if self.tracks.is_empty() {
+        if self.entries.is_empty() {
             use log::warn;
 
             warn!("Refusing to shuffle an empty queue");
             return;
         }
 
-        self.shuffled_track_indices = self.tracks.iter().enumerate().map(|(i, _)| i).collect();
+        self.shuffled_track_indices = (0..self.entries.len()).collect();
         let len = self.shuffled_track_indices.len();
         let pos = self.position;
 
@@ -349,10 +345,10 @@ impl PlayerState {
     #[must_use]
     pub(crate) fn set_shuffle_state(&mut self, shuffle_state: ShuffleState) -> bool {
         let mut emergency_stop = false;
-        if !shuffle_state.enabled()
-            && let Some(track) = self.current()
-        {
-            match self.tracks.iter().position(|t| t == track) {
+        if !shuffle_state.enabled() && self.current_id().is_some() {
+            // Disabling shuffle must keep the same track playing: rebase the position onto
+            // its unshuffled (insertion) index. Positional, so duplicates stay put.
+            match self.real_queue_index() {
                 Some(pos) => {
                     self.position = pos;
                     self.events.emit(Event::PlayerStateChanged);
@@ -421,73 +417,71 @@ impl PlayerState {
         self.on_playback_state_changed();
     }
 
-    pub(crate) fn play_track(&mut self, index: usize) -> Option<&Arc<Track>> {
-        if index < self.tracks.len() {
+    pub(crate) fn play_track(&mut self, index: usize) -> Option<TrackId> {
+        if index < self.entries.len() {
             self.position = index;
             self.on_track_changed();
             self.set_player_position(Duration::ZERO);
-            self.current()
+            self.current_id()
         } else {
             None
         }
     }
 
-    pub(crate) fn next_track(&mut self) -> Option<&Arc<Track>> {
+    pub(crate) fn next_track(&mut self) -> Option<TrackId> {
         match self.loop_state {
             LoopState::Off => {
-                if !self.tracks.is_empty() && self.position < self.tracks.len() - 1 {
+                if !self.entries.is_empty() && self.position < self.entries.len() - 1 {
                     self.position += 1;
                     self.on_track_changed();
-                    return self.current();
+                    return self.current_id();
                 }
                 None
             }
             LoopState::Track => {
                 self.on_track_changed();
-                self.current()
+                self.current_id()
             }
             LoopState::Playlist => {
-                if self.tracks.is_empty() {
+                if self.entries.is_empty() {
                     None
-                } else if !self.tracks.is_empty() && self.position < self.tracks.len() - 1 {
+                } else if !self.entries.is_empty() && self.position < self.entries.len() - 1 {
                     self.position += 1;
                     self.on_track_changed();
-                    self.current()
+                    self.current_id()
                 } else {
                     self.position = 0;
                     self.on_track_changed();
-                    self.current()
+                    self.current_id()
                 }
             }
         }
     }
 
-    pub(crate) fn previous_track(&mut self) -> Option<&Arc<Track>> {
+    pub(crate) fn previous_track(&mut self) -> Option<TrackId> {
         match self.loop_state {
             LoopState::Off => {
-                if self.position > 0 && !self.tracks.is_empty() {
+                if self.position > 0 && !self.entries.is_empty() {
                     self.position -= 1;
                     self.on_track_changed();
-                    self.current()
+                    self.current_id()
                 } else {
                     None
                 }
             }
             LoopState::Track => {
                 self.on_track_changed();
-                self.current()
+                self.current_id()
             }
             LoopState::Playlist => {
-                if self.tracks.is_empty() {
-                    None
-                } else if self.position > 0 {
+                if !self.entries.is_empty() && self.position > 0 {
                     self.position -= 1;
                     self.on_track_changed();
-                    self.current()
-                } else if !self.tracks.is_empty() {
-                    self.position = self.tracks.len() - 1;
+                    self.current_id()
+                } else if !self.entries.is_empty() {
+                    self.position = self.entries.len() - 1;
                     self.on_track_changed();
-                    self.current()
+                    self.current_id()
                 } else {
                     None
                 }

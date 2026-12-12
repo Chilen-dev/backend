@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     music_lib::{LibraryItem, LibraryState, PlaylistId, TrackId},
-    playback::QueueSource,
+    playback::QueueSourceKey,
 };
 
 /// The largest gap that still counts as listening when a span is credited.
@@ -28,7 +28,7 @@ const QUEUE_EVENT_CAP: usize = 2_000;
 #[derive(Debug, Clone)]
 struct TransientState {
     /// The currently playing track with its queue source, if any.
-    currently_playing: Option<(TrackId, QueueSource)>,
+    currently_playing: Option<(TrackId, QueueSourceKey)>,
     /// When the open listening span of the current track started.
     span_start: Option<SystemTime>,
 }
@@ -60,7 +60,7 @@ pub struct Listened {
 /// its exact start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueEvent {
-    pub queue: QueueSource,
+    pub queue: QueueSourceKey,
     pub at: SystemTime,
 }
 
@@ -233,7 +233,7 @@ impl State {
         }
     }
 
-    pub fn played(&mut self, track: TrackId, queue: QueueSource, now: SystemTime) {
+    pub fn played(&mut self, track: TrackId, queue: QueueSourceKey, now: SystemTime) {
         self.credit_span(now);
         self.transient.currently_playing = Some((track, queue));
         self.transient.span_start = Some(now);
@@ -263,7 +263,7 @@ impl State {
     }
 
     /// Records that a queue started: one event per queue start, not per track.
-    pub fn queue_started(&mut self, queue: QueueSource, now: SystemTime) {
+    pub fn queue_started(&mut self, queue: QueueSourceKey, now: SystemTime) {
         self.queue_events.push(QueueEvent { queue, at: now });
         if self.queue_events.len() > QUEUE_EVENT_CAP {
             let excess = self.queue_events.len() - QUEUE_EVENT_CAP;
@@ -392,7 +392,7 @@ mod tests {
         let mut state = State::empty();
         let track = TrackId(1);
 
-        state.played(track, QueueSource::None, at(0));
+        state.played(track, QueueSourceKey::None, at(0));
         state.heartbeat(at(30));
         state.heartbeat(at(60));
         // The device slept for eight hours and playback paused on wakeup.
@@ -406,9 +406,9 @@ mod tests {
         let mut state = State::empty();
         let track = TrackId(1);
 
-        state.played(track, QueueSource::None, at(0));
+        state.played(track, QueueSourceKey::None, at(0));
         state.paused(at(100));
-        state.played(track, QueueSource::None, at(1_000));
+        state.played(track, QueueSourceKey::None, at(1_000));
 
         assert_eq!(total(&state, track), Duration::from_secs(100));
     }
@@ -416,14 +416,8 @@ mod tests {
     #[test]
     fn queue_starts_are_recorded_with_timestamps_and_roundtrip() {
         let mut state = State::empty();
-        state.queue_started(
-            QueueSource::Playlist {
-                id: PlaylistId(7),
-                name: "mix".into(),
-            },
-            at(12_345),
-        );
-        state.queue_started(QueueSource::Library, at(12_400));
+        state.queue_started(QueueSourceKey::Playlist(PlaylistId(7)), at(12_345));
+        state.queue_started(QueueSourceKey::Library, at(12_400));
 
         assert_eq!(state.queue_events.len(), 2);
 
@@ -435,10 +429,7 @@ mod tests {
         assert_eq!(restored.queue_events[0].at, at(12_345));
         assert_eq!(
             restored.queue_events[0].queue,
-            QueueSource::Playlist {
-                id: PlaylistId(7),
-                name: "mix".into()
-            },
+            QueueSourceKey::Playlist(PlaylistId(7)),
             "the durable playlist id survives the roundtrip"
         );
     }
@@ -447,7 +438,7 @@ mod tests {
     fn queue_events_are_capped_oldest_first() {
         let mut state = State::empty();
         for i in 0..(QUEUE_EVENT_CAP as u64 + 1) {
-            state.queue_started(QueueSource::Library, at(i));
+            state.queue_started(QueueSourceKey::Library, at(i));
         }
 
         assert_eq!(state.queue_events.len(), QUEUE_EVENT_CAP);
@@ -485,8 +476,8 @@ mod tests {
     #[test]
     fn day_rollover_keeps_the_snapshot_and_clears_activity() {
         let mut state = State::empty();
-        state.queue_started(QueueSource::Library, at(0));
-        state.played(TrackId(1), QueueSource::None, at(0));
+        state.queue_started(QueueSourceKey::Library, at(0));
+        state.played(TrackId(1), QueueSourceKey::None, at(0));
         state.paused(at(10));
         state.library_contents = Some(LibrarySnapshot {
             tracks: vec![TrackId(9)],
@@ -511,13 +502,13 @@ mod tests {
     #[test]
     fn listening_sums_across_day_buckets() {
         let mut day_one = State::empty();
-        day_one.played(TrackId(1), QueueSource::None, at(0));
+        day_one.played(TrackId(1), QueueSourceKey::None, at(0));
         day_one.paused(at(30));
 
         let mut day_two = State::empty();
-        day_two.played(TrackId(1), QueueSource::None, at(0));
+        day_two.played(TrackId(1), QueueSourceKey::None, at(0));
         day_two.paused(at(5));
-        day_two.played(TrackId(2), QueueSource::None, at(50));
+        day_two.played(TrackId(2), QueueSourceKey::None, at(50));
         day_two.paused(at(60));
 
         let parts = [StateStored::from(&day_one), StateStored::from(&day_two)];
@@ -534,10 +525,10 @@ mod tests {
     #[test]
     fn queue_events_concat_in_time_order_across_buckets() {
         let mut day_one = State::empty();
-        day_one.queue_started(QueueSource::Library, at(100));
+        day_one.queue_started(QueueSourceKey::Library, at(100));
         let mut day_two = State::empty();
         day_two.queue_started(
-            QueueSource::Custom {
+            QueueSourceKey::Custom {
                 label: "mix".into(),
             },
             at(50),

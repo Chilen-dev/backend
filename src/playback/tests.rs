@@ -1,9 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::{
-    music_lib::Track,
+    music_lib::{Track, TrackId},
     playback::{
-        Error, LoopState, PlaybackState, Queue, ShuffleState, SignedDuration, state::PlayerState,
+        Error, LoopState, PlaybackState, Player, Queue, QueueEntry, QueueSourceKey, ShuffleState,
+        SignedDuration, seek_target, state::PlayerState,
     },
     tests::{setup_test_env, test_player, test_tracks},
 };
@@ -12,11 +13,30 @@ use crate::{
 // tests.
 const TEST_ITER_COUNT: u32 = 100;
 
-/// A fresh state carrying the given tracks. Struct-update syntax (`..Default::default()`)
-/// can't be built from here because `PlayerState` has a private mpris field.
+/// The ids of the given tracks, in order — what the queue stores.
+fn ids_of(tracks: &[Arc<Track>]) -> Vec<TrackId> {
+    tracks.iter().map(|t| t.track_id()).collect()
+}
+
+fn custom_source() -> QueueSourceKey {
+    QueueSourceKey::Custom {
+        label: String::new(),
+    }
+}
+
+fn custom_queue(tracks: Vec<Arc<Track>>) -> Queue {
+    Queue::Custom {
+        label: String::new(),
+        tracks,
+    }
+}
+
+/// A fresh state carrying the given tracks as identities with provenance. Struct-update
+/// syntax (`..Default::default()`) can't be built from here because `PlayerState` has a
+/// private mpris field.
 fn state_with(tracks: Vec<Arc<Track>>) -> PlayerState {
     let mut state = PlayerState::mock();
-    state.tracks = tracks;
+    state.entries = QueueEntry::batch(&custom_source(), &ids_of(&tracks));
     state
 }
 
@@ -28,10 +48,7 @@ fn removing_current_track_while_paused_stays_paused() {
     let player = test_player();
 
     player
-        .set_queue(Queue::Custom {
-            label: String::new(),
-            tracks: test_tracks(),
-        })
+        .set_queue(custom_queue(test_tracks()))
         .expect("Couldn't set the queue");
     player.pump();
     player
@@ -59,9 +76,9 @@ fn remove_tracks_non_adjacent_duplicates() {
 
     state.remove_tracks(vec![3, 1, 3]).unwrap();
 
-    assert_eq!(state.tracks.len(), 3);
+    assert_eq!(state.entries.len(), 3);
     assert_eq!(state.position, 2);
-    assert_eq!(state.current().unwrap(), &tracks[4]);
+    assert_eq!(state.current_id(), Some(tracks[4].track_id()));
 }
 
 #[test]
@@ -101,21 +118,21 @@ fn track_loop() {
     let mut state = state_with(Track::unique_tracks(3).into_iter().map(Arc::new).collect());
     state.position = 1;
     state.loop_state = LoopState::Track;
-    let track = state.tracks[state.position].clone();
-    for _ in 0..state.tracks.len() {
-        assert_eq!(state.next_track().unwrap(), &track);
+    let id = state.entries[state.position].id;
+    for _ in 0..state.entries.len() {
+        assert_eq!(state.next_track().unwrap(), id);
     }
-    for _ in 0..state.tracks.len() {
-        assert_eq!(state.previous_track().unwrap(), &track);
+    for _ in 0..state.entries.len() {
+        assert_eq!(state.previous_track().unwrap(), id);
     }
 
     state.position = 1;
     assert!(!state.set_shuffle_state(ShuffleState::On));
-    for _ in 0..state.tracks.len() {
-        assert_eq!(state.next_track().unwrap(), &track);
+    for _ in 0..state.entries.len() {
+        assert_eq!(state.next_track().unwrap(), id);
     }
-    for _ in 0..state.tracks.len() {
-        assert_eq!(state.previous_track().unwrap(), &track);
+    for _ in 0..state.entries.len() {
+        assert_eq!(state.previous_track().unwrap(), id);
     }
 }
 
@@ -123,25 +140,27 @@ fn track_loop() {
 fn playlist_loop() {
     let mut state = state_with(Track::unique_tracks(4).into_iter().map(Arc::new).collect());
     state.loop_state = LoopState::Playlist;
-    for _ in 0..state.tracks.len() + 2 {
+    for _ in 0..state.entries.len() + 2 {
         state.next_track().unwrap();
     }
-    assert_eq!(&state.tracks[2], state.current().unwrap());
-    for _ in 0..state.tracks.len() + 2 {
+    assert_eq!(state.entries[2].id, state.current_id().unwrap());
+    for _ in 0..state.entries.len() + 2 {
         state.previous_track().unwrap();
     }
-    assert_eq!(&state.tracks[0], state.current().unwrap());
+    assert_eq!(state.entries[0].id, state.current_id().unwrap());
 }
 
 #[test]
 fn shuffle_works() {
     let tracks: Vec<_> = Track::unique_tracks(10).into_iter().map(Arc::new).collect();
-    let mut state = state_with(tracks.clone());
+    let ids = ids_of(&tracks);
+    let mut state = state_with(tracks);
     assert!(!state.set_shuffle_state(ShuffleState::On));
     for _ in 0..TEST_ITER_COUNT {
         state.shuffle();
-        assert_eq!(state.tracks, tracks);
-        let track_indices: Vec<_> = tracks.iter().enumerate().map(|(i, _)| i).collect();
+        let queued = state.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(queued, ids, "shuffling permutes play order, not the queue");
+        let track_indices: Vec<_> = (0..ids.len()).collect();
         if track_indices != state.shuffled_track_indices {
             return;
         }
@@ -152,7 +171,7 @@ fn shuffle_works() {
 #[test]
 fn shuffle_track_stays_the_same() {
     let mut state = state_with(Track::unique_tracks(10).into_iter().map(Arc::new).collect());
-    state.position = rand::random_range(0..state.tracks.len());
+    state.position = rand::random_range(0..state.entries.len());
     assert!(!state.set_shuffle_state(ShuffleState::On));
     let loops = [LoopState::Off, LoopState::Track, LoopState::Playlist];
     for loop_state in loops {
@@ -160,28 +179,28 @@ fn shuffle_track_stays_the_same() {
         println!("For loop state: {loop_state:?}");
         for i in 0..TEST_ITER_COUNT {
             let pre_track = if loop_state == LoopState::Track {
-                Some(state.current().unwrap().clone())
+                state.current_id()
             } else {
                 None
             };
             if rand::random_range(0..5) == 1 {
                 if state.shuffle_state.enabled() {
                     println!("Disabling shuffle!");
-                    let track = &state.tracks[state.shuffled_track_indices[state.position]].clone();
+                    let id = state.entries[state.shuffled_track_indices[state.position]].id;
                     assert!(!state.set_shuffle_state(ShuffleState::Off));
-                    assert_eq!(state.current().unwrap(), &track.clone());
+                    assert_eq!(state.current_id(), Some(id));
                 } else {
                     println!("Enabling shuffle!");
-                    let track = &state.tracks[state.position].clone();
+                    let id = state.entries[state.position].id;
                     assert!(!state.set_shuffle_state(ShuffleState::On));
-                    assert_eq!(state.current().unwrap(), &track.clone());
+                    assert_eq!(state.current_id(), Some(id));
                 }
             }
             println!(
-                "i: {i}, position: {}, shuffle: {:?}, tracks: {}, shuffled_tracks: {}",
+                "i: {i}, position: {}, shuffle: {:?}, entries: {}, shuffled: {}",
                 state.position,
                 state.shuffle_state,
-                state.tracks.len(),
+                state.entries.len(),
                 state.shuffled_track_indices.len()
             );
             let track = if rand::random() && state.can_go_next() {
@@ -192,7 +211,7 @@ fn shuffle_track_stays_the_same() {
                 state.previous_track()
             };
             if loop_state == LoopState::Track {
-                assert_eq!(track, pre_track.as_ref());
+                assert_eq!(track, pre_track);
             }
         }
     }
@@ -203,12 +222,10 @@ fn test_set_queue() {
     let _guard = setup_test_env();
     let player = test_player();
     let tracks = test_tracks();
+    let ids = ids_of(&tracks);
 
     player
-        .set_queue(Queue::Custom {
-            label: String::new(),
-            tracks: tracks.clone(),
-        })
+        .set_queue(custom_queue(tracks))
         .expect("Couldn't set the track queue");
     player.pump();
 
@@ -218,7 +235,44 @@ fn test_set_queue() {
     assert_eq!(state.playback_state, PlaybackState::Stopped);
     assert_eq!(state.player_position, Duration::ZERO);
     assert_eq!(state.position, 0);
-    assert_eq!(state.tracks, tracks);
+    let queued = state.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(
+        queued, ids,
+        "the queue stores the ids it was given, in order"
+    );
+    // Each entry records the index it held in the source.
+    assert!(
+        state
+            .entries
+            .iter()
+            .enumerate()
+            .all(|(i, entry)| entry.source_index == i && entry.source == custom_source()),
+        "provenance rides every entry"
+    );
+    assert_eq!(state.queue_source, custom_source());
+}
+
+#[test]
+fn queue_commands_reject_unknown_ids() {
+    // Commands look ids up: one the library doesn't have fails the whole command.
+    let _guard = setup_test_env();
+    let player = test_player();
+
+    let unknown_track = Arc::new(Track::unique_tracks(1).remove(0));
+    let unknown = unknown_track.track_id();
+    let err = player
+        .set_queue(custom_queue(vec![unknown_track.clone()]))
+        .expect_err("an id outside the library must be rejected");
+    assert!(matches!(err, Error::UnknownTrack(id) if id == unknown));
+
+    let err = player
+        .append_to_queue(custom_queue(vec![unknown_track]))
+        .expect_err("append must reject ids outside the library too");
+    assert!(matches!(err, Error::UnknownTrack(id) if id == unknown));
+
+    // Nothing leaked into the queue.
+    player.pump();
+    assert!(player.queue_empty());
 }
 
 // TEST: Playing a queue with no specified index
@@ -227,33 +281,22 @@ fn test_play_new_queue() {
     const TEST_ITER_COUNT: usize = 100;
 
     let tracks: Vec<_> = Track::unique_tracks(10).into_iter().map(Arc::new).collect();
+    let ids = ids_of(&tracks);
     let mut state = PlayerState::mock();
 
     for _ in 0..TEST_ITER_COUNT {
         assert!(!state.set_shuffle_state(ShuffleState::Off));
-        let index = rand::random_range(0..tracks.len());
-        let expected = tracks.get(index).cloned();
-        state.play_new_queue(
-            crate::playback::Queue::Custom {
-                label: String::new(),
-                tracks: tracks.clone(),
-            },
-            Some(index),
-        );
-        assert_eq!(state.current(), expected.as_ref());
+        let index = rand::random_range(0..ids.len());
+        let expected = ids.get(index).copied();
+        state.play_new_queue(custom_source(), ids.clone(), Some(index));
+        assert_eq!(state.current_id(), expected);
         assert_eq!(state.position, index);
 
         assert!(!state.set_shuffle_state(ShuffleState::On));
-        let index = rand::random_range(0..tracks.len());
-        let expected = tracks.get(index).cloned();
-        state.play_new_queue(
-            crate::playback::Queue::Custom {
-                label: String::new(),
-                tracks: tracks.clone(),
-            },
-            Some(index),
-        );
-        assert_eq!(state.current(), expected.as_ref());
+        let index = rand::random_range(0..ids.len());
+        let expected = ids.get(index).copied();
+        state.play_new_queue(custom_source(), ids.clone(), Some(index));
+        assert_eq!(state.current_id(), expected);
         assert_eq!(state.position, 0);
     }
 }
@@ -266,36 +309,97 @@ fn seek_zero_delta_is_rejected() {
 }
 
 #[test]
-fn seek_on_sub_threshold_track_skips_next() {
+fn seek_on_unresolvable_current_skips_next() {
+    // The current entry's id is no longer in the library, so there is no duration to
+    // seek within — the seek skips to the next track, like the past-end path. (The old
+    // sub-second underflow regression now has direct coverage in
+    // `seek_target_skips_past_end_without_underflowing`.)
     let _guard = setup_test_env();
     let player = test_player();
     let tracks = test_tracks();
 
     player
-        .set_queue(Queue::Custom {
-            label: String::new(),
-            tracks: tracks.clone(),
-        })
+        .set_queue(custom_queue(tracks.clone()))
         .expect("Couldn't set the queue");
     player.pump();
 
-    let mut short = Track::unique_tracks(1).into_iter().next().unwrap();
-    short.duration = Duration::from_millis(500);
-
-    let mut state = state_with(tracks.clone());
-    state.tracks.insert(0, Arc::new(short));
+    // A track the library has never heard of, queued ahead of the real ones.
+    let unknown = Track::unique_tracks(1).remove(0);
+    let mut state = state_with(tracks);
+    state.entries.insert(
+        0,
+        QueueEntry {
+            id: unknown.track_id(),
+            source: custom_source(),
+            source_index: 0,
+        },
+    );
     *player.state.write().unwrap() = state;
 
-    // Pre-fix, `duration - SEEK_ROUND_THRESHOLD` underflowed and panicked while holding the
-    // state write lock, poisoning it for every later backend call.
     player
         .seek(SignedDuration::Positive(Duration::from_secs(1)))
-        .expect("Seeking on a sub-threshold track must not panic");
+        .expect("Seeking past an unresolvable track must not panic");
     player.pump();
 
     let state = player.player_state_ref();
-    assert_eq!(state.position, 1);
+    assert_eq!(state.position, 1, "the seek skipped the unresolvable entry");
     assert_eq!(state.playback_state, PlaybackState::Playing);
+}
+
+#[test]
+fn seek_target_skips_past_end_without_underflowing() {
+    // Regression: `duration - SEEK_ROUND_THRESHOLD` underflowed and panicked while
+    // holding the state write lock, poisoning it for every later backend call. The
+    // arithmetic now lives in `seek_target`, saturating over sub-threshold durations.
+    let track = Duration::from_secs(100);
+    let threshold = Player::SEEK_ROUND_THRESHOLD;
+
+    // Forward seek landing exactly on the last in-place instant stays; one tick past skips.
+    let last_in_place = track - threshold;
+    assert_eq!(
+        seek_target(
+            Duration::ZERO,
+            track,
+            SignedDuration::Positive(last_in_place)
+        ),
+        Some(last_in_place)
+    );
+    assert_eq!(
+        seek_target(
+            Duration::ZERO,
+            track,
+            SignedDuration::Positive(last_in_place + Duration::from_millis(1))
+        ),
+        None
+    );
+
+    // Regression: a track shorter than the threshold used to underflow here.
+    assert_eq!(
+        seek_target(
+            Duration::ZERO,
+            Duration::from_millis(500),
+            SignedDuration::Positive(Duration::from_secs(1))
+        ),
+        None
+    );
+
+    // Rewinds below the round threshold snap home instead of landing near zero.
+    assert_eq!(
+        seek_target(
+            Duration::from_millis(500),
+            track,
+            SignedDuration::Negative(Duration::from_secs(1))
+        ),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        seek_target(
+            Duration::from_secs(60),
+            track,
+            SignedDuration::Negative(Duration::from_secs(10))
+        ),
+        Some(Duration::from_secs(50))
+    );
 }
 
 #[test]
@@ -319,10 +423,7 @@ fn seek_below_round_threshold_seeks_in_place() {
 
     // Set the queue first: seeks reason from the state, which the queue populates.
     player
-        .set_queue(Queue::Custom {
-            label: String::new(),
-            tracks: tracks.clone(),
-        })
+        .set_queue(custom_queue(tracks.clone()))
         .expect("Couldn't set the queue");
     player.pump();
 

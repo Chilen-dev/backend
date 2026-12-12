@@ -1,6 +1,5 @@
 use std::{
     hash::{Hash, Hasher},
-    ops::Deref,
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -248,17 +247,6 @@ impl Track {
         self.disc_total.hash(&mut hasher);
         self.date.hash(&mut hasher);
         TrackId(hasher.finish())
-    }
-
-    pub fn get_track_ids<I, T>(tracks: I) -> Vec<TrackId>
-    where
-        I: IntoIterator<Item = T>,
-        T: Deref<Target = Track>,
-    {
-        tracks
-            .into_iter()
-            .map(|track| track.deref().track_id())
-            .collect()
     }
 
     #[cfg(feature = "mpris")]

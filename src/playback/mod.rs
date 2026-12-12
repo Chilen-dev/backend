@@ -20,12 +20,14 @@ use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+#[cfg(not(test))]
+use crate::music_lib::Track;
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::MprisConnection;
 use crate::{
     Event, ResolvedPaths,
     event_pipeline::EventPipeline,
-    music_lib::{Library, Track, tracks_from_m3u8},
+    music_lib::{Library, TrackId, tracks_from_m3u8},
     persistence::Persistence,
     playback::state::persistence::{
         PlayerStateStored, RestoreError, background_save_state, read_cached_state, save_state,
@@ -39,6 +41,52 @@ pub use queue::*;
 pub(crate) use state::PlayerState;
 
 const MIN_SEEK_DELTA: Duration = Duration::from_secs(1);
+
+/// The queue in play order as `(id, play index, insertion index)`, plus the current row's position (or [`None`]).
+struct LiveView {
+    rows: Vec<(TrackId, usize, usize)>,
+    position: Option<usize>,
+}
+
+impl LiveView {
+    /// The insertion-order rank of the row at `index`, or [`None`] when out of bounds.
+    fn live_insertion(&self, index: usize) -> Option<usize> {
+        let insertion = self.rows.get(index)?.2;
+        Some(
+            self.rows
+                .iter()
+                .filter(|&&(_, _, other)| other < insertion)
+                .count(),
+        )
+    }
+}
+
+/// Where a seek lands, or [`None`] when it should skip to the next track instead: a
+/// forward seek past the round threshold, or one close enough to the start to round home.
+///
+/// A track shorter than [`Player::SEEK_ROUND_THRESHOLD`] must not underflow.
+fn seek_target(base: Duration, duration: Duration, delta: SignedDuration) -> Option<Duration> {
+    match delta {
+        SignedDuration::Positive(add) => {
+            let sum = add.saturating_add(base);
+            if sum > duration.saturating_sub(Player::SEEK_ROUND_THRESHOLD) {
+                None
+            } else {
+                trace!("Seeking player by {add:?}");
+                Some(sum)
+            }
+        }
+        SignedDuration::Negative(sub) => {
+            trace!("Seeking player by -{sub:?}");
+            let target = base.saturating_sub(sub);
+            Some(if target < Player::SEEK_ROUND_THRESHOLD {
+                Duration::ZERO
+            } else {
+                target
+            })
+        }
+    }
+}
 
 /// Why a playback operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -67,6 +115,8 @@ pub enum Error {
     /// All lookup errors originating from the [`Library`] module are assumed to be a result of an
     /// uninitialized library.
     LibraryNotInitialized,
+    /// A queue command named an ID the library does not have.
+    UnknownTrack(TrackId),
     // Persistence
     /// Writing the player state to disk failed.
     StateWriteFailed(String),
@@ -90,6 +140,9 @@ impl std::fmt::Display for Error {
                 )
             }
             Error::LibraryNotInitialized => write!(f, "The music library is not initialized"),
+            Error::UnknownTrack(id) => {
+                write!(f, "The library has no track with ID {id:?}")
+            }
             Error::EmptyM3UPlaylist => write!(
                 f,
                 "The playlist did not contain any tracks registered in the music library"
@@ -469,12 +522,20 @@ impl Player {
 
     /// Play the current track or a track at a specified index in the queue.
     pub fn play(&self, index: Option<usize>) -> Result<(), Error> {
-        if let Some(id) = index {
-            trace!("Playing a track at index {id}");
-            if id >= self.player_state_ref().tracks.len() {
-                error!("No track at index {id}");
-                return Err(Error::NoTrackAtIndex(id));
-            }
+        let raw_index = if let Some(consumer_index) = index {
+            trace!("Playing a track at index {consumer_index}");
+            let raw = {
+                let state = self.player_state_ref();
+                Self::live_view(&state, &self.library)
+                    .rows
+                    .get(consumer_index)
+                    .map(|&(_, raw_play, _)| raw_play)
+            };
+            let Some(raw) = raw else {
+                error!("No track at index {consumer_index}");
+                return Err(Error::NoTrackAtIndex(consumer_index));
+            };
+            Some(raw)
         } else {
             trace!("Playing the current media");
             {
@@ -486,8 +547,9 @@ impl Player {
                     return Err(Error::QueueEmpty);
                 }
             }
-        }
-        self.send_command(Command::Play(index));
+            None
+        };
+        self.send_command(Command::Play(raw_index));
         Ok(())
     }
 
@@ -524,7 +586,7 @@ impl Player {
                 self.pause()
             }
             PlaybackState::Stopped => {
-                if state.current().is_some() {
+                if state.current_id().is_some() {
                     let pos = state.position;
                     drop(state);
                     self.play(Some(pos))
@@ -599,50 +661,113 @@ impl Player {
         self.player_state_ref().can_seek()
     }
 
-    /// The index of the current track within the queue.
-    pub fn queue_position(&self) -> usize {
-        self.player_state_ref().position
+    /// The index of the current track within [`Self::track_ids`], or [`None`] when there
+    /// is no current track or the library no longer resolves it.
+    pub fn queue_position(&self) -> Option<usize> {
+        let state = self.player_state_ref();
+        Self::live_view(&state, &self.library).position
     }
 
-    /// A clone of the queue in play order: shuffled when shuffle is on, so indexing it
-    /// at [`Self::queue_position`] yields the current track while the queue is non-empty.
-    pub fn tracks(&self) -> Vec<Arc<Track>> {
-        self.player_state_ref().queue_tracks()
+    /// The queue's track identities in play order, skipping ids the library no longer resolves.
+    pub fn track_ids(&self) -> Vec<TrackId> {
+        let state = self.player_state_ref();
+        Self::live_view(&state, &self.library)
+            .rows
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect()
     }
 
-    /// Maps an index in the queue to that track's index in the unshuffled order.
+    /// Maps an index in [`Self::track_ids`] to that track's index in insertion (unshuffled) order.
     ///
-    /// The identity when shuffle is off; [`None`] when the index is out of bounds.
+    /// The identity when shuffle is off; [`None`] when out of bounds.
     pub fn real_track_index(&self, index: usize) -> Option<usize> {
-        self.player_state_ref().real_track_index(index)
+        let state = self.player_state_ref();
+        Self::live_view(&state, &self.library).live_insertion(index)
     }
 
-    /// The unshuffled index of the currently playing track: what
-    /// [`Self::real_track_index`] returns for [`Self::queue_position`]. [`None`] when the
-    /// queue is empty.
+    /// The insertion-order index of the current track: [`Self::real_track_index`] of [`Self::queue_position`], [`None`] when there is no current track.
     pub fn real_queue_index(&self) -> Option<usize> {
-        self.player_state_ref().real_queue_index()
+        let state = self.player_state_ref();
+        let view = Self::live_view(&state, &self.library);
+        view.position
+            .and_then(|position| view.live_insertion(position))
     }
 
     /// Where the current queue came from.
-    pub fn queue_source(&self) -> QueueSource {
+    pub fn queue_source(&self) -> QueueSourceKey {
         self.player_state_ref().queue_source.clone()
     }
 
-    /// The number of tracks in the queue: the length of [`Self::tracks`], so `0` means
-    /// empty and every index below the returned value is a valid queue index.
+    /// The number of tracks in the queue, length of [`Self::track_ids`].
     pub fn queue_len(&self) -> usize {
-        self.player_state_ref().queue_len()
+        let state = self.player_state_ref();
+        if state.queue_empty() {
+            return 0;
+        }
+        Self::live_view(&state, &self.library).rows.len()
     }
 
-    /// Whether the queue holds no tracks.
+    /// Whether the queue holds no tracks the library still resolves.
     pub fn queue_empty(&self) -> bool {
-        self.player_state_ref().queue_empty()
+        let state = self.player_state_ref();
+        state.queue_empty() || Self::live_view(&state, &self.library).rows.is_empty()
     }
 
-    /// The current track, shuffle-aware.
-    pub fn current(&self) -> Option<Arc<Track>> {
-        self.player_state_ref().current().cloned()
+    /// The current track's identity in play order, or [`None`] when there is no current track or the library no longer resolves it.
+    pub fn current_id(&self) -> Option<TrackId> {
+        let state = self.player_state_ref();
+        let id = state.current_id()?;
+        let library = self.library.library_ref().ok()?;
+        library.find_track_by_id(id).is_some().then_some(id)
+    }
+
+    /// The current queue entry with its provenance, or [`None`] when there is no current track or the library no longer resolves it.
+    pub fn current_entry(&self) -> Option<QueueEntry> {
+        let state = self.player_state_ref();
+        let entry = state.current_entry()?.clone();
+        let library = self.library.library_ref().ok()?;
+        library
+            .find_track_by_id(entry.id)
+            .is_some()
+            .then_some(entry)
+    }
+
+    /// The queue in play order with tracks the library no longer resolves dropped.
+    ///
+    /// Lock order: state guard, then library - the only nesting order the backend uses.
+    /// An uninitialized library yields an empty view.
+    fn live_view(state: &PlayerState, library: &Library) -> LiveView {
+        let Ok(lib) = library.library_ref() else {
+            return LiveView {
+                rows: Vec::new(),
+                position: None,
+            };
+        };
+
+        // Defensive: a permutation out of step with the queue falls back to insertion order.
+        let in_step =
+            state.shuffle_enabled() && state.shuffled_track_indices.len() == state.entries.len();
+        let mut rows = Vec::with_capacity(state.entries.len());
+        let mut position = None;
+        for play_index in 0..state.entries.len() {
+            let insertion_index = if in_step {
+                state.shuffled_track_indices[play_index]
+            } else {
+                play_index
+            };
+            let entry = &state.entries[insertion_index];
+
+            if lib.find_track_by_id(entry.id).is_none() {
+                continue;
+            }
+            if position.is_none() && play_index == state.position {
+                position = Some(rows.len());
+            }
+            rows.push((entry.id, play_index, insertion_index));
+        }
+
+        LiveView { rows, position }
     }
 
     /// Whether playback is stopped.
@@ -756,8 +881,6 @@ impl Player {
                     warn!("Couldn't read {uri:?} to classify it: {e}; trying it as a track");
                 }
             }
-            let label = uri.to_string_lossy().to_string();
-
             let track = match self.library.track_from_path(uri) {
                 Ok(track) => {
                     if let Some(track) = track {
@@ -774,58 +897,96 @@ impl Player {
                 }
             };
             self.set_queue(Queue::Custom {
-                label,
+                label: uri.to_string_lossy().to_string(),
                 tracks: vec![track],
             })
         }
     }
 
-    /// Set a new queue and play a track at a specific index in that queue.
+    /// Set a new queue and play the track at `index`.
     ///
-    /// If the index is unspecified, then it will be reset to 0. Additionally, if shuffle is enabled,
-    /// the queue will be shuffled fully, meaning that setting a new queue without specifying the index
-    /// while shuffle is enabled will start the queue from a random track.
+    /// Every id must be in the library; an unknown id fails the whole command with [`Error::UnknownTrack`].
     ///
-    /// If the index is specified, then playback will start from the track at index in the queue, even
-    /// if shuffle is enabled.
+    /// If the index is unspecified, then it will default to 0. Additionally, if shuffle is enabled,
+    /// the queue will be shuffled fully, meaning that setting a new queue without specifying the
+    /// index while shuffle is enabled will start the queue from a random track.
+    ///
+    /// If the index is specified, then playback will start from the track at index in the queue,
+    /// even if shuffle is enabled. The index addresses [`Self::track_ids`].
     pub fn play_new_queue(
         &self,
         queue: impl Into<Queue>,
         index: Option<usize>,
     ) -> Result<(), Error> {
-        self.send_command(Command::PlayNewQueue(queue.into(), index));
+        let (source, tracks) = queue.into().into_parts();
+        self.validate_queue_ids(&tracks)?;
+        self.send_command(Command::PlayNewQueue(source, tracks, index));
         Ok(())
     }
 
-    /// Set the queue to a list of tracks.
+    /// Set the queue to `queue`'s tracks, recording where they came from.
     ///
-    /// Note that if shuffle is enabled, the queue will be shuffled immediately after setting it. For
-    /// that reason, please use [`Self::play_new_queue`] for setting the queue and then playing a
-    /// track at a specific index in that queue.
+    /// Every id must be in the library; an unknown id fails the whole command with [`Error::UnknownTrack`].
+    ///
+    /// Note that if shuffle is enabled, the queue will be shuffled immediately after setting it.
+    /// For that reason, please use [`Self::play_new_queue`] for setting the queue and then playing
+    /// a track at a specific index in that queue.
     pub fn set_queue(&self, queue: impl Into<Queue>) -> Result<(), Error> {
         trace!("Setting a new queue");
-        self.send_command(Command::SetQueue(queue.into()));
+        let (source, tracks) = queue.into().into_parts();
+        self.validate_queue_ids(&tracks)?;
+        self.send_command(Command::SetQueue(source, tracks));
         Ok(())
     }
 
-    pub fn append_to_queue(&self, queue: Vec<Arc<Track>>) {
+    /// Append `queue`'s tracks to the end of the queue with their provenance;
+    /// [`Self::queue_source`] keeps naming the queue's origin. Every id must be in the
+    /// library; an unknown id fails the whole command with [`Error::UnknownTrack`].
+    pub fn append_to_queue(&self, queue: impl Into<Queue>) -> Result<(), Error> {
         trace!("Appending tracks to queue");
-        self.send_command(Command::AppendQueue(queue));
+        let (source, tracks) = queue.into().into_parts();
+        self.validate_queue_ids(&tracks)?;
+        self.send_command(Command::AppendQueue(source, tracks));
+        Ok(())
     }
 
+    /// Fails when any id is not in the library, so an unknown track never enters the queue.
+    fn validate_queue_ids(&self, tracks: &[TrackId]) -> Result<(), Error> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let result = self
+            .library
+            .find_tracks_by_ids(tracks)
+            .map_err(|_| Error::LibraryNotInitialized)?;
+        if let Some(&unknown) = result.unmatched.first() {
+            error!("Cannot queue track {unknown:?}: not in the library");
+            return Err(Error::UnknownTrack(unknown));
+        }
+        Ok(())
+    }
+
+    /// Removes tracks from the queue by their index in [`Self::track_ids`].
     pub fn remove_from_queue(&self, indices: Vec<usize>) -> Result<(), Error> {
         trace!("Removing {} tracks from queue", indices.len());
-        let length = self.player_state_ref().tracks.len();
-        if let Some(bad) = indices
-            .iter()
-            .copied()
-            .filter(|&index| index >= length)
-            .min()
-        {
+        let (raw_indices, bad) = {
+            let state = self.player_state_ref();
+            let view = Self::live_view(&state, &self.library);
+            let mut raw = Vec::with_capacity(indices.len());
+            let mut bad: Option<usize> = None;
+            for &index in &indices {
+                match view.rows.get(index) {
+                    Some(&(_, raw_play, _)) => raw.push(raw_play),
+                    None => bad = Some(bad.map_or(index, |b| b.min(index))),
+                }
+            }
+            (raw, bad)
+        };
+        if let Some(bad) = bad {
             error!("Cannot remove tracks from the queue: Track index {bad} is out of bounds");
             return Err(Error::NoTrackAtIndex(bad));
         }
-        self.send_command(Command::RemoveFromQueue(indices));
+        self.send_command(Command::RemoveFromQueue(raw_indices));
         Ok(())
     }
 
@@ -838,7 +999,7 @@ impl Player {
                 return Err(Error::QueueEmpty);
             }
             if matches!(state.loop_state, LoopState::Off)
-                && state.position >= state.tracks.len() - 1
+                && state.position >= state.entries.len() - 1
             {
                 info!("Cannot skip to the next track");
                 return Err(Error::CannotGoNext);
@@ -904,9 +1065,15 @@ impl Player {
         if state.queue_empty() {
             return Err(Error::QueueEmpty);
         }
-        if let Some(track) = state.current()
-            && position > track.duration
-        {
+        // Past-the-end seeks skip to the next track; an ID the library no longer resolves counts as past its end.
+        let past_end =
+            state
+                .current_id()
+                .is_some_and(|id| match self.library.find_track_by_id(id) {
+                    Ok(track) => position > track.duration,
+                    Err(_) => true,
+                });
+        if past_end {
             drop(state);
             return self.skip_next();
         }
@@ -943,12 +1110,14 @@ impl Player {
 /// What the [`Player`] handle sends to the playback loop: the loop is the only writer of
 /// both the player state and the audio sink.
 enum Command {
+    /// Consumer index.
     Play(Option<usize>),
     Pause,
     Stop,
-    PlayNewQueue(Queue, Option<usize>),
-    SetQueue(Queue),
-    AppendQueue(Vec<Arc<Track>>),
+    PlayNewQueue(QueueSourceKey, Vec<TrackId>, Option<usize>),
+    SetQueue(QueueSourceKey, Vec<TrackId>),
+    AppendQueue(QueueSourceKey, Vec<TrackId>),
+    /// Raw queue indices.
     RemoveFromQueue(Vec<usize>),
     SkipNext,
     SkipPrevious,
@@ -1017,7 +1186,14 @@ fn playback_loop(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 ticks_since_save += 1;
                 #[cfg(not(test))]
-                run_tick(&player, &state, &statistics, &persistence, &cache_dir);
+                run_tick(
+                    &player,
+                    &state,
+                    &statistics,
+                    &persistence,
+                    &cache_dir,
+                    &library,
+                );
                 ticks_since_heartbeat += 1;
                 if ticks_since_heartbeat >= HEARTBEAT_TICKS {
                     ticks_since_heartbeat = 0;
@@ -1049,13 +1225,14 @@ fn run_tick(
     statistics: &Statistics,
     persistence: &Persistence,
     cache_dir: &Path,
+    library: &Library,
 ) {
     let mut s = state.write().unwrap();
     if s.is_playing() && player.empty() {
         // Commands always leave the sink holding what they loaded, so an empty sink
         // while Playing can only be a natural end: advance per the repeat mode.
         s.set_player_position(Duration::ZERO);
-        if let Some(track) = s.next_track().map(|t| t.track_id()) {
+        if let Some(track) = s.next_track() {
             statistics.played(track, s.queue_source.clone());
         } else {
             info!("Playback reached the end of the queue");
@@ -1064,7 +1241,7 @@ fn run_tick(
             return;
         }
         drop(s);
-        load_current(player, state, statistics, persistence, cache_dir);
+        load_current(player, state, statistics, persistence, cache_dir, library);
         return;
     }
     if !player.is_paused() && !player.empty() {
@@ -1089,18 +1266,18 @@ fn execute(
 ) {
     match command {
         Command::Play(index) => match index {
-            Some(id) => {
+            Some(raw_index) => {
                 {
                     let mut s = state.write().unwrap();
-                    if let Some(track) = s.play_track(id).map(|t| t.track_id()) {
+                    if let Some(track) = s.play_track(raw_index) {
                         s.set_playback_state(PlaybackState::Playing);
                         statistics.played(track, s.queue_source.clone());
                     } else {
-                        error!("No track at index {id}");
+                        error!("No track at index {raw_index}");
                         return;
                     }
                 }
-                load_current(player, state, statistics, persistence, cache_dir);
+                load_current(player, state, statistics, persistence, cache_dir, library);
             }
             None => {
                 let mut s = state.write().unwrap();
@@ -1109,13 +1286,13 @@ fn execute(
                     return;
                 }
                 s.set_playback_state(PlaybackState::Playing);
-                if let Some(track) = s.current().map(|t| t.track_id()) {
+                if let Some(track) = s.current_id() {
                     statistics.played(track, s.queue_source.clone());
                 }
                 let needs_load = player.empty();
                 drop(s);
                 if needs_load {
-                    load_current(player, state, statistics, persistence, cache_dir);
+                    load_current(player, state, statistics, persistence, cache_dir, library);
                 } else {
                     player.play();
                 }
@@ -1144,11 +1321,11 @@ fn execute(
             player.stop();
             player.clear();
         }
-        Command::PlayNewQueue(queue, index) => {
+        Command::PlayNewQueue(source, tracks, index) => {
             let has_target = {
                 let mut s = state.write().unwrap();
-                s.play_new_queue(queue, index);
-                let track = s.current().map(|t| t.track_id());
+                s.play_new_queue(source, tracks, index);
+                let track = s.current_id();
                 if let Some(track) = track {
                     s.set_playback_state(PlaybackState::Playing);
                     statistics.queue_started(s.queue_source.clone());
@@ -1159,7 +1336,7 @@ fn execute(
                 }
             };
             if has_target {
-                load_current(player, state, statistics, persistence, cache_dir);
+                load_current(player, state, statistics, persistence, cache_dir, library);
             } else {
                 // Drop the outgoing track and leave the transport as the state mutation left it
                 statistics.paused();
@@ -1167,10 +1344,10 @@ fn execute(
                 player.clear();
             }
         }
-        Command::SetQueue(queue) => {
+        Command::SetQueue(source, tracks) => {
             {
                 let mut s = state.write().unwrap();
-                s.set_queue(queue);
+                s.set_queue(source, tracks);
                 if !s.queue_empty() {
                     statistics.queue_started(s.queue_source.clone());
                 }
@@ -1179,22 +1356,24 @@ fn execute(
             player.stop();
             player.clear();
         }
-        Command::AppendQueue(mut tracks) => {
+        Command::AppendQueue(source, tracks) => {
             let mut s = state.write().unwrap();
-            s.append_tracks(&mut tracks);
+            s.append_entries(source, tracks);
         }
         Command::RemoveFromQueue(indices) => {
             let (clear, load) = {
                 let mut s = state.write().unwrap();
                 let previous_state = s.playback_state;
-                let previous = s.current().cloned();
+                // If the queue lands on the same track id, e.g. removed one of two
+                // duplicates, the sink keeps playing, no reload needed.
+                let previous = s.current_id();
                 if s.remove_tracks(indices).is_err() {
                     return;
                 }
-                if previous.as_ref() == s.current() {
+                if previous == s.current_id() {
                     (false, false)
                 } else if previous_state == PlaybackState::Playing {
-                    if let Some(track) = s.current().map(|t| t.track_id()) {
+                    if let Some(track) = s.current_id() {
                         s.set_player_position(Duration::ZERO);
                         statistics.played(track, s.queue_source.clone());
                         (false, true)
@@ -1213,19 +1392,19 @@ fn execute(
                 }
             };
             if load {
-                load_current(player, state, statistics, persistence, cache_dir);
+                load_current(player, state, statistics, persistence, cache_dir, library);
             } else if clear {
                 player.stop();
                 player.clear();
             }
         }
         Command::SkipNext => {
-            skip_next_exec(player, state, statistics, persistence, cache_dir);
+            skip_next_exec(player, state, statistics, persistence, cache_dir, library);
         }
         Command::SkipPrevious => {
             {
                 let mut s = state.write().unwrap();
-                if let Some(track) = s.previous_track().map(|t| t.track_id()) {
+                if let Some(track) = s.previous_track() {
                     statistics.played(track, s.queue_source.clone());
                 } else {
                     info!("Cannot go to the previous track");
@@ -1234,7 +1413,7 @@ fn execute(
                 s.set_player_position(Duration::ZERO);
                 s.set_playback_state(PlaybackState::Playing);
             }
-            load_current(player, state, statistics, persistence, cache_dir);
+            load_current(player, state, statistics, persistence, cache_dir, library);
         }
         Command::SetPosition(pos) => {
             let past_end = {
@@ -1242,10 +1421,17 @@ fn execute(
                 if s.playback_state == PlaybackState::Stopped || s.queue_empty() {
                     return;
                 }
-                matches!(s.current(), Some(track) if pos > track.duration)
+                // An ID the library no longer resolves counts as past its end, matching the handle-side check.
+                match s.current_id() {
+                    Some(id) => match library.find_track_by_id(id) {
+                        Ok(track) => pos > track.duration,
+                        Err(_) => true,
+                    },
+                    None => false,
+                }
             };
             if past_end {
-                skip_next_exec(player, state, statistics, persistence, cache_dir);
+                skip_next_exec(player, state, statistics, persistence, cache_dir, library);
             } else {
                 // The sink seek runs with no lock held: `try_seek` waits on the audio
                 // callback, and holding the state lock across that wait would freeze
@@ -1266,39 +1452,22 @@ fn execute(
             }
         }
         Command::Seek(delta) => {
+            // Resolve the current track's duration through the library: an ID that no
+            // longer resolves has no duration to seek within, so it seeks to the next.
             let target = {
                 let s = state.read().unwrap();
-                let Some(current) = s.current().cloned() else {
+                let Some(id) = s.current_id() else {
                     return;
                 };
-                let base = s.player_position;
-                match delta {
-                    SignedDuration::Positive(positive_dur) => {
-                        let sum = positive_dur.saturating_add(base);
-                        if sum
-                            > current
-                                .duration
-                                .saturating_sub(Player::SEEK_ROUND_THRESHOLD)
-                        {
-                            None
-                        } else {
-                            trace!("Seeking player by {positive_dur:?}");
-                            Some(sum)
-                        }
-                    }
-                    SignedDuration::Negative(negative_dur) => {
-                        trace!("Seeking player by -{negative_dur:?}");
-                        let sub = base.saturating_sub(negative_dur);
-                        Some(if sub < Player::SEEK_ROUND_THRESHOLD {
-                            Duration::ZERO
-                        } else {
-                            sub
-                        })
-                    }
-                }
+                let Ok(track) = library.find_track_by_id(id) else {
+                    drop(s);
+                    skip_next_exec(player, state, statistics, persistence, cache_dir, library);
+                    return;
+                };
+                seek_target(s.player_position, track.duration, delta)
             };
             match target {
-                None => skip_next_exec(player, state, statistics, persistence, cache_dir),
+                None => skip_next_exec(player, state, statistics, persistence, cache_dir, library),
                 Some(pos) => {
                     // See `Command::SetPosition`: no lock across the sink's callback wait.
                     if !player.empty()
@@ -1396,10 +1565,11 @@ fn skip_next_exec(
     statistics: &Statistics,
     persistence: &Persistence,
     cache_dir: &Path,
+    library: &Library,
 ) {
     {
         let mut s = state.write().unwrap();
-        if let Some(track) = s.next_track().map(|t| t.track_id()) {
+        if let Some(track) = s.next_track() {
             statistics.played(track, s.queue_source.clone());
         } else {
             info!("Cannot skip to the next track");
@@ -1408,7 +1578,7 @@ fn skip_next_exec(
         s.set_player_position(Duration::ZERO);
         s.set_playback_state(PlaybackState::Playing);
     }
-    load_current(player, state, statistics, persistence, cache_dir);
+    load_current(player, state, statistics, persistence, cache_dir, library);
 }
 
 /// Test builds compile source opening out entirely: tests assert on state, and test
@@ -1420,6 +1590,7 @@ fn load_current(
     _statistics: &Statistics,
     _persistence: &Persistence,
     _cache_dir: &Path,
+    _library: &Library,
 ) {
 }
 
@@ -1445,14 +1616,31 @@ fn load_current(
     statistics: &Statistics,
     persistence: &Persistence,
     cache_dir: &Path,
+    library: &Library,
 ) {
-    let (track, resume_at) = {
+    let resolved = {
         let s = state.read().unwrap();
-        match s.current() {
-            Some(track) => (track.clone(), s.player_position),
-            None => return,
+        let Some(id) = s.current_id() else {
+            return;
+        };
+        let resume_at = s.player_position;
+        library.find_track_by_id(id).map(|track| (track, resume_at))
+    };
+
+    let (track, resume_at) = match resolved {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            error!("Could not resolve the current track: {e}");
+            player.stop();
+            player.clear();
+            let mut s = state.write().unwrap();
+            s.set_playback_state(PlaybackState::Stopped);
+            statistics.paused();
+            background_save_state(persistence, s.clone(), cache_dir.to_path_buf());
+            return;
         }
     };
+
     let source = match open_track_source(&track) {
         Ok(source) => source,
         Err(e) => {
@@ -1466,6 +1654,7 @@ fn load_current(
             return;
         }
     };
+
     // Clear before appending: residue from the previous source would block `append` in
     // `sleep_until_end` forever.
     player.stop();
