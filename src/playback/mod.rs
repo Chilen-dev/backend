@@ -756,6 +756,12 @@ impl Player {
             .then_some(entry)
     }
 
+    /// The current queue entry when it came from `key`, or [`None`].
+    pub fn current_entry_from(&self, key: &QueueSourceKey) -> Option<QueueEntry> {
+        let entry = self.current_entry()?;
+        (entry.source == *key).then_some(entry)
+    }
+
     /// The queue in view order: play order, minus tracks the library no longer resolves.
     ///
     /// Lock order: state guard, then library - the only nesting order the backend uses.

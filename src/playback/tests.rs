@@ -254,6 +254,34 @@ fn test_set_queue() {
 }
 
 #[test]
+fn current_entry_from_filters_by_source_key() {
+    let _guard = setup_test_env();
+    let player = test_player();
+
+    assert_eq!(
+        player.current_entry_from(&custom_source()),
+        None,
+        "no current track yields None"
+    );
+
+    player
+        .set_queue(custom_queue(test_tracks()))
+        .expect("Couldn't set the queue");
+    player.pump();
+
+    assert_eq!(
+        player.current_entry_from(&custom_source()),
+        player.current_entry(),
+        "the entry's own source key passes the filter"
+    );
+    assert_eq!(
+        player.current_entry_from(&QueueSourceKey::Library),
+        None,
+        "a different key is filtered out"
+    );
+}
+
+#[test]
 fn queue_commands_reject_unknown_ids() {
     // Commands look ids up: one the library doesn't have fails the whole command.
     let _guard = setup_test_env();
