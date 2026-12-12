@@ -36,14 +36,12 @@ use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-#[cfg(not(test))]
-use crate::music_lib::Track;
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::MprisConnection;
 use crate::{
     Event, ResolvedPaths,
     event_pipeline::EventPipeline,
-    music_lib::{Library, TrackId, tracks_from_m3u8},
+    music_lib::{Library, Track, TrackId, tracks_from_m3u8},
     persistence::Persistence,
     playback::state::persistence::{
         PlayerStateStored, RestoreError, background_save_state, read_cached_state, save_state,
@@ -737,12 +735,20 @@ impl Player {
         state.queue_empty() || Self::live_view(&state, &self.library).rows.is_empty()
     }
 
-    /// The current track's identity in play order, or [`None`] when there is no current track or the library no longer resolves it.
+    /// The current track's identity, or [`None`] when there is no current track or the library no longer resolves it.
     pub fn current_id(&self) -> Option<TrackId> {
         let state = self.player_state_ref();
         let id = state.current_id()?;
         let library = self.library.library_ref().ok()?;
         library.find_track_by_id(id).is_some().then_some(id)
+    }
+
+    /// The currently playing track, or [`None`] when there is no current track or the library no longer resolves it.
+    pub fn current_track(&self) -> Option<Arc<Track>> {
+        let state = self.player_state_ref();
+        let id = state.current_id()?;
+        let library = self.library.library_ref().ok()?;
+        library.find_track_by_id(id).cloned()
     }
 
     /// The current queue entry with its provenance, or [`None`] when there is no current track or the library no longer resolves it.
