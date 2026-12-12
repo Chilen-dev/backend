@@ -247,8 +247,8 @@ mod tests {
             source: QueueSourceKey::Library,
             source_index: 5,
         };
-        // A permutation over the *stored* three-entry order must not survive one entry
-        // being dropped: it would point past the restored queue.
+        // A permutation over the stored order must not survive an entry being dropped:
+        // it would point past the restored queue.
         let stored = stored(vec![dead, keep.clone()], vec![2, 0, 1]);
 
         let mut state = PlayerState::mock();
@@ -256,8 +256,8 @@ mod tests {
 
         assert_eq!(
             state.entries,
-            vec![keep.clone()],
-            "unresolvable ids are dropped; provenance rides along for the survivors"
+            vec![keep],
+            "unresolvable ids are dropped at restore"
         );
         assert_eq!(
             state.shuffled_track_indices,

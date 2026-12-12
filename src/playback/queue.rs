@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::music_lib::{Album, Artist, Genre, Playlist, PlaylistId, Track, TrackId};
+use crate::music_lib::{Album, Artist, Genre, LibraryItem, Playlist, PlaylistId, Track, TrackId};
 
 /// A queue to play.
 ///
-/// Queue commands take `impl Into<Queue>`, so a playlist, album, artist, or genre can
-/// be passed directly; build custom queues with [`Queue::Custom`].
+/// Queue commands take `impl Into<Queue>`, so a playlist, album, artist, or genre can be passed
+/// directly. A custom queue must state its key explicitly, eg. a subset pushed with
+/// `album.queue_key()` keeps the album's attribution.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Queue {
     Playlist(Arc<Playlist>),
@@ -16,9 +17,13 @@ pub enum Queue {
     Genre(Arc<Genre>),
     /// The whole library, in the order given.
     Library(Vec<Arc<Track>>),
-    /// A custom queue with a label for display.
+    /// An arbitrary track list with an explicit [`QueueSourceKey`].
+    ///
+    /// Use `QueueSourceKey::Custom` for a labeled queue, or an item's key ([`QueueKeyed`]) to
+    /// attribute a subset - one track pushed with `album.queue_key()` still counts as from that
+    /// album.
     Custom {
-        label: String,
+        key: QueueSourceKey,
         tracks: Vec<Arc<Track>>,
     },
 }
@@ -48,37 +53,19 @@ impl From<Arc<Genre>> for Queue {
 }
 
 impl Queue {
-    /// The provenance and track ids a queue command records: one id per track, in order.
+    /// The queue's source and track ids: one id per track, in order.
     pub(crate) fn into_parts(self) -> (QueueSourceKey, Vec<TrackId>) {
         fn ids(tracks: &[Arc<Track>]) -> Vec<TrackId> {
             tracks.iter().map(|track| track.track_id()).collect()
         }
 
         match self {
-            Self::Playlist(playlist) => (
-                QueueSourceKey::Playlist(playlist.playlist_id()),
-                ids(&playlist.tracks),
-            ),
-            Self::Album(album) => (
-                QueueSourceKey::Album {
-                    title: album.title.to_string(),
-                },
-                ids(&album.tracks),
-            ),
-            Self::Artist(artist) => (
-                QueueSourceKey::Artist {
-                    name: artist.name.to_string(),
-                },
-                ids(&artist.tracks),
-            ),
-            Self::Genre(genre) => (
-                QueueSourceKey::Genre {
-                    name: genre.name.to_string(),
-                },
-                ids(&genre.tracks),
-            ),
+            Self::Playlist(playlist) => (playlist.queue_key(), ids(&playlist.tracks)),
+            Self::Album(album) => (album.queue_key(), ids(&album.tracks)),
+            Self::Artist(artist) => (artist.queue_key(), ids(&artist.tracks)),
+            Self::Genre(genre) => (genre.queue_key(), ids(&genre.tracks)),
             Self::Library(tracks) => (QueueSourceKey::Library, ids(&tracks)),
-            Self::Custom { label, tracks } => (QueueSourceKey::Custom { label }, ids(&tracks)),
+            Self::Custom { key, tracks } => (key, ids(&tracks)),
         }
     }
 }
@@ -103,6 +90,54 @@ pub enum QueueSourceKey {
     Artist { name: String },
     /// The tracks of a specific genre were played.
     Genre { name: String },
+}
+
+/// The queue key a library item contributes: the provenance recorded for its tracks
+/// when they are queued.
+pub trait QueueKeyed {
+    fn queue_key(&self) -> QueueSourceKey;
+}
+
+impl QueueKeyed for Playlist {
+    fn queue_key(&self) -> QueueSourceKey {
+        QueueSourceKey::Playlist(self.playlist_id())
+    }
+}
+
+impl QueueKeyed for Album {
+    fn queue_key(&self) -> QueueSourceKey {
+        QueueSourceKey::Album {
+            title: self.title.to_string(),
+        }
+    }
+}
+
+impl QueueKeyed for Artist {
+    fn queue_key(&self) -> QueueSourceKey {
+        QueueSourceKey::Artist {
+            name: self.name.to_string(),
+        }
+    }
+}
+
+impl QueueKeyed for Genre {
+    fn queue_key(&self) -> QueueSourceKey {
+        QueueSourceKey::Genre {
+            name: self.name.to_string(),
+        }
+    }
+}
+
+impl QueueKeyed for LibraryItem {
+    fn queue_key(&self) -> QueueSourceKey {
+        match self {
+            Self::Track(_) => QueueSourceKey::None,
+            Self::Playlist(item) => item.queue_key(),
+            Self::Album(item) => item.queue_key(),
+            Self::Artist(item) => item.queue_key(),
+            Self::Genre(item) => item.queue_key(),
+        }
+    }
 }
 
 /// One queue entry: a track's identity plus where it came from.
@@ -142,6 +177,19 @@ mod tests {
         let parsed: QueueSourceKey = serde_json::from_slice(&bytes).expect("deserialize");
 
         assert_eq!(parsed, source, "the durable id rides the player-state wire");
+    }
+
+    #[test]
+    fn custom_queues_keep_their_explicit_key() {
+        let queue = Queue::Custom {
+            key: QueueSourceKey::Playlist(PlaylistId(9)),
+            tracks: Vec::new(),
+        };
+
+        let (source, tracks) = queue.into_parts();
+
+        assert_eq!(source, QueueSourceKey::Playlist(PlaylistId(9)));
+        assert!(tracks.is_empty());
     }
 
     #[test]

@@ -857,7 +857,7 @@ impl Player {
                         Err(e)
                     } else {
                         self.set_queue(Queue::Custom {
-                            label,
+                            key: QueueSourceKey::Custom { label },
                             tracks: result.matched,
                         })
                     }
@@ -881,7 +881,9 @@ impl Player {
                         Ok(result) => {
                             if !result.matched.is_empty() {
                                 self.set_queue(Queue::Custom {
-                                    label: uri.to_string_lossy().to_string(),
+                                    key: QueueSourceKey::Custom {
+                                        label: uri.to_string_lossy().to_string(),
+                                    },
                                     tracks: result.matched,
                                 })
                             } else {
@@ -921,7 +923,9 @@ impl Player {
                 }
             };
             self.set_queue(Queue::Custom {
-                label: uri.to_string_lossy().to_string(),
+                key: QueueSourceKey::Custom {
+                    label: uri.to_string_lossy().to_string(),
+                },
                 tracks: vec![track],
             })
         }

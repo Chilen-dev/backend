@@ -26,7 +26,7 @@ fn custom_source() -> QueueSourceKey {
 
 fn custom_queue(tracks: Vec<Arc<Track>>) -> Queue {
     Queue::Custom {
-        label: String::new(),
+        key: custom_source(),
         tracks,
     }
 }
