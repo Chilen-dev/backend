@@ -13,7 +13,7 @@ use crate::{
 // tests.
 const TEST_ITER_COUNT: u32 = 100;
 
-/// The ids of the given tracks, in order — what the queue stores.
+/// The ids of the given tracks, in order - what the queue stores.
 fn ids_of(tracks: &[Arc<Track>]) -> Vec<TrackId> {
     tracks.iter().map(|t| t.track_id()).collect()
 }
@@ -37,6 +37,7 @@ fn custom_queue(tracks: Vec<Arc<Track>>) -> Queue {
 fn state_with(tracks: Vec<Arc<Track>>) -> PlayerState {
     let mut state = PlayerState::mock();
     state.entries = QueueEntry::batch(&custom_source(), &ids_of(&tracks));
+    state.shuffled_track_indices = (0..state.entries.len()).collect();
     state
 }
 
@@ -311,7 +312,7 @@ fn seek_zero_delta_is_rejected() {
 #[test]
 fn seek_on_unresolvable_current_skips_next() {
     // The current entry's id is no longer in the library, so there is no duration to
-    // seek within — the seek skips to the next track, like the past-end path. (The old
+    // seek within - the seek skips to the next track, like the past-end path. (The old
     // sub-second underflow regression now has direct coverage in
     // `seek_target_skips_past_end_without_underflowing`.)
     let _guard = setup_test_env();

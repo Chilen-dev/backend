@@ -7,7 +7,7 @@ use crate::music_lib::{Album, Artist, Genre, Playlist, PlaylistId, Track, TrackI
 /// A queue to play.
 ///
 /// Queue commands take `impl Into<Queue>`, so a playlist, album, artist, or genre can
-/// be passed directly; a bare track list becomes an unlabeled custom queue.
+/// be passed directly; build custom queues with [`Queue::Custom`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Queue {
     Playlist(Arc<Playlist>),
@@ -44,15 +44,6 @@ impl From<Arc<Artist>> for Queue {
 impl From<Arc<Genre>> for Queue {
     fn from(value: Arc<Genre>) -> Self {
         Self::Genre(value)
-    }
-}
-
-impl From<Vec<Arc<Track>>> for Queue {
-    fn from(value: Vec<Arc<Track>>) -> Self {
-        Self::Custom {
-            label: String::new(),
-            tracks: value,
-        }
     }
 }
 

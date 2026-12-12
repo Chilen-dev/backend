@@ -36,6 +36,8 @@ pub(crate) struct PlayerState {
     pub player_volume: PlayerVolume,
     pub playback_state: PlaybackState,
     pub entries: Vec<QueueEntry>,
+    /// The play-order permutation over `entries` while shuffling is on; always kept the
+    /// same length as `entries`.
     pub shuffled_track_indices: Vec<usize>,
     pub queue_source: QueueSourceKey,
     pub shuffle_state: ShuffleState,
@@ -104,7 +106,7 @@ impl PlayerState {
         self.current_entry().map(|entry| entry.id)
     }
 
-    /// Maps an index in the queue to that track's index in the unshuffled order.
+    /// Maps a play index to that track's insertion index.
     ///
     /// The identity when shuffle is off; [`None`] when the index is out of bounds.
     pub fn real_track_index(&self, index: usize) -> Option<usize> {
@@ -120,9 +122,8 @@ impl PlayerState {
         }
     }
 
-    /// The unshuffled index of the currently playing track.
-    ///
-    /// [`Self::real_track_index`] of the queue position; [`None`] when the queue is empty.
+    /// The insertion index of the current track: [`Self::real_track_index`] of the play
+    /// position; [`None`] when the queue is empty.
     pub fn real_queue_index(&self) -> Option<usize> {
         self.real_track_index(self.position)
     }
@@ -197,6 +198,8 @@ impl PlayerState {
         self.set_playback_state(PlaybackState::Stopped);
         if self.shuffle_enabled() {
             self.shuffle();
+        } else {
+            self.shuffled_track_indices = (0..self.entries.len()).collect();
         }
         self.events.emit(Event::PlayerStateChanged);
         self.on_track_changed();
@@ -221,6 +224,8 @@ impl PlayerState {
             } else {
                 self.full_shuffle();
             }
+        } else {
+            self.shuffled_track_indices = (0..self.entries.len()).collect();
         }
 
         self.set_player_position(Duration::ZERO);
@@ -229,7 +234,7 @@ impl PlayerState {
     }
 
     pub(crate) fn append_entries(&mut self, source: QueueSourceKey, tracks: Vec<TrackId>) {
-        let start = self.shuffled_track_indices.len();
+        let start = self.entries.len();
         let appended = QueueEntry::batch(&source, &tracks);
         let count = appended.len();
         self.entries.extend(appended);
@@ -289,6 +294,7 @@ impl PlayerState {
                 .enumerate()
                 .filter_map(|(i, entry)| (!to_remove[i]).then_some(entry))
                 .collect();
+            self.shuffled_track_indices = (0..self.entries.len()).collect();
         }
         self.position = self.position.saturating_sub(position_shift);
         if prev_track != self.current_id() {
@@ -305,6 +311,7 @@ impl PlayerState {
         if self.entries.is_empty() {
             use log::warn;
             warn!("Refusing to shuffle an empty queue");
+            self.shuffled_track_indices.clear();
             return;
         }
 
@@ -324,6 +331,7 @@ impl PlayerState {
             use log::warn;
 
             warn!("Refusing to shuffle an empty queue");
+            self.shuffled_track_indices.clear();
             return;
         }
 

@@ -5,7 +5,7 @@ use crate::{
     playback::{PlayerState, QueueSourceKey, ShuffleState},
 };
 
-/// The ids of the given tracks, in order — what the queue stores.
+/// The ids of the given tracks, in order - what the queue stores.
 fn ids_of(tracks: &[Arc<Track>]) -> Vec<TrackId> {
     tracks.iter().map(|t| t.track_id()).collect()
 }
