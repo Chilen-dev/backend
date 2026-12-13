@@ -558,6 +558,12 @@ fn dispatcher_loop(
                 return;
             }
         }
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if queued_tasks.is_empty() {
+            // A burst has been fully handed out; return the pages it freed.
+            unsafe { libc::malloc_trim(0) };
+        }
     }
 
     trace!("Dispatcher stopped");

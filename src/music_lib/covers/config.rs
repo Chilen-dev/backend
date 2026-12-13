@@ -86,6 +86,12 @@ pub struct Config {
     pub max_extraction_threads: NonZero<usize>,
 }
 
+/// The default extraction concurrency: at most 4 threads, so one burst does not spread
+/// decoded buffers across an arena per core.
+fn default_extraction_threads() -> NonZero<usize> {
+    NonZero::new(4).unwrap().min(available_parallelism().unwrap_or(NonZero::new(1).unwrap()))
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -93,7 +99,7 @@ impl Default for Config {
             filter: CoverFilter::Triangle,
             thumbnail_resolution: NonZero::new(40).unwrap(),
             cover_resolution: CoverResolution::default(),
-            max_extraction_threads: available_parallelism().unwrap_or(NonZero::new(1).unwrap()),
+            max_extraction_threads: default_extraction_threads(),
         }
     }
 }

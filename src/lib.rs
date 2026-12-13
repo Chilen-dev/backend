@@ -142,6 +142,12 @@ impl Backend {
         config: Config,
         handle_event: impl Fn(Event) + Send + 'static,
     ) -> Result<Self, Error> {
+        // Keep worker allocations on the main glibc arena (linux-gnu) so freed pages can
+        // be returned instead of pooling one arena per thread; must run before any worker
+        // thread spawns.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+
         let paths = ResolvedPaths::try_new(config.cache_dir.clone(), config.data_dir.clone())?;
 
         let sorter = Sorter::new(config.locale);

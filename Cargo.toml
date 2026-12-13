@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 lofty = "0.25.5"
 log = "0.4.35"
+libc = "0.2"
 
 # Using the master branch for OPUS support
 # There's a regression after this commit causing audio popping for some files

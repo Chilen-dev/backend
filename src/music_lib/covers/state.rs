@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{File, create_dir_all},
     io::{Cursor, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Instant,
 };
@@ -16,8 +16,8 @@ use crate::{
     music_lib::{
         Library, Playlist, Track, TrackId,
         covers::{
-            CacheStem, ConfigCells, Cover, CoverCache, CoverId, DispatchHandle, Error, Event, Task,
-            TaskKey, access_day,
+            CacheStem, ConfigCells, Cover, CoverCache, CoverId, DispatchHandle, Error, Event,
+            ImageFormat, Task, TaskKey, access_day,
             accessor::{CoverKey, DerivedCoverKey},
             encode_cover_to_path, get_cache_dir, load_recency, needs_resize,
             pick_front_cover_or_replacement,
@@ -26,6 +26,17 @@ use crate::{
     },
     persistence,
 };
+
+/// Encodes one output image, naming it in any failure warning.
+fn write_image(image: &DynamicImage, path: &Path, what: &str, format: ImageFormat) -> bool {
+    match encode_cover_to_path(image, path, format) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("Couldn't write {what} to {path:?}: {e}");
+            false
+        }
+    }
+}
 
 pub(crate) struct CoverState {
     pub(super) config: Arc<ConfigCells>,
@@ -302,6 +313,7 @@ impl CoverState {
                     .to_rgb8()
             })
             .collect();
+        drop(image_buffers);
 
         if normalized.len() != 4 {
             info!("Couldn't load 4 unique cover images, aborting");
@@ -315,18 +327,19 @@ impl CoverState {
             &normalized[2],
             &normalized[3],
         ]);
+        drop(normalized);
         let tile = DynamicImage::from(tile);
 
         let image_filter = self.config.filter();
-        let cover = if let Some(res) = self.config.cover_resolution().maximum_resolution()
-            && needs_resize(&tile, res)
-        {
-            resize(&tile, res, res, image_filter).into()
-        } else {
-            tile.clone()
-        };
-
         let thumbnail_resolution = self.config.thumbnail_resolution().get();
+        let image_format = self.config.format();
+
+        // The tile only needs a resized copy when the cover resolution demands one;
+        // otherwise it serves as the cover directly, with no full-size duplicate.
+        let maximum_resolution = self.config.cover_resolution().maximum_resolution();
+        let resized_cover: Option<DynamicImage> = maximum_resolution
+            .filter(|&res| needs_resize(&tile, res))
+            .map(|res| resize(&tile, res, res, image_filter).into());
         let thumbnail: DynamicImage = resize(
             &tile,
             thumbnail_resolution,
@@ -335,23 +348,18 @@ impl CoverState {
         )
         .into();
 
-        let image_format = self.config.format();
-        let cover_written = match encode_cover_to_path(&cover, &cover_path, image_format) {
-            Ok(()) => true,
-            Err(e) => {
-                warn!("Couldn't write the cover to {cover_path:?}: {e}");
-                false
-            }
+        let (cover_written, thumbnail_written) = if let Some(cover) = resized_cover {
+            drop(tile);
+            (
+                write_image(&cover, &cover_path, "the cover", image_format),
+                write_image(&thumbnail, &thumbnail_path, "the thumbnail", image_format),
+            )
+        } else {
+            (
+                write_image(&tile, &cover_path, "the cover", image_format),
+                write_image(&thumbnail, &thumbnail_path, "the thumbnail", image_format),
+            )
         };
-
-        let thumbnail_written =
-            match encode_cover_to_path(&thumbnail, &thumbnail_path, image_format) {
-                Ok(()) => true,
-                Err(e) => {
-                    warn!("Couldn't write the thumbnail to {thumbnail_path:?}: {e}");
-                    false
-                }
-            };
 
         if cover_written && thumbnail_written {
             self.playlist_cover_availablility
@@ -450,51 +458,36 @@ impl CoverState {
         let image_filter = self.config.filter();
         let image_format = self.config.format();
 
-        let thumbnail_available = match image.as_ref() {
-            Some(image) => {
-                let thumbnail: DynamicImage = resize(
-                    image,
-                    thumbnail_resolution,
-                    thumbnail_resolution,
-                    image_filter,
-                )
-                .into();
-
-                match encode_cover_to_path(&thumbnail, &thumbnail_path, image_format) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        warn!("Couldn't write thumbnail to {thumbnail_path:?}: {e}");
-                        false
-                    }
-                }
-            }
-            None => false,
+        let Some(image) = image else {
+            dispatch.task_failed_permanent(task_key);
+            return;
         };
 
-        let cover_available = match image.as_ref() {
-            Some(image) => {
-                let cover: DynamicImage = match self.config.cover_resolution().maximum_resolution()
-                {
-                    Some(maximum) => {
-                        if needs_resize(image, maximum) {
-                            resize(image, maximum, maximum, image_filter).into()
-                        } else {
-                            image.clone()
-                        }
-                    }
+        // The decode only needs a resized copy when the cover resolution demands one;
+        // otherwise it serves as the cover directly, with no full-size duplicate.
+        let maximum_resolution = self.config.cover_resolution().maximum_resolution();
+        let resized_cover: Option<DynamicImage> = maximum_resolution
+            .filter(|&maximum| needs_resize(&image, maximum))
+            .map(|maximum| resize(&image, maximum, maximum, image_filter).into());
+        let thumbnail: DynamicImage = resize(
+            &image,
+            thumbnail_resolution,
+            thumbnail_resolution,
+            image_filter,
+        )
+        .into();
 
-                    None => image.clone(),
-                };
-
-                match encode_cover_to_path(&cover, &cover_path, image_format) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        warn!("Couldn't write cover to {cover_path:?}: {e}");
-                        false
-                    }
-                }
-            }
-            None => false,
+        let (cover_available, thumbnail_available) = if let Some(cover) = resized_cover {
+            drop(image);
+            (
+                write_image(&cover, &cover_path, "cover", image_format),
+                write_image(&thumbnail, &thumbnail_path, "thumbnail", image_format),
+            )
+        } else {
+            (
+                write_image(&image, &cover_path, "cover", image_format),
+                write_image(&thumbnail, &thumbnail_path, "thumbnail", image_format),
+            )
         };
 
         if cover_available && thumbnail_available {
@@ -504,8 +497,6 @@ impl CoverState {
                 .unwrap()
                 .insert(track_id, cover_id);
             dispatch.task_completed(task_key, self.events.clone());
-        } else if image.as_ref().is_none() {
-            dispatch.task_failed_permanent(task_key);
         } else {
             dispatch.task_failed_transient(task_key);
         }
