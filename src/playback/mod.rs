@@ -1056,8 +1056,10 @@ impl Player {
     pub fn skip_previous(&self) -> Result<(), Error> {
         trace!("Skipping to the previous track");
 
-        // The rewind threshold needs no mutation: a position beyond it just seeks home.
-        if let Some(threshold) = self.config.rewind_threshold()
+        // Not playing, skip to the previous track and play it instead.
+        let playing = self.player_state_ref().playback_state == PlaybackState::Playing;
+        if playing
+            && let Some(threshold) = self.config.rewind_threshold()
             && self.player_state_ref().player_position > threshold
         {
             trace!("Player position above skip threshold, resetting player position instead");
