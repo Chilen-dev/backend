@@ -129,6 +129,8 @@ pub struct Backend {
     pub sorter: Sorter,
     /// Handle to the lazy cover cache module.
     pub covers: Arc<CoverCache>,
+    /// Handle to the background writer.
+    persistence: bg_atomic_writer::AtomicWriter,
 }
 
 impl Backend {
@@ -225,6 +227,7 @@ impl Backend {
             )?,
             sorter,
             statistics,
+            persistence,
         })
     }
 
@@ -238,6 +241,14 @@ impl Backend {
         self.statistics.shutdown();
 
         let mut failures: Vec<String> = Vec::new();
+
+        // The writes below may carry bytes newer than the writer has, so flush it first.
+        if let Err(e) = self.persistence.flush() {
+            let msg = format!("Could not flush the queued writes: {e}");
+            error!("{msg}");
+            failures.push(msg);
+        }
+
         if let Err(e) = self.player.save_state_now() {
             error!("Could not flush the player state: {e}");
             failures.push(e.to_string());
