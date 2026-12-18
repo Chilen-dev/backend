@@ -1,11 +1,11 @@
 doc-no-all-features:
-	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps -p chilen_backend
+	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps -p chilen_backend -p bg-atomic-writer
 
 doc:
-	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps -p chilen_backend --all-features
+	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps -p chilen_backend -p bg-atomic-writer --all-features
 
 open-doc:
-	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps -p chilen_backend --all-features --open
+	RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --no-deps -p chilen_backend -p bg-atomic-writer --all-features --open
 
 clippy:
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
