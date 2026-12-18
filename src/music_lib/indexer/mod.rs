@@ -12,6 +12,7 @@ use std::{
     thread,
 };
 
+use bg_atomic_writer::AtomicWriter;
 use lofty::{
     file::{TaggedFile, TaggedFileExt},
     tag::Tag,
@@ -22,7 +23,6 @@ use walkdir::WalkDir;
 use crate::{
     event_pipeline::EventPipeline,
     music_lib::{self, LibraryState, Track, save_library, sorting::Sorter},
-    persistence::Persistence,
 };
 
 pub use config::*;
@@ -50,7 +50,7 @@ impl Indexer {
         events: EventPipeline,
         sorter: Sorter,
         data_dir: PathBuf,
-        persistence: Persistence,
+        persistence: AtomicWriter,
     ) -> Result<Self, crate::Error> {
         let (handle, receiver) = mpsc::channel();
 
@@ -97,7 +97,7 @@ fn indexer_dispatch(
     events: EventPipeline,
     sorter: Sorter,
     data_dir: PathBuf,
-    persistence: Persistence,
+    persistence: AtomicWriter,
 ) {
     while let Ok(task) = receiver.recv() {
         while receiver.try_recv().is_ok() {}

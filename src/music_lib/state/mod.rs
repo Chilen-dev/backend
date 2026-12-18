@@ -4,8 +4,9 @@ mod track;
 
 use std::{
     fs::{read, rename},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -22,6 +23,24 @@ use crate::{
 pub use library::*;
 pub use playlist::*;
 pub use track::*;
+
+/// Sequences quarantines within this process, so quarantine paths are unique even when two are
+/// created within the same millisecond.
+static CORRUPT_PATH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Builds the quarantine path for a corrupt file.
+///
+/// The `corrupt-<millis>-<sequence>` suffix combines the wall clock with a process-local
+/// sequence counter, so repeated quarantines of the same file - even within the same
+/// millisecond, and even under a racing caller - can never collide and overwrite each other.
+fn corrupt_path(path: &Path) -> PathBuf {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let sequence = CORRUPT_PATH_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("corrupt-{millis}-{sequence}"))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Progress {
@@ -130,7 +149,7 @@ pub(crate) fn load(
             Err(e) => {
                 // The contents are corrupt. Quarantine the file next to the original instead of
                 // silently dropping user data, then start fresh.
-                let quarantine_path = crate::persistence::corrupt_path(&library_state);
+                let quarantine_path = corrupt_path(&library_state);
                 if let Err(rename_err) = rename(&library_state, &quarantine_path) {
                     error!("Could not quarantine the corrupt library file: {rename_err}");
                 }
@@ -158,4 +177,22 @@ pub(crate) fn load(
     events.emit(Event::LoadProgressChanged(Progress::Done));
 
     Ok(lib)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_paths_are_unique_and_suffix_the_stem() {
+        let original = Path::new("library.ext");
+        let first = corrupt_path(original);
+        let second = corrupt_path(original);
+
+        // The wall clock plus a sequence counter makes repeated quarantines unique, and the
+        // original extension is replaced rather than appended after.
+        assert_ne!(first, second);
+        assert_eq!(first.file_stem(), Some("library".as_ref()));
+        assert!(first.to_string_lossy().contains("corrupt-"));
+    }
 }

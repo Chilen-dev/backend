@@ -5,7 +5,13 @@ authors = [ "tpaau <tpaau-17db@tutamail.com>" ]
 edition = "2024"
 license = "MIT"
 
+[workspace]
+resolver = "3"
+members = ["bg-atomic-writer"]
+
 [dependencies]
+atomic-write-file = "0.3"
+bg-atomic-writer = { path = "bg-atomic-writer" }
 lofty = "0.25.5"
 log = "0.4.35"
 libc = "0.2"

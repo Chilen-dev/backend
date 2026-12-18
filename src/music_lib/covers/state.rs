@@ -24,7 +24,6 @@ use crate::{
         },
         indexer::{get_primary_tag, read_track_tag},
     },
-    persistence,
 };
 
 /// Encodes one output image, naming it in any failure warning.
@@ -887,7 +886,7 @@ impl CoverState {
         if pruned.len() != table_len {
             match serde_json::to_vec(&pruned) {
                 Ok(bytes) => {
-                    if let Err(e) = persistence::write_atomic(&self.recency_path, &bytes) {
+                    if let Err(e) = crate::utils::write_atomic(&self.recency_path, &bytes) {
                         warn!("Couldn't rewrite the cover recency table: {e}");
                     }
                 }

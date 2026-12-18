@@ -24,9 +24,9 @@ use crate::event_pipeline::EventPipeline;
 use crate::music_lib::covers::accessor::CoverAccessor;
 use crate::music_lib::covers::state::CoverState;
 use crate::music_lib::{Library, Playlist, Track, TrackId};
-use crate::persistence::Persistence;
 use crate::utils::init_dir;
 use crate::{Error, Event};
+use bg_atomic_writer::AtomicWriter;
 
 /// The item for which the cover has to be extracted.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -172,7 +172,7 @@ impl CoverCache {
         cache_dir: PathBuf,
         library: Arc<Library>,
         events: EventPipeline,
-        persistence: Persistence,
+        persistence: AtomicWriter,
     ) -> Result<Self, Error> {
         let config = Arc::new(ConfigCells::new(config));
         let state = Arc::new(CoverState::try_new(
@@ -408,7 +408,7 @@ fn load_recency(path: &Path) -> BTreeMap<CacheStem, u32> {
 
 /// Queues the recency table for the saver; the saver's unchanged-write gate skips
 /// redundant flushes, and a serialization failure is logged.
-fn queue_recency_save(persistence: &Persistence, path: &Path, recency: &BTreeMap<CacheStem, u32>) {
+fn queue_recency_save(persistence: &AtomicWriter, path: &Path, recency: &BTreeMap<CacheStem, u32>) {
     let bytes = match serde_json::to_vec(recency) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -416,7 +416,7 @@ fn queue_recency_save(persistence: &Persistence, path: &Path, recency: &BTreeMap
             return;
         }
     };
-    persistence.queue_save(crate::persistence::SaveJob {
+    persistence.schedule_write(bg_atomic_writer::SaveJob {
         path: path.to_path_buf(),
         bytes,
     });
@@ -426,7 +426,7 @@ fn dispatcher_loop(
     state: Arc<CoverState>,
     handle: Weak<mpsc::Sender<DispatcherEvent>>,
     receiver: Receiver<DispatcherEvent>,
-    persistence: Persistence,
+    persistence: AtomicWriter,
 ) {
     let mut queued_tasks: VecDeque<Task> = VecDeque::new();
     let mut running_tasks: HashMap<TaskKey, JoinHandle<()>> = HashMap::new();

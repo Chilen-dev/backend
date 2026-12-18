@@ -32,6 +32,7 @@ use std::{
 #[cfg(test)]
 use std::sync::RwLockWriteGuard;
 
+use bg_atomic_writer::AtomicWriter;
 use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
@@ -42,7 +43,6 @@ use crate::{
     Event, ResolvedPaths,
     event_pipeline::EventPipeline,
     music_lib::{Library, Track, TrackId, tracks_from_m3u8},
-    persistence::Persistence,
     playback::state::persistence::{
         PlayerStateStored, RestoreError, background_save_state, read_cached_state, save_state,
         state_file,
@@ -325,7 +325,7 @@ pub struct Player {
     state: Arc<RwLock<PlayerState>>,
     config: ConfigCells,
     paths: ResolvedPaths,
-    persistence: Persistence,
+    persistence: AtomicWriter,
     dispatch: mpsc::Sender<Command>,
     loop_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -425,7 +425,7 @@ impl Player {
         events: EventPipeline,
         paths: ResolvedPaths,
         statistics: Arc<Statistics>,
-        persistence: Persistence,
+        persistence: AtomicWriter,
         #[cfg(feature = "mpris")] mpris_connection: &MprisConnection,
     ) -> Result<Self, crate::Error> {
         trace!("Initializing the playback module");
@@ -1197,7 +1197,7 @@ fn playback_loop(
     state: Arc<RwLock<PlayerState>>,
     cache_dir: PathBuf,
     statistics: Arc<Statistics>,
-    persistence: Persistence,
+    persistence: AtomicWriter,
     library: Arc<Library>,
     receiver: mpsc::Receiver<Command>,
 ) {
@@ -1279,7 +1279,7 @@ fn run_tick(
     player: &rodio::Player,
     state: &RwLock<PlayerState>,
     statistics: &Statistics,
-    persistence: &Persistence,
+    persistence: &AtomicWriter,
     cache_dir: &Path,
     library: &Library,
 ) {
@@ -1315,7 +1315,7 @@ fn execute(
     player: &rodio::Player,
     state: &RwLock<PlayerState>,
     statistics: &Statistics,
-    persistence: &Persistence,
+    persistence: &AtomicWriter,
     cache_dir: &Path,
     library: &Library,
     command: Command,
@@ -1623,7 +1623,7 @@ fn skip_next_exec(
     player: &rodio::Player,
     state: &RwLock<PlayerState>,
     statistics: &Statistics,
-    persistence: &Persistence,
+    persistence: &AtomicWriter,
     cache_dir: &Path,
     library: &Library,
 ) {
@@ -1648,7 +1648,7 @@ fn load_current(
     _player: &rodio::Player,
     _state: &RwLock<PlayerState>,
     _statistics: &Statistics,
-    _persistence: &Persistence,
+    _persistence: &AtomicWriter,
     _cache_dir: &Path,
     _library: &Library,
 ) {
@@ -1675,7 +1675,7 @@ fn load_current(
     player: &rodio::Player,
     state: &RwLock<PlayerState>,
     statistics: &Statistics,
-    persistence: &Persistence,
+    persistence: &AtomicWriter,
     cache_dir: &Path,
     library: &Library,
 ) {

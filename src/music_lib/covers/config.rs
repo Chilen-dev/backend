@@ -89,7 +89,9 @@ pub struct Config {
 /// The default extraction concurrency: at most 4 threads, so one burst does not spread
 /// decoded buffers across an arena per core.
 fn default_extraction_threads() -> NonZero<usize> {
-    NonZero::new(4).unwrap().min(available_parallelism().unwrap_or(NonZero::new(1).unwrap()))
+    NonZero::new(4)
+        .unwrap()
+        .min(available_parallelism().unwrap_or(NonZero::new(1).unwrap()))
 }
 
 impl Default for Config {

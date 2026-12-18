@@ -1,0 +1,11 @@
+[package]
+name = "bg-atomic-writer"
+version = "0.1.0"
+authors = [ "tpaau <tpaau-17db@tutamail.com>" ]
+edition = "2024"
+license = "MIT"
+description = "A background loop that writes scheduled files atomically, plus a handle to it"
+
+[dependencies]
+atomic-write-file = "0.3"
+log = "0.4"

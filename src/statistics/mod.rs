@@ -12,12 +12,12 @@ use std::{
 use crate::{
     Error,
     music_lib::{Library, TrackId},
-    persistence::{Persistence, SaveJob, write_atomic},
     playback::QueueSourceKey,
     statistics::state::{State, StateStored},
     utils::init_dir,
 };
 
+use bg_atomic_writer::{AtomicWriter, SaveJob};
 use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 
@@ -196,7 +196,7 @@ fn load_state_at_or_before(stats_dir: &Path, at: SystemTime) -> Option<StateStor
 }
 
 impl Statistics {
-    pub(super) fn try_new(data_dir: &Path, persistence: Persistence) -> Result<Self, Error> {
+    pub(super) fn try_new(data_dir: &Path, persistence: AtomicWriter) -> Result<Self, Error> {
         let stats_dir = {
             let mut dir = data_dir.to_path_buf();
             dir.push("statistics");
@@ -389,7 +389,7 @@ fn stats_loop(
     stats_dir: PathBuf,
     initial_path: Option<PathBuf>,
     state: Arc<RwLock<State>>,
-    persistence: Persistence,
+    persistence: AtomicWriter,
 ) {
     const SAVE_INTERVAL: Duration = Duration::from_secs(30);
     let mut last_save: Option<SystemTime> = None;
@@ -439,7 +439,7 @@ fn stats_loop(
                     persistence.forget(path);
                 }
                 if let Some(bytes) = state_bytes(&state) {
-                    persistence.queue_save(SaveJob {
+                    persistence.schedule_write(SaveJob {
                         path: stats_file_path(&stats_dir, SystemTime::now()),
                         bytes,
                     });
@@ -474,7 +474,7 @@ fn stats_loop(
             }
 
             if let Some(bytes) = state_bytes(&state) {
-                persistence.queue_save(SaveJob { path, bytes });
+                persistence.schedule_write(SaveJob { path, bytes });
             }
         }
     }
@@ -482,7 +482,7 @@ fn stats_loop(
     debug!("Statistics loop stopping, performing the final flush");
     if let Some(bytes) = state_bytes(&state) {
         let path = stats_file_path(&stats_dir, SystemTime::now());
-        if let Err(e) = write_atomic(&path, &bytes) {
+        if let Err(e) = crate::utils::write_atomic(&path, &bytes) {
             error!("Could not flush the statistics data: {e}");
         }
     }

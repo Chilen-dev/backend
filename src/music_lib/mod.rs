@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use bg_atomic_writer::AtomicWriter;
 use log::{error, trace};
 use m3u8_rs::{MediaPlaylist, MediaSegment};
 use serde::Serialize;
@@ -25,7 +26,6 @@ use crate::{
     ResolvedPaths,
     event_pipeline::EventPipeline,
     music_lib::{indexer::Indexer, sorting::Sorter},
-    persistence::Persistence,
 };
 
 pub use config::*;
@@ -102,7 +102,7 @@ pub struct Library {
     indexer: Indexer,
     config: Arc<ConfigCells>,
     paths: ResolvedPaths,
-    persistence: Persistence,
+    persistence: AtomicWriter,
 }
 
 /// A read-locked view of the [`LibraryState`], guaranteed to be initialized by [`Library::library_ref`].
@@ -148,7 +148,7 @@ impl Library {
         paths: ResolvedPaths,
         events: EventPipeline,
         sorter: Sorter,
-        persistence: Persistence,
+        persistence: AtomicWriter,
     ) -> Result<Self, crate::Error> {
         let state = Arc::new(RwLock::new(None));
         let ready = Arc::new(Mutex::new(Vec::new()));
@@ -250,7 +250,7 @@ impl Library {
             Err(e) => return Err(e),
         };
         let job = library_save_job(lib, self.paths.data_dir.clone());
-        crate::persistence::write_atomic(&job.path, &job.bytes).map_err(|e| {
+        crate::utils::write_atomic(&job.path, &job.bytes).map_err(|e| {
             let e = Error::StateWriteFailed(e.to_string());
             error!("{e}");
             e
@@ -878,13 +878,13 @@ pub(crate) fn library_file(mut data_dir: PathBuf) -> PathBuf {
 }
 
 /// Serializes the library state into a save job for either save path.
-fn library_save_job(lib: LibraryState, data_dir: PathBuf) -> crate::persistence::SaveJob {
+fn library_save_job(lib: LibraryState, data_dir: PathBuf) -> bg_atomic_writer::SaveJob {
     let stored = LibraryStateStored::from(lib);
 
     let mut bytes = Vec::new();
     stored.serialize(&mut Serializer::new(&mut bytes)).unwrap();
 
-    crate::persistence::SaveJob {
+    bg_atomic_writer::SaveJob {
         path: library_file(data_dir),
         bytes,
     }
@@ -892,11 +892,11 @@ fn library_save_job(lib: LibraryState, data_dir: PathBuf) -> crate::persistence:
 
 /// Queue the library state for the background saver.
 pub(crate) fn save_library(
-    persistence: &Persistence,
+    persistence: &AtomicWriter,
     lib: LibraryState,
     data_dir: PathBuf,
 ) -> Result<(), Error> {
     trace!("Saving the library state");
-    persistence.queue_save(library_save_job(lib, data_dir));
+    persistence.schedule_write(library_save_job(lib, data_dir));
     Ok(())
 }

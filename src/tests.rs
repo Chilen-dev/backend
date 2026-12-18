@@ -56,7 +56,7 @@ pub(crate) fn test_library() -> &'static Arc<Library> {
             paths.clone(),
             EventPipeline::mock(),
             Sorter::none(),
-            crate::persistence::Persistence::try_new().expect("Couldn't create the test saver"),
+            bg_atomic_writer::AtomicWriter::try_new().expect("Couldn't create the test saver"),
         )
         .expect("Couldn't create the test library");
 
@@ -116,7 +116,7 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
             EventPipeline::mock(),
             paths,
             Arc::new(Statistics::mock()),
-            crate::persistence::Persistence::try_new().expect("Couldn't create the test saver"),
+            bg_atomic_writer::AtomicWriter::try_new().expect("Couldn't create the test saver"),
             &connection,
         )
         .expect("Couldn't create the test player");
@@ -127,7 +127,7 @@ pub(crate) fn test_player() -> &'static Arc<Player> {
             EventPipeline::mock(),
             paths,
             Arc::new(Statistics::mock()),
-            crate::persistence::Persistence::try_new().expect("Couldn't create the test saver"),
+            bg_atomic_writer::AtomicWriter::try_new().expect("Couldn't create the test saver"),
         )
         .expect("Couldn't create the test player");
 

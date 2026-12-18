@@ -1,12 +1,12 @@
 use std::{fs::read, path::PathBuf, time::Duration};
 
+use bg_atomic_writer::AtomicWriter;
 use log::{error, trace, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Serializer};
 
 use crate::{
     music_lib::{self, Library},
-    persistence::Persistence,
     playback::{
         Error, LoopState, PlaybackState, PlayerState, PlayerVolume, QueueEntry, QueueSourceKey,
         ShuffleState,
@@ -128,7 +128,7 @@ pub(crate) fn save_state(state: PlayerState, cache_dir: PathBuf) -> Result<(), E
         .map_err(Error::StateWriteFailed)?;
 
     // Synchronous so `shutdown` can rely on the save being flushed when this returns.
-    crate::persistence::write_atomic(&state_file(cache_dir), &bytes).map_err(|e| {
+    crate::utils::write_atomic(&state_file(cache_dir), &bytes).map_err(|e| {
         error!("Could not save the player state to cache: {e}");
         Error::StateWriteFailed(e.to_string())
     })
@@ -136,7 +136,7 @@ pub(crate) fn save_state(state: PlayerState, cache_dir: PathBuf) -> Result<(), E
 
 /// Queues a serialized snapshot of the player state for the saver thread.
 pub(crate) fn background_save_state(
-    persistence: &Persistence,
+    persistence: &AtomicWriter,
     state: PlayerState,
     cache_dir: PathBuf,
 ) {
@@ -147,7 +147,7 @@ pub(crate) fn background_save_state(
         return;
     };
 
-    persistence.queue_save(crate::persistence::SaveJob {
+    persistence.schedule_write(bg_atomic_writer::SaveJob {
         path: state_file(cache_dir),
         bytes,
     });

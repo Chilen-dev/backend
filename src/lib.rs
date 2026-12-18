@@ -1,7 +1,6 @@
 pub mod config;
 pub(crate) mod event_pipeline;
 pub mod music_lib;
-pub(crate) mod persistence;
 pub mod playback;
 pub mod statistics;
 #[cfg(test)]
@@ -146,13 +145,16 @@ impl Backend {
         // be returned instead of pooling one arena per thread; must run before any worker
         // thread spawns.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 1)
+        };
 
         let paths = ResolvedPaths::try_new(config.cache_dir.clone(), config.data_dir.clone())?;
 
         let sorter = Sorter::new(config.locale);
 
-        let persistence = persistence::Persistence::try_new()?;
+        let persistence = bg_atomic_writer::AtomicWriter::try_new()
+            .map_err(|e| Error::PersistenceFailed(e.to_string()))?;
 
         let statistics = Arc::new(Statistics::try_new(&paths.data_dir, persistence.clone())?);
 
