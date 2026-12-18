@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 pub mod config;
 pub(crate) mod event_pipeline;
 pub mod music_lib;
