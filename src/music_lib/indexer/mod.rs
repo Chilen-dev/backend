@@ -112,6 +112,12 @@ fn indexer_dispatch(
                 ) {
                     Ok(new_lib) => {
                         *library.write().unwrap() = Some(new_lib.clone());
+
+                        // Announce only after publication. Consumers refresh from the library when
+                        // they receive these, so it must be set first.
+                        events.emit(crate::Event::LibraryChanged);
+                        events.emit(crate::Event::LoadProgressChanged(music_lib::Progress::Done));
+
                         // Wake anyone waiting for the first install. A waiter either saw
                         // the state above and resolved on its own, or registered under
                         // the read lock before this write, so no wakeup can be lost.

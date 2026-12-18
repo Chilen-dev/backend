@@ -166,15 +166,11 @@ pub(crate) fn load(
         LibraryState::new(tracks, events.clone(), sorter)
     };
 
-    events.emit(Event::LibraryChanged);
-
     let time_elapsed = time_start.elapsed().unwrap_or(Duration::from_secs(0));
     trace!(
         "Done loading the music library in {:.2}s",
         time_elapsed.as_secs_f64()
     );
-
-    events.emit(Event::LoadProgressChanged(Progress::Done));
 
     Ok(lib)
 }
