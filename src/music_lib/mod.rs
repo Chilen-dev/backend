@@ -100,7 +100,7 @@ pub struct Library {
     /// indexer (and [`Library::install_for_tests`]) once the state lands.
     ready: Arc<Mutex<Vec<mpsc::Sender<()>>>>,
     indexer: Indexer,
-    config: Arc<ConfigCells>,
+    pub config: Arc<ConfigCells>,
     paths: ResolvedPaths,
     persistence: AtomicWriter,
 }

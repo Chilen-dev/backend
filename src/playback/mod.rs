@@ -323,7 +323,7 @@ pub struct Player {
     _device_sink: rodio::MixerDeviceSink,
     library: Arc<Library>,
     state: Arc<RwLock<PlayerState>>,
-    config: ConfigCells,
+    pub config: ConfigCells,
     paths: ResolvedPaths,
     persistence: AtomicWriter,
     dispatch: mpsc::Sender<Command>,
