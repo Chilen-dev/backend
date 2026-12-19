@@ -6,17 +6,18 @@ mod tests;
 
 use std::time::Duration;
 
-use log::{error, trace};
+use log::{error, info, trace};
 
 use rand::seq::SliceRandom;
 
 use crate::{
     Event,
     event_pipeline::EventPipeline,
-    music_lib::TrackId,
+    music_lib::{Library, TrackId},
     playback::{
         Error, LoopState, PlaybackState, PlayerVolume, QueueEntry, QueueSourceKey, ShuffleState,
     },
+    statistics::Statistics,
 };
 
 #[cfg(feature = "mpris")]
@@ -495,6 +496,39 @@ impl PlayerState {
                 }
             }
         }
+    }
+
+    /// Jumps to the next entry and stops when the current id no longer resolves in `library`,
+    /// returning whether it was gone.
+    ///
+    /// A library reload can remove the track that is in play: playback must not continue on it. The
+    /// jump follows the loop mode and takes exactly one step, matching the module's no-recursion
+    /// rule.
+    pub(crate) fn stop_if_current_gone(
+        &mut self,
+        library: &Library,
+        statistics: &Statistics,
+    ) -> bool {
+        let Some(id) = self.current_id() else {
+            return false;
+        };
+        if library.find_track_by_id(id).is_ok() {
+            return false;
+        }
+
+        self.set_player_position(Duration::ZERO);
+        let jumped = self.next_track().is_some();
+        self.set_playback_state(PlaybackState::Stopped);
+        statistics.paused();
+        info!(
+            "The current track is gone from the library; stopped {}",
+            if jumped {
+                "on the next entry"
+            } else {
+                "at the end of the queue"
+            }
+        );
+        true
     }
 
     fn on_track_changed(&self) {

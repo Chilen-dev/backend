@@ -397,6 +397,11 @@ impl Player {
         }
     }
 
+    /// Re-checks the current queue entry against a changed library.
+    pub(crate) fn library_changed(&self) {
+        self.send_command(Command::ValidateCurrent);
+    }
+
     /// Waits until the loop has executed every command sent so far. Test-only: commands
     /// are asynchronous, so assertions need a barrier. Never call while holding a state
     /// guard, or the loop blocks on the lock this thread holds.
@@ -1160,6 +1165,9 @@ enum Command {
     Play(Option<usize>),
     Pause,
     Stop,
+    /// Re-checks the current entry against a library that changed, sent by
+    /// [`Player::library_changed`].
+    ValidateCurrent,
     PlayNewQueue {
         source: QueueSourceKey,
         tracks: Vec<TrackId>,
@@ -1374,6 +1382,16 @@ fn execute(
                 s.set_playback_state(PlaybackState::Stopped);
             }
             statistics.paused();
+            player.stop();
+            player.clear();
+        }
+        Command::ValidateCurrent => {
+            {
+                let mut s = state.write().unwrap();
+                if !s.stop_if_current_gone(library, statistics) {
+                    return;
+                }
+            }
             player.stop();
             player.clear();
         }

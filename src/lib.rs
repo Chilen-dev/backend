@@ -9,7 +9,7 @@ pub mod statistics;
 mod tests;
 pub(crate) mod utils;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 #[cfg(feature = "mpris")]
 use std::time::Duration;
 
@@ -162,12 +162,19 @@ impl Backend {
 
         let statistics = Arc::new(Statistics::try_new(&paths.data_dir, persistence.clone())?);
 
-        // Statistics snapshots the library's track ids on every library change, so this
-        // event doubles as that module's input alongside the frontend's handler.
+        // Statistics snapshots the library's track IDs on every library change, so this
+        // event doubles as that module's input alongside the frontend's handler. The player
+        // revalidates its current entry on the same event: a reload can remove the track
+        // that is in play.
         let stats_for_events = statistics.clone();
+        let player_slot = Arc::new(OnceLock::<Weak<Player>>::new());
+        let player_for_events = Arc::clone(&player_slot);
         let events = EventPipeline::new(move |event| {
             if matches!(event, Event::LibraryChanged) {
                 stats_for_events.library_changed();
+                if let Some(player) = player_for_events.get().and_then(Weak::upgrade) {
+                    player.library_changed();
+                }
             }
             handle_event(event);
         });
@@ -214,6 +221,8 @@ impl Backend {
             statistics.clone(),
             persistence.clone(),
         )?);
+
+        let _ = player_slot.set(Arc::downgrade(&player));
 
         Ok(Self {
             library: library.clone(),

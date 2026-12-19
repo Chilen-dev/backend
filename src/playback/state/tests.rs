@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use crate::{
     music_lib::{Track, TrackId},
-    playback::{PlayerState, QueueSourceKey, ShuffleState},
+    playback::{LoopState, PlaybackState, PlayerState, QueueEntry, QueueSourceKey, ShuffleState},
+    statistics::Statistics,
+    tests::{test_library, test_tracks},
 };
 
 /// The ids of the given tracks, in order - what the queue stores.
@@ -52,4 +54,63 @@ fn play_new_queue_empty_queue_with_index_is_safe() {
 
     assert_eq!(state.position, 0);
     assert_eq!(state.current_id(), None);
+}
+
+/// A playing state parked at `position` over the given entries, shuffle and loop off.
+fn playing_at(position: usize, entries: Vec<QueueEntry>) -> PlayerState {
+    let mut state = PlayerState::mock();
+    state.entries = entries;
+    state.shuffled_track_indices = (0..state.entries.len()).collect();
+    state.position = position;
+    state.shuffle_state = ShuffleState::Off;
+    state.loop_state = LoopState::Off;
+    state.set_playback_state(PlaybackState::Playing);
+    state
+}
+
+fn queue_entry(id: TrackId, source_index: usize) -> QueueEntry {
+    QueueEntry {
+        id,
+        source: custom_source(),
+        source_index,
+    }
+}
+
+// A reload that removed the playing track must stop playback on the next entry.
+#[test]
+fn gone_current_track_stops_on_the_next_entry() {
+    let library = test_library();
+    let live = test_tracks()[0].track_id();
+    let mut state = playing_at(
+        0,
+        vec![queue_entry(TrackId(u64::MAX), 0), queue_entry(live, 1)],
+    );
+
+    assert!(state.stop_if_current_gone(library, &Statistics::mock()));
+    assert_eq!(state.position, 1, "jumped one entry forward");
+    assert_eq!(state.current_id(), Some(live));
+    assert_eq!(state.playback_state, PlaybackState::Stopped);
+}
+
+// A current track that still resolves must not interrupt playback.
+#[test]
+fn a_resolvable_current_track_keeps_playing() {
+    let library = test_library();
+    let live = test_tracks()[0].track_id();
+    let mut state = playing_at(0, vec![queue_entry(live, 0)]);
+
+    assert!(!state.stop_if_current_gone(library, &Statistics::mock()));
+    assert_eq!(state.position, 0);
+    assert_eq!(state.playback_state, PlaybackState::Playing);
+}
+
+// With no next entry there is nowhere to jump: stop in place instead.
+#[test]
+fn a_gone_current_at_the_end_stops_in_place() {
+    let library = test_library();
+    let mut state = playing_at(0, vec![queue_entry(TrackId(u64::MAX), 0)]);
+
+    assert!(state.stop_if_current_gone(library, &Statistics::mock()));
+    assert_eq!(state.position, 0, "nowhere to jump");
+    assert_eq!(state.playback_state, PlaybackState::Stopped);
 }
