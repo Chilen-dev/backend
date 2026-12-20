@@ -473,3 +473,55 @@ fn seek_below_round_threshold_seeks_in_place() {
         "expected an in-place seek to roughly 1s, got {position:?}"
     );
 }
+
+#[test]
+fn resuming_a_stopped_queue_with_a_gone_entry_starts_on_the_stopped_track() {
+    // Regression: the stopped branch of `toggle_playing` passed the play position to
+    // `play(Some(..))`, a view-index API. The gone entry drops its row from the view,
+    // so the resume started one entry past the stopped track.
+    let _guard = setup_test_env();
+    let player = test_player();
+
+    let tracks = test_tracks();
+    let stopped = tracks[1].track_id();
+    let mut state = PlayerState::mock();
+    state.entries = vec![
+        QueueEntry {
+            id: tracks[0].track_id(),
+            source: custom_source(),
+            source_index: 0,
+        },
+        QueueEntry {
+            id: TrackId(u64::MAX),
+            source: custom_source(),
+            source_index: 1,
+        },
+        QueueEntry {
+            id: stopped,
+            source: custom_source(),
+            source_index: 2,
+        },
+        QueueEntry {
+            id: tracks[2].track_id(),
+            source: custom_source(),
+            source_index: 3,
+        },
+    ];
+    state.shuffled_track_indices = (0..state.entries.len()).collect();
+    state.position = 2;
+    state.set_playback_state(PlaybackState::Stopped);
+    *player.state.write().unwrap() = state;
+
+    player.toggle_playing().expect("the resume must succeed");
+    player.pump();
+
+    assert_eq!(
+        player.player_state_ref().current_id(),
+        Some(stopped),
+        "resume must start on the stopped track, not the entry after it"
+    );
+    assert_eq!(
+        player.player_state_ref().playback_state,
+        PlaybackState::Playing
+    );
+}

@@ -613,9 +613,8 @@ impl Player {
             }
             PlaybackState::Stopped => {
                 if state.current_id().is_some() {
-                    let pos = state.position;
                     drop(state);
-                    self.play(Some(pos))
+                    self.play(None)
                 } else {
                     Err(Error::QueueEmpty)
                 }
