@@ -2,7 +2,7 @@
 
 Highly configurable local music player backend with advanced library organization, playlists, favorites and desktop integration.
 
-The [Chilen](https://github.com/tpaau/chilen) desktop player already uses this backend; treat that project as the reference implementation when integrating it.
+The [Chilen](https://github.com/Chilen-dev/chilen) desktop player already uses this backend; treat that project as the reference implementation when integrating it.
 
 ## Features
 
