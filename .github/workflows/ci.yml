@@ -32,11 +32,6 @@ jobs:
       - uses: actions/checkout@v6
       - uses: tpaau/init-pulse@main
 
-      - name: Install alsa
-        run: |
-          sudo apt-get update -y
-          sudo apt install -y "${{ env.DEPS_APT }}"
-
       - name: Update Rust
         run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}
 
@@ -54,6 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: tpaau/init-pulse@main
 
       - name: Update Rust
         run: rustup update stable && rustup default stable
