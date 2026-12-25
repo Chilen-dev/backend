@@ -35,7 +35,7 @@ chilen_backend = { git = "https://github.com/Chilen-dev/backend" }
 - **Media Server Support**: whether the system's media server protocol is implemented (eg. MPRIS on Linux).
 - **Supported**: whether the system is officially supported and maintained.
 
-The backend has an unusual memory profile that allocators often don't like. Startup indexing causes a burst of allocations, and the optional cover extraction causes further bursts. Only glibc on Linux is currently supported because of this; other C libraries should work, but the backend may use more memory than usual.
+The backend has an unusual memory profile that allocators often don't like. Startup indexing causes a burst of allocations, and the optional cover extraction causes further bursts. Only allocators providing glibc-compatible API on Linux are currently supported because of this; others should work, but the backend may use more memory than usual.
 
 ## Examples
 

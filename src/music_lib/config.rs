@@ -1,9 +1,8 @@
 use std::{path::PathBuf, sync::RwLock};
 
-use log::error;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, music_lib::indexer, utils::init_dir};
+use crate::{Error, music_lib::indexer};
 
 #[cfg_attr(test, derive(Default))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -56,12 +55,6 @@ impl ConfigCells {
     pub(crate) fn try_new(config: Config) -> Result<Self, Error> {
         validate_separators(&config.value_separators)?;
 
-        if let Err(e) = init_dir(&config.music_dir, true) {
-            let msg = format!("Failed to initialize the music library directory: {e}");
-            error!("{msg}");
-            return Err(Error::LibrarySourceUnreadable(msg));
-        }
-
         Ok(Self {
             value_separators: config.value_separators.into(),
             indexer: indexer::ConfigCells::new(config.indexer),
@@ -84,15 +77,10 @@ impl ConfigCells {
         self.music_dir.read().unwrap().clone()
     }
 
-    pub fn set_music_dir(&self, dir: PathBuf) -> Result<(), Error> {
-        if let Err(e) = init_dir(&dir, true) {
-            let msg = format!("Failed to initialize the music library directory: {e}");
-            error!("{msg}");
-            return Err(Error::LibrarySourceUnreadable(msg));
-        }
-
+    /// Sets the music directory.
+    ///
+    /// The path is taken as given; the next library load reports whether it can be read.
+    pub fn set_music_dir(&self, dir: PathBuf) {
         *self.music_dir.write().unwrap() = dir;
-
-        Ok(())
     }
 }

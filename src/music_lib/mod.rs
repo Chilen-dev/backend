@@ -53,6 +53,7 @@ pub enum Error {
     InvalidPlaylistName(String),
     StateWriteFailed(String),
     StateNotReadable(String),
+    SourceUnreadable(String),
     IndexOutOutBounds { index: usize, len: usize },
 }
 
@@ -84,6 +85,9 @@ impl std::fmt::Display for Error {
                 write!(f, "The playlist name \"{name}\" is invalid")
             }
             Error::StateNotReadable(e) => write!(f, "Could not read the library state: {e}"),
+            Error::SourceUnreadable(e) => {
+                write!(f, "The music library source is unreadable: {e}")
+            }
             Error::IndexOutOutBounds { index, len } => {
                 write!(f, "Index {index} is out of bounds for {len} items")
             }

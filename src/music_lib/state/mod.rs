@@ -3,7 +3,7 @@ mod playlist;
 mod track;
 
 use std::{
-    fs::{read, rename},
+    fs::{read, read_dir, rename},
     path::{Path, PathBuf},
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
@@ -86,7 +86,28 @@ pub enum Progress {
     Failed(Error),
 }
 
+/// Checks that the music directory can be indexed: the path exists, is a directory, and
+/// can be read.
+fn check_music_dir(dir: &Path) -> Result<(), String> {
+    let meta = match std::fs::metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("{dir:?} does not exist"));
+        }
+        Err(e) => return Err(format!("Could not inspect {dir:?}: {e}")),
+    };
+    if !meta.is_dir() {
+        return Err(format!("{dir:?} is not a directory"));
+    }
+    if let Err(e) = read_dir(dir) {
+        return Err(format!("Could not read {dir:?}: {e}"));
+    }
+    Ok(())
+}
+
 /// Indexes the music directory and merges the saved library state into the result.
+///
+/// Fails with [`Error::SourceUnreadable`] when the music directory cannot be read.
 pub(crate) fn load(
     config: Arc<music_lib::ConfigCells>,
     data_dir: PathBuf,
@@ -94,6 +115,13 @@ pub(crate) fn load(
     sorter: Sorter,
 ) -> Result<LibraryState, Error> {
     trace!("Loading the music library");
+
+    let music_dir = config.music_dir();
+    if let Err(msg) = check_music_dir(&music_dir) {
+        error!("{msg}");
+        events.emit(Event::LibraryLoadFailed(msg.clone()));
+        return Err(Error::SourceUnreadable(msg));
+    }
 
     let time_start = SystemTime::now();
 
@@ -190,5 +218,43 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first.file_stem(), Some("library".as_ref()));
         assert!(first.to_string_lossy().contains("corrupt-"));
+    }
+
+    // The source path is only checked when the library loads: construction must accept any
+    // path, and neither step may create the directory behind the user's back.
+    #[test]
+    fn a_missing_music_dir_is_accepted_and_rejected_at_the_load_gate() {
+        let base = std::env::temp_dir().join(format!("chilen_music_dir_{}", std::process::id()));
+        let missing = base.join("missing");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("Couldn't create the scratch directory");
+        let file = base.join("not_a_dir");
+        std::fs::write(&file, b"x").expect("Couldn't write the scratch file");
+
+        let config = music_lib::Config {
+            music_dir: missing.clone(),
+            ..Default::default()
+        };
+        let result = music_lib::ConfigCells::try_new(config);
+        let cells = result.expect("Construction must accept any path");
+        assert!(
+            !missing.exists(),
+            "Construction must not create the music directory"
+        );
+
+        assert!(
+            check_music_dir(&cells.music_dir()).is_err(),
+            "A missing path must be rejected"
+        );
+        assert!(
+            check_music_dir(&file).is_err(),
+            "A path that is not a directory must be rejected"
+        );
+        assert!(
+            check_music_dir(&base).is_ok(),
+            "A readable directory must pass"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

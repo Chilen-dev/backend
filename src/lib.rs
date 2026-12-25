@@ -42,8 +42,6 @@ pub enum Error {
     SinkOpenFailed(String),
     /// The playback loop could not be started.
     PlaybackLoopFailed(String),
-    /// The music library directory could not be read.
-    LibrarySourceUnreadable(String),
     /// The indexer could not be started.
     IndexerFailed(String),
     /// The state saver could not be started.
@@ -82,9 +80,6 @@ impl std::fmt::Display for Error {
             Error::SinkOpenFailed(e) => write!(f, "Could not open the audio sink: {e}"),
             Error::PlaybackLoopFailed(e) => {
                 write!(f, "Could not start the playback loop: {e}")
-            }
-            Error::LibrarySourceUnreadable(e) => {
-                write!(f, "The music library directory is unreadable: {e}")
             }
             Error::IndexerFailed(e) => write!(f, "Could not start the indexer: {e}"),
             Error::PersistenceFailed(e) => {
