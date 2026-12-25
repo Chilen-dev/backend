@@ -404,6 +404,12 @@ impl PlayerState {
         self.mpris_dispatch.seeked();
     }
 
+    /// Re-emits the metadata over MPRIS.
+    #[cfg(feature = "mpris")]
+    pub(crate) fn refresh_mpris_metadata(&self) {
+        self.mpris_dispatch.refresh_metadata();
+    }
+
     pub(crate) fn set_player_volume(&mut self, player_volume: PlayerVolume) {
         self.player_volume = player_volume;
         self.events.emit(Event::PlayerStateChanged);

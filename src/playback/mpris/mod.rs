@@ -160,11 +160,45 @@ fn start_mpris(
     Ok(())
 }
 
+/// What the clients were last told, so a refresh only emits what changed.
+///
+/// Cover extraction re-dispatches [`Command::RefreshMetadata`] in bursts, and re-sending identical
+/// metadata would make shells reload the art for nothing.
+#[derive(Default)]
+struct LastSent {
+    metadata: Option<Property>,
+    /// One slot per navigation capability, so only the flipped one goes out.
+    can_go: [Option<Property>; 2],
+}
+
+impl LastSent {
+    /// Records `meta` and `can_go`, returning only the values that differ from the last emission.
+    ///
+    /// An empty result means no `PropertiesChanged` signal is due.
+    fn refresh(&mut self, meta: mpris_server::Metadata, can_go: [Property; 2]) -> Vec<Property> {
+        let meta = Property::Metadata(meta);
+        let mut changed = Vec::new();
+        if self.metadata.as_ref() != Some(&meta) {
+            self.metadata = Some(meta.clone());
+            changed.push(meta);
+        }
+        for (slot, now) in self.can_go.iter_mut().zip(can_go) {
+            if slot.as_ref() != Some(&now) {
+                *slot = Some(now.clone());
+                changed.push(now);
+            }
+        }
+        changed
+    }
+}
+
 /// Serves MPRIS commands until every [`Command`] sender is dropped.
 fn mpris_loop(interface: MprisInterface, receiver: mpsc::Receiver<Command>) {
     trace!("Starting the MPRIS server");
 
     let mut last_restart: Option<Instant> = None;
+    // What the clients last saw, kept across server restarts.
+    let mut last_sent = LastSent::default();
 
     loop {
         if let Some(last) = last_restart {
@@ -242,8 +276,11 @@ fn mpris_loop(interface: MprisInterface, receiver: mpsc::Receiver<Command>) {
                     let can_go = can_go_properties(&interface.player);
                     let meta =
                         current_meta(&interface.player, &interface.cover_cache).unwrap_or_default();
-                    let mut properties = vec![Property::Metadata(meta)];
-                    properties.extend(can_go);
+
+                    let properties = last_sent.refresh(meta, can_go);
+                    if properties.is_empty() {
+                        continue;
+                    }
                     properties
                 }
                 Command::Seeked => {
@@ -753,4 +790,70 @@ pub(crate) fn get_meta(
     };
 
     builder.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use mpris_server::Metadata;
+
+    use super::*;
+    use crate::{event_pipeline::EventPipeline, playback::state::PlayerState};
+
+    fn meta(title: &str) -> Metadata {
+        Metadata::builder().title(title).build()
+    }
+
+    fn can_go(next: bool) -> [Property; 2] {
+        [Property::CanGoPrevious(true), Property::CanGoNext(next)]
+    }
+
+    #[test]
+    fn first_refresh_emits_everything() {
+        let mut last = LastSent::default();
+
+        // Metadata plus both navigation capabilities.
+        assert_eq!(last.refresh(meta("song"), can_go(true)).len(), 3);
+    }
+
+    #[test]
+    fn unchanged_refresh_emits_nothing() {
+        // The cover-extraction burst path: identical values must not signal.
+        let mut last = LastSent::default();
+        last.refresh(meta("song"), can_go(true));
+
+        assert!(last.refresh(meta("song"), can_go(true)).is_empty());
+    }
+
+    #[test]
+    fn landed_cover_emits_only_metadata() {
+        let mut last = LastSent::default();
+        last.refresh(Metadata::default(), can_go(true));
+
+        let changed = last.refresh(meta("song"), can_go(true));
+
+        assert_eq!(changed, vec![Property::Metadata(meta("song"))]);
+    }
+
+    #[test]
+    fn capability_flip_emits_only_can_go() {
+        let mut last = LastSent::default();
+        last.refresh(meta("song"), can_go(true));
+
+        let changed = last.refresh(meta("song"), can_go(false));
+
+        assert_eq!(changed, vec![Property::CanGoNext(false)]);
+    }
+
+    #[test]
+    fn player_state_refresh_dispatches_command() {
+        let connection = MprisConnection::default();
+        let state = PlayerState::empty(EventPipeline::mock(), connection.dispatch);
+
+        state.refresh_mpris_metadata();
+
+        assert!(matches!(
+            connection.receiver.try_recv(),
+            Ok(Command::RefreshMetadata)
+        ));
+    }
 }

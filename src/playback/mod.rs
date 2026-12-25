@@ -359,6 +359,12 @@ impl Player {
         self.state.read().unwrap()
     }
 
+    /// Re-emits the current MPRIS metadata.
+    #[cfg(feature = "mpris")]
+    pub(crate) fn refresh_mpris_metadata(&self) {
+        self.player_state_ref().refresh_mpris_metadata();
+    }
+
     /// The mutable counterpart of [`Player::player_state_ref`]. The playback loop is the
     /// only writer in production; tests use this to arrange fixtures directly.
     #[cfg(test)]

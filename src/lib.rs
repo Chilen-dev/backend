@@ -171,6 +171,14 @@ impl Backend {
                     player.library_changed();
                 }
             }
+            #[cfg(feature = "mpris")]
+            {
+                if matches!(event, Event::CoverExtracted | Event::CoverCachePurged)
+                    && let Some(player) = player_for_events.get().and_then(Weak::upgrade)
+                {
+                    player.refresh_mpris_metadata();
+                }
+            }
             handle_event(event);
         });
 
