@@ -315,11 +315,40 @@ impl PlayerVolume {
     }
 }
 
+/// The mixer loads build on and the player currently loaded.
+struct Sink {
+    mixer: rodio::mixer::Mixer,
+    loaded: RwLock<Arc<rodio::Player>>,
+}
+
+impl Sink {
+    fn new(mixer: rodio::mixer::Mixer, first: rodio::Player) -> Self {
+        Self {
+            mixer,
+            loaded: RwLock::new(Arc::new(first)),
+        }
+    }
+
+    fn current(&self) -> Arc<rodio::Player> {
+        self.loaded.read().unwrap().clone()
+    }
+
+    fn build(&self) -> Arc<rodio::Player> {
+        Arc::new(rodio::Player::connect_new(&self.mixer))
+    }
+
+    /// Makes `player` the loaded one.
+    fn install(&self, player: Arc<rodio::Player>) {
+        *self.loaded.write().unwrap() = player;
+    }
+}
+
 pub struct Player {
-    player_handle: Arc<rodio::Player>,
-    /// The device sink owning the OS audio stream; dropping it stops all audio, so it
-    /// lives exactly as long as this handle (opened in [`Player::try_new`]). Never read,
-    /// held purely for its `Drop`.
+    sink: Arc<Sink>,
+    /// The device sink owning the OS audio stream.
+    ///
+    /// Dropping it stops all audio, so it lives exactly as long as this handle. Never read, held
+    /// purely for its `Drop`.
     _device_sink: rodio::MixerDeviceSink,
     library: Arc<Library>,
     state: Arc<RwLock<PlayerState>>,
@@ -349,9 +378,9 @@ impl Player {
     /// track by seeking forward.
     const SEEK_ROUND_THRESHOLD: Duration = Duration::from_secs(1);
 
-    /// Read access to the audio player handle.
-    fn player_handle(&self) -> &rodio::Player {
-        &self.player_handle
+    /// Read access to the currently loaded audio player.
+    fn player_handle(&self) -> Arc<rodio::Player> {
+        self.sink.current()
     }
 
     /// Reads the [`PlayerState`], acquiring the lock here so call sites cannot forget it.
@@ -481,9 +510,10 @@ impl Player {
         // Ownership is deliberate (the `device_sink` field keeps the stream alive), so
         // rodio's drop warning would only ever fire at a clean shutdown.
         handle.log_on_drop(false);
-        let player = rodio::Player::connect_new(handle.mixer());
-        player.set_volume(state.player_volume.get());
-        let player = Arc::new(player);
+        let mixer = handle.mixer().clone();
+        let first = rodio::Player::connect_new(&mixer);
+        first.set_volume(state.player_volume.get());
+        let sink = Arc::new(Sink::new(mixer, first));
         trace!("Player handle initialized, audio playback should work fine!");
 
         events.emit(Event::PlayerStateChanged);
@@ -493,7 +523,7 @@ impl Player {
         let state = Arc::new(RwLock::new(state));
         let (dispatch, command_receiver) = mpsc::channel();
         let loop_handle = {
-            let player = player.clone();
+            let sink = sink.clone();
             let state = state.clone();
             let cache_dir = paths.cache_dir.clone();
             let persistence = persistence.clone();
@@ -502,7 +532,7 @@ impl Player {
                 .name("playback_loop".to_owned())
                 .spawn(move || {
                     playback_loop(
-                        player,
+                        sink,
                         state,
                         cache_dir,
                         statistics,
@@ -540,7 +570,7 @@ impl Player {
         }
 
         Ok(Self {
-            player_handle: player,
+            sink,
             _device_sink: handle,
             library,
             state,
@@ -1206,7 +1236,7 @@ enum Command {
 }
 
 fn playback_loop(
-    player: Arc<rodio::Player>,
+    sink: Arc<Sink>,
     state: Arc<RwLock<PlayerState>>,
     cache_dir: PathBuf,
     statistics: Arc<Statistics>,
@@ -1243,7 +1273,7 @@ fn playback_loop(
             }
             Ok(command) => {
                 execute(
-                    &player,
+                    &sink,
                     &state,
                     &statistics,
                     &persistence,
@@ -1256,7 +1286,7 @@ fn playback_loop(
                 ticks_since_save += 1;
                 #[cfg(not(test))]
                 run_tick(
-                    &player,
+                    &sink,
                     &state,
                     &statistics,
                     &persistence,
@@ -1289,17 +1319,18 @@ fn playback_loop(
 /// sink.
 #[cfg(not(test))]
 fn run_tick(
-    player: &rodio::Player,
+    sink: &Sink,
     state: &RwLock<PlayerState>,
     statistics: &Statistics,
     persistence: &AtomicWriter,
     cache_dir: &Path,
     library: &Library,
 ) {
+    let player = sink.current();
     let mut s = state.write().unwrap();
     if s.is_playing() && player.empty() {
-        // Commands always leave the sink holding what they loaded, so an empty sink
-        // while Playing can only be a natural end: advance per the repeat mode.
+        // Loads install a fresh player whose queue holds exactly the current track, so an
+        // empty sink while Playing can only be a natural end: advance per the repeat mode.
         s.set_player_position(Duration::ZERO);
         if let Some(track) = s.next_track() {
             statistics.played(track, s.queue_source.clone());
@@ -1310,7 +1341,7 @@ fn run_tick(
             return;
         }
         drop(s);
-        load_current(player, state, statistics, persistence, cache_dir, library);
+        load_current(sink, state, statistics, persistence, cache_dir, library);
         return;
     }
     if !player.is_paused() && !player.empty() {
@@ -1325,7 +1356,7 @@ fn run_tick(
 /// Only the playback loop thread calls this, so nothing else can interleave between the
 /// mutation and the sink work - there are no premise checks to re-verify after an open.
 fn execute(
-    player: &rodio::Player,
+    sink: &Sink,
     state: &RwLock<PlayerState>,
     statistics: &Statistics,
     persistence: &AtomicWriter,
@@ -1333,6 +1364,9 @@ fn execute(
     library: &Library,
     command: Command,
 ) {
+    // Loads swap in a fresh player as their last sink step, so nothing below consults the old
+    // handle after a swap.
+    let player = sink.current();
     match command {
         Command::Play(index) => match index {
             Some(play_index) => {
@@ -1346,7 +1380,7 @@ fn execute(
                         return;
                     }
                 }
-                load_current(player, state, statistics, persistence, cache_dir, library);
+                load_current(sink, state, statistics, persistence, cache_dir, library);
             }
             None => {
                 let mut s = state.write().unwrap();
@@ -1361,7 +1395,7 @@ fn execute(
                 let needs_load = player.empty();
                 drop(s);
                 if needs_load {
-                    load_current(player, state, statistics, persistence, cache_dir, library);
+                    load_current(sink, state, statistics, persistence, cache_dir, library);
                 } else {
                     player.play();
                 }
@@ -1419,7 +1453,7 @@ fn execute(
                 }
             };
             if has_target {
-                load_current(player, state, statistics, persistence, cache_dir, library);
+                load_current(sink, state, statistics, persistence, cache_dir, library);
             } else {
                 // Drop the outgoing track and leave the transport as the state mutation left it
                 statistics.paused();
@@ -1475,14 +1509,14 @@ fn execute(
                 }
             };
             if load {
-                load_current(player, state, statistics, persistence, cache_dir, library);
+                load_current(sink, state, statistics, persistence, cache_dir, library);
             } else if clear {
                 player.stop();
                 player.clear();
             }
         }
         Command::SkipNext => {
-            skip_next_exec(player, state, statistics, persistence, cache_dir, library);
+            skip_next_exec(sink, state, statistics, persistence, cache_dir, library);
         }
         Command::SkipPrevious => {
             {
@@ -1496,7 +1530,7 @@ fn execute(
                 s.set_player_position(Duration::ZERO);
                 s.set_playback_state(PlaybackState::Playing);
             }
-            load_current(player, state, statistics, persistence, cache_dir, library);
+            load_current(sink, state, statistics, persistence, cache_dir, library);
         }
         Command::SetPosition(pos) => {
             let past_end = {
@@ -1514,7 +1548,7 @@ fn execute(
                 }
             };
             if past_end {
-                skip_next_exec(player, state, statistics, persistence, cache_dir, library);
+                skip_next_exec(sink, state, statistics, persistence, cache_dir, library);
             } else {
                 // The sink seek runs with no lock held: `try_seek` waits on the audio
                 // callback, and holding the state lock across that wait would freeze
@@ -1544,13 +1578,13 @@ fn execute(
                 };
                 let Ok(track) = library.find_track_by_id(id) else {
                     drop(s);
-                    skip_next_exec(player, state, statistics, persistence, cache_dir, library);
+                    skip_next_exec(sink, state, statistics, persistence, cache_dir, library);
                     return;
                 };
                 seek_target(s.player_position, track.duration, delta)
             };
             match target {
-                None => skip_next_exec(player, state, statistics, persistence, cache_dir, library),
+                None => skip_next_exec(sink, state, statistics, persistence, cache_dir, library),
                 Some(pos) => {
                     // See `Command::SetPosition`: no lock across the sink's callback wait.
                     if !player.empty()
@@ -1643,7 +1677,7 @@ fn execute(
 /// seek paths. The handle has already classified queue-end errors, so a `None` here means
 /// the queue moved between validation and execution.
 fn skip_next_exec(
-    player: &rodio::Player,
+    sink: &Sink,
     state: &RwLock<PlayerState>,
     statistics: &Statistics,
     persistence: &AtomicWriter,
@@ -1661,20 +1695,26 @@ fn skip_next_exec(
         s.set_player_position(Duration::ZERO);
         s.set_playback_state(PlaybackState::Playing);
     }
-    load_current(player, state, statistics, persistence, cache_dir, library);
+    load_current(sink, state, statistics, persistence, cache_dir, library);
 }
 
 /// Test builds compile source opening out entirely: tests assert on state, and test
 /// tracks have no real sources to open.
 #[cfg(test)]
 fn load_current(
-    _player: &rodio::Player,
-    _state: &RwLock<PlayerState>,
+    sink: &Sink,
+    state: &RwLock<PlayerState>,
     _statistics: &Statistics,
     _persistence: &AtomicWriter,
     _cache_dir: &Path,
     _library: &Library,
 ) {
+    // Swap without opening a source: exercises the wiring and keeps `build`/`install`
+    // out of the dead-code lint in test builds. Volume carries over so the shared test
+    // sink stays muted.
+    let fresh = sink.build();
+    fresh.set_volume(state.read().unwrap().player_volume.get());
+    sink.install(fresh);
 }
 
 /// Opens the current track's file and prepares its decoder.
@@ -1689,13 +1729,15 @@ fn open_track_source(
     rodio::Decoder::try_from(file).map_err(|e| e.to_string())
 }
 
-/// Opens the current track and puts it in the sink. Must run on the playback loop
-/// thread: opening may block on storage. Callers leave the state transport as they want
-/// it; this only brings the sink in line with it. A current id the library no longer
-/// resolves stops playback instead of loading.
+/// Opens the current track into a fresh player and makes it the loaded one.
+///
+/// **Note**: Must run on the playback loop thread; opening the file may block on storage.
+///
+/// Callers set the state transport first, and this only brings the sink in line with it. A
+/// current ID the library no longer resolves stops playback instead of loading.
 #[cfg(not(test))]
 fn load_current(
-    player: &rodio::Player,
+    sink: &Sink,
     state: &RwLock<PlayerState>,
     statistics: &Statistics,
     persistence: &AtomicWriter,
@@ -1715,8 +1757,9 @@ fn load_current(
         Ok(resolved) => resolved,
         Err(e) => {
             error!("Could not resolve the current track: {e}");
-            player.stop();
-            player.clear();
+            let current = sink.current();
+            current.stop();
+            current.clear();
             let mut s = state.write().unwrap();
             s.set_playback_state(PlaybackState::Stopped);
             statistics.paused();
@@ -1729,8 +1772,9 @@ fn load_current(
         Ok(source) => source,
         Err(e) => {
             error!("Could not open audio source: {e}");
-            player.stop();
-            player.clear();
+            let current = sink.current();
+            current.stop();
+            current.clear();
             let mut s = state.write().unwrap();
             s.set_playback_state(PlaybackState::Stopped);
             statistics.paused();
@@ -1739,10 +1783,11 @@ fn load_current(
         }
     };
 
-    // Clear before appending: residue from the previous source would block `append` in
-    // `sleep_until_end` forever.
-    player.stop();
-    player.clear();
+    // One append per player is the pattern rodio's asynchronous queue bookkeeping tracks exactly.
+    // Reusing a queue across loads inside one audio drain window loses sources and desyncs the sink
+    // from the state until restart.
+    let player = sink.build();
+    player.set_volume(state.read().unwrap().player_volume.get());
     player.append(source);
     if resume_at > Duration::ZERO
         && let Err(e) = player.try_seek(resume_at)
@@ -1751,4 +1796,5 @@ fn load_current(
         state.write().unwrap().set_player_position(Duration::ZERO);
     }
     player.play();
+    sink.install(player);
 }

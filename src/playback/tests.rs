@@ -525,3 +525,27 @@ fn resuming_a_stopped_queue_with_a_gone_entry_starts_on_the_stopped_track() {
         PlaybackState::Playing
     );
 }
+
+#[test]
+fn every_load_swaps_in_a_fresh_player() {
+    // Regression: sharing one queue across loads desynced the sink from the state with
+    // no recovery short of restart. The fix is one player per load, so a skip must hand
+    // the loop a new one.
+    let _guard = setup_test_env();
+    let player = test_player();
+
+    player
+        .set_queue(custom_queue(test_tracks()))
+        .expect("Couldn't set the queue");
+    player.pump();
+    let before = player.player_handle();
+
+    player.skip_next().expect("Couldn't skip to the next track");
+    player.pump();
+    let after = player.player_handle();
+
+    assert!(
+        !Arc::ptr_eq(&before, &after),
+        "a load must install a fresh rodio player, not reuse the previous queue"
+    );
+}

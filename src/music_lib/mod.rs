@@ -53,8 +53,12 @@ pub enum Error {
     InvalidPlaylistName(String),
     StateWriteFailed(String),
     StateNotReadable(String),
+    /// The music directory is missing or unreadable.
     SourceUnreadable(String),
-    IndexOutOutBounds { index: usize, len: usize },
+    IndexOutOutBounds {
+        index: usize,
+        len: usize,
+    },
 }
 
 impl std::fmt::Display for Error {

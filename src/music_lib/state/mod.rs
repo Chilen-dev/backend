@@ -86,8 +86,7 @@ pub enum Progress {
     Failed(Error),
 }
 
-/// Checks that the music directory can be indexed: the path exists, is a directory, and
-/// can be read.
+/// Fails if the directory is missing, not a directory, or unreadable.
 fn check_music_dir(dir: &Path) -> Result<(), String> {
     let meta = match std::fs::metadata(dir) {
         Ok(meta) => meta,
@@ -220,8 +219,8 @@ mod tests {
         assert!(first.to_string_lossy().contains("corrupt-"));
     }
 
-    // The source path is only checked when the library loads: construction must accept any
-    // path, and neither step may create the directory behind the user's back.
+    // The source path is checked only at load: construction must accept any path, and
+    // neither step may create the directory.
     #[test]
     fn a_missing_music_dir_is_accepted_and_rejected_at_the_load_gate() {
         let base = std::env::temp_dir().join(format!("chilen_music_dir_{}", std::process::id()));
