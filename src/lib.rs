@@ -27,6 +27,17 @@ use crate::{
 pub use config::*;
 pub use event_pipeline::Event;
 
+/// The process-wide allocator on Windows.
+///
+/// Linux keeps glibc's ptmalloc, tamed with `mallopt`/`malloc_trim` (see [`Backend::run`]
+/// and the cover dispatcher); Windows has no equivalent knobs, so it uses mimalloc, whose
+/// options and [`collect`] play those two roles there instead.
+///
+/// [`collect`]: mimalloc::collect
+#[cfg(target_os = "windows")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Why a backend lifecycle operation failed: startup, or the final state flush at shutdown.
 #[derive(Debug)]
 pub enum Error {
@@ -147,6 +158,11 @@ impl Backend {
         unsafe {
             libc::mallopt(libc::M_ARENA_MAX, 1)
         };
+
+        // Freed spans are decommitted back to the OS once they age past purge_delay. Lower it so
+        // worker bursts give their pages back instead of pooling them.
+        #[cfg(target_os = "windows")]
+        mimalloc::option_set(mimalloc::sys::mi_option_purge_delay, 100);
 
         let paths = ResolvedPaths::try_new(config.cache_dir.clone(), config.data_dir.clone())?;
 

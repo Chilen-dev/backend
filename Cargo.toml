@@ -14,7 +14,6 @@ atomic-write-file = "0.3"
 bg-atomic-writer = { path = "bg-atomic-writer" }
 lofty = "0.25.5"
 log = "0.4.35"
-libc = "0.2"
 
 # Using the master branch for OPUS support
 # There's a regression after this commit causing audio popping for some files
@@ -30,6 +29,12 @@ rand = "0.10.3"
 image = { version = "0.25.10", features = [ "serde" ] }
 icu = { version = "2.4.0", default-features = false, features = [ "serde", "compiled_data" ] }
 serde_json = "1.0.154"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+mimalloc = "3.7"
 
 [features]
 mpris = [ "dep:mpris-server", "dep:pollster" ]
