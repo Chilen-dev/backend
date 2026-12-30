@@ -343,6 +343,88 @@ impl Sink {
     }
 }
 
+/// Opens the OS audio sink.
+///
+/// Negotiates the default output device's own config and rodio runs its mixer at that rate,
+/// resampling sources to it, so no sample rate is assumed here. Fallback policy mirrors rodio's
+/// `open_default_sink` - the default device first, then every other output device with alternative
+/// configurations.
+///
+/// Stream errors after the open go through [`stream_error`], keeping audio diagnostics in the app's
+/// logger instead of rodio's direct stderr print.
+fn open_output_sink() -> Result<rodio::MixerDeviceSink, crate::Error> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+
+    fn stream_error(err: rodio::CpalError) {
+        error!("Audio stream error: {err}");
+    }
+
+    let describe = |device: &rodio::Device| {
+        device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "unnamed device".to_owned())
+    };
+
+    let host = rodio::cpal::default_host();
+    let opened = match host.default_output_device() {
+        Some(device) => {
+            let name = describe(&device);
+            rodio::DeviceSinkBuilder::from_device(device)
+                .map(|builder| builder.with_error_callback(stream_error))
+                .and_then(|builder| builder.open_stream())
+                .map(|sink| (sink, name))
+        }
+        None => Err(rodio::DeviceSinkError::NoDevice),
+    }
+    .or_else(|original_err| {
+        let devices = match host.output_devices() {
+            Ok(devices) => devices,
+            Err(e) => {
+                error!("Could not list output devices: {e}");
+                return Err(original_err);
+            }
+        };
+        for device in devices.filter(|dev| {
+            dev.description()
+                .map(|desc| desc.driver().is_some_and(|driver| driver != "null"))
+                .unwrap_or(false)
+        }) {
+            let name = describe(&device);
+            if let Ok(sink) = rodio::DeviceSinkBuilder::from_device(device)
+                .map(|builder| builder.with_error_callback(stream_error))
+                .and_then(|builder| builder.open_sink_or_fallback())
+            {
+                return Ok((sink, name));
+            }
+        }
+        Err(original_err)
+    });
+
+    let (sink, device_name) = opened.map_err(|e| {
+        // thiserror keeps the cpal cause out of `Display`; walk the chain so the
+        // log and the returned error carry why the OS refused the stream.
+        let mut message = e.to_string();
+        let mut cause = std::error::Error::source(&e);
+        while let Some(inner) = cause {
+            message.push_str(": ");
+            message.push_str(&inner.to_string());
+            cause = std::error::Error::source(inner);
+        }
+        error!("Could not open an audio sink: {message}");
+        crate::Error::SinkOpenFailed(message)
+    })?;
+    let config = sink.config();
+    debug!(
+        "Opened audio sink on \"{device_name}\": {} Hz, {} channels, {:?}, {:?} buffer",
+        config.sample_rate().get(),
+        config.channel_count().get(),
+        config.sample_format(),
+        config.buffer_size()
+    );
+    Ok(sink)
+}
+
 pub struct Player {
     sink: Arc<Sink>,
     /// The device sink owning the OS audio stream.
@@ -498,15 +580,13 @@ impl Player {
         }
         trace!("Player state ready!");
 
-        // TODO: This doesn't seem to default to the sample rate of the audio device?
-        // TODO: Allow setting custom sinks
-        let mut handle = match rodio::DeviceSinkBuilder::open_default_sink() {
-            Ok(sink) => sink,
-            Err(e) => {
-                error!("Could not open the default sink: {e}");
-                return Err(crate::Error::SinkOpenFailed(e.to_string()));
-            }
-        };
+        // TODO: Open the sink at the playing track's sample rate when the endpoint takes it
+        // (rates equal, or exclusive mode) to skip resampling entirely. Caveat: WASAPI shared
+        // mode still converts to the engine mix format (cpal uses AUTOCONVERTPCM), so a
+        // mismatched rate only moves the resampler from rodio (poly-linear) to Media Foundation,
+        // and mixed-rate queues reopen the stream per track - glitch risk. Companion lever:
+        // raise rodio's Uniform resampler above Poly::Linear (rubato ships cubic/sinc).
+        let mut handle = open_output_sink()?;
         // Ownership is deliberate (the `device_sink` field keeps the stream alive), so
         // rodio's drop warning would only ever fire at a clean shutdown.
         handle.log_on_drop(false);
