@@ -86,11 +86,14 @@ jobs:
   test-windows:
     name: Test (Windows)
     runs-on: windows-latest
+    strategy:
+      matrix:
+        toolchain: [stable, beta, nightly]
     steps:
     - uses: actions/checkout@v6
 
     - name: Update Rust
-      run: rustup update stable && rustup default stable
+      run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}
 
     # playback tests need a real sink. Runners have no audio device, so that one module is filtered
     # for now.
