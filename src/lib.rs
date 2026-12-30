@@ -17,6 +17,8 @@ use log::{error, info};
 
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::{self, MprisConnection, MprisServer};
+#[cfg(all(feature = "smtc", target_os = "windows"))]
+use crate::playback::smtc::{self, Smtc, SmtcConnection};
 use crate::{
     event_pipeline::EventPipeline,
     music_lib::{Library, covers::CoverCache, sorting::Sorter},
@@ -70,6 +72,9 @@ pub enum Error {
     /// The MPRIS restart cooldown is below the minimum; the payload carries that minimum.
     #[cfg(feature = "mpris")]
     MprisRestartCooldownTooShort(Duration),
+    /// Could not start the SMTC server.
+    #[cfg(all(feature = "smtc", target_os = "windows"))]
+    SmtcLaunchFailed(String),
     /// One or more state flushes failed at shutdown. Each entry is a complete message;
     /// display joins them with `; `.
     FlushFailed(Vec<String>),
@@ -110,6 +115,8 @@ impl std::fmt::Display for Error {
             Error::MprisRestartCooldownTooShort(minimum) => {
                 write!(f, "The MPRIS restart cooldown must be at least {minimum:?}")
             }
+            #[cfg(all(feature = "smtc", target_os = "windows"))]
+            Error::SmtcLaunchFailed(e) => write!(f, "Could not start the SMTC server: {e}"),
             Error::FlushFailed(failures) => write!(f, "{}", failures.join("; ")),
         }
     }
@@ -129,6 +136,9 @@ pub struct Backend {
     #[cfg(feature = "mpris")]
     #[cfg_attr(feature = "mpris", doc = "Handle to the MPRIS server.")]
     pub mpris: mpris::MprisServer,
+    /// Handle to the Windows media integration (SMTC).
+    #[cfg(all(feature = "smtc", target_os = "windows"))]
+    pub smtc: smtc::Smtc,
     /// Handle to the playback module.
     pub player: Arc<Player>,
     /// Handle to the statistics tracking module.
@@ -177,6 +187,11 @@ impl Backend {
         // event doubles as that module's input alongside the frontend's handler. The player
         // revalidates its current entry on the same event: a reload can remove the track
         // that is in play.
+        #[cfg(all(feature = "smtc", target_os = "windows"))]
+        let smtc_connection = SmtcConnection::default();
+        #[cfg(all(feature = "smtc", target_os = "windows"))]
+        let smtc_for_events = smtc_connection.dispatch.clone();
+
         let stats_for_events = statistics.clone();
         let player_slot = Arc::new(OnceLock::<Weak<Player>>::new());
         let player_for_events = Arc::clone(&player_slot);
@@ -194,6 +209,13 @@ impl Backend {
                 {
                     player.refresh_mpris_metadata();
                 }
+            }
+            #[cfg(all(feature = "smtc", target_os = "windows"))]
+            if matches!(
+                event,
+                Event::PlayerStateChanged | Event::CoverExtracted | Event::CoverCachePurged
+            ) {
+                smtc_for_events.refresh();
             }
             handle_event(event);
         });
@@ -255,6 +277,8 @@ impl Backend {
                 events,
                 mpris_connection,
             )?,
+            #[cfg(all(feature = "smtc", target_os = "windows"))]
+            smtc: Smtc::try_new(player.clone(), covers.clone(), smtc_connection)?,
             sorter,
             statistics,
             persistence,

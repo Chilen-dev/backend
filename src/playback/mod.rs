@@ -18,6 +18,8 @@ pub mod config;
 #[cfg(feature = "mpris")]
 pub mod mpris;
 mod queue;
+#[cfg(all(feature = "smtc", target_os = "windows"))]
+pub mod smtc;
 pub(crate) mod state;
 #[cfg(test)]
 mod tests;
@@ -1376,6 +1378,7 @@ fn playback_loop(
                 ticks_since_heartbeat += 1;
                 if ticks_since_heartbeat >= HEARTBEAT_TICKS {
                     ticks_since_heartbeat = 0;
+                    trace!("The playback loop is alive");
                     if state.read().unwrap().is_playing() {
                         statistics.heartbeat();
                     }
@@ -1505,12 +1508,14 @@ fn execute(
             player.clear();
         }
         Command::ValidateCurrent => {
+            trace!("Validating the current track against the library");
             {
                 let mut s = state.write().unwrap();
                 if !s.stop_if_current_gone(library, statistics) {
                     return;
                 }
             }
+            trace!("The current track is gone; stopping the sink");
             player.stop();
             player.clear();
         }
@@ -1738,6 +1743,7 @@ fn execute(
             info!("Restored the cached player state");
             // The sink was created from the empty state's volume, not the restored one.
             player.set_volume(state.read().unwrap().player_volume.get());
+            trace!("The player-state restore command finished");
         }
         // Intercepted by the loop before execution; listed for exhaustiveness only.
         Command::Shutdown => return,
@@ -1824,6 +1830,7 @@ fn load_current(
     cache_dir: &Path,
     library: &Library,
 ) {
+    trace!("Loading the current track into the sink");
     let resolved = {
         let s = state.read().unwrap();
         let Some(id) = s.current_id() else {
@@ -1877,4 +1884,5 @@ fn load_current(
     }
     player.play();
     sink.install(player);
+    trace!("The current track is loaded");
 }
