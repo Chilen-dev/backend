@@ -98,7 +98,7 @@ jobs:
     # playback tests need a real sink. Runners have no audio device, so that one module is filtered
     # for now.
     - name: Run tests with no default features
-      run: cargo test --workspace --no-default-features --features codec-wav -- --skip playback::tests
+      run: cargo test --workspace  --no-default-features --features codec-wav --verbose -- --skip playback::tests
 
     - name: Run tests with default configuration
-      run: cargo test --workspace -- --skip playback::tests
+      run: cargo test --workspace --verbose -- --skip playback::tests
