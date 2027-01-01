@@ -565,7 +565,7 @@ fn dispatcher_loop(
             unsafe { libc::malloc_trim(0) };
         }
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if queued_tasks.is_empty() {
             // A burst has been fully handed out; return the pages it freed.
             // mimalloc's counterpart to malloc_trim: force also empties the thread-local caches the
