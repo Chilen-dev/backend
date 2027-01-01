@@ -70,8 +70,9 @@ feature-depth = 1
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
-    { id = "RUSTSEC-2026-0724", reason = "May be exploited to disrupt the user, Iced dependency" },
-    { id = "RUSTSEC-2026-0740", reason = "May be exploited to cause excessive allocation and crashes, Iced dependency" }
+    { id = "RUSTSEC-2026-0724", reason = "May be exploited to disrupt the user" },
+    { id = "RUSTSEC-2026-0740", reason = "May be exploited to cause excessive allocation and crashes" },
+    { id = "RUSTSEC-2026-0752", reason = "May cause a deadlock" }
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
