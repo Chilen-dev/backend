@@ -10,7 +10,7 @@ The [Chilen](https://github.com/Chilen-dev/chilen) desktop player already uses t
 - **Playback**: shuffle, loop modes, seeking, resume across restarts, and a queue that records where every entry came from.
 - **Covers**: covers and thumbnails extracted lazily, cached on disk, and pruned by retention.
 - **Statistics**: per-day listening history, purgeable on demand.
-- **Events**: a single callback for library, player, progress, and cover changes, plus optional MPRIS (Linux) and SMTC (Windows) desktop integration.
+- **Events**: a single callback for library, player, progress, and cover changes, plus optional MPRIS (Linux), SMTC (Windows) and Now Playing (macOS) desktop integration.
 - **Codecs**: MP3, FLAC, Vorbis, AAC, WAV, and Opus out of the box; `codecs-full` adds all codecs [`rodio`](https://github.com/rustaudio/rodio) supports.
 
 Add it to your `Cargo.toml`:
@@ -27,12 +27,12 @@ chilen_backend = { git = "https://github.com/Chilen-dev/backend" }
 | Linux (glibc) | Yes, built and tested in CI | Yes (MPRIS) | Yes |
 | Other Linux (musl, uClibc, ...) | Yes | Yes (MPRIS) | No |
 | Windows | Yes, built and tested in CI | Yes (SMTC) | Yes |
-| macOS | Unconfirmed | No | No |
+| macOS | Yes, built and tested in CI | Yes (Now Playing) | Yes |
 | Android | Unconfirmed | No | No |
 | iOS | Unconfirmed | No | No |
 
-- **Compiles**: whether a build on the system has been confirmed. Only Linux on glibc and Windows run in CI; the other rows have not been build-verified.
-- **Media Server Support**: whether the system's media server protocol is implemented (eg. MPRIS on Linux, SMTC on Windows).
+- **Compiles**: whether a build on the system has been confirmed. Linux on glibc, Windows and macOS run in CI, the other rows have not been build-verified.
+- **Media Server Support**: whether the system's media server protocol is implemented (eg. MPRIS on Linux, SMTC on Windows, Now Playing on macOS).
 - **Supported**: whether the system is officially supported and maintained.
 
 The backend has an unusual memory profile that allocators often don't like. Startup indexing causes a burst of allocations, and the optional cover extraction causes further bursts. On Linux, only allocators providing the glibc-compatible API are currently supported because of this. Others should work, but the backend may use more memory than usual. On Windows and macOS, the backend embeds mimalloc instead.

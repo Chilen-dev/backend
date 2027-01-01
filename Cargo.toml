@@ -39,8 +39,17 @@ mimalloc = "3.7"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", optional = true, features = [ "Media", "Media_Playback", "Storage", "Storage_Streams", "Win32_System_WinRT" ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = [ "NSImage" ] }
+objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = [ "CFCGTypes" ] }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = [ "NSDictionary", "NSObject", "NSString", "std" ] }
+objc2-media-player = { version = "0.3", optional = true, default-features = false, features = [ "block2", "objc2-app-kit", "objc2-core-foundation", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent", "MPRemoteControlTypes", "std" ] }
+
 [features]
 mpris = [ "dep:mpris-server", "dep:pollster" ]
+now-playing = [ "dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-core-foundation", "dep:objc2-foundation", "dep:objc2-media-player" ]
 smtc = [ "dep:windows", "dep:pollster" ]
 
 codec-mp3 = [ "rodio/mp3" ]

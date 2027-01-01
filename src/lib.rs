@@ -17,6 +17,8 @@ use log::{error, info};
 
 #[cfg(feature = "mpris")]
 use crate::playback::mpris::{self, MprisConnection, MprisServer};
+#[cfg(all(feature = "now-playing", target_os = "macos"))]
+use crate::playback::now_playing::{self, NowPlaying, NowPlayingConnection};
 #[cfg(all(feature = "smtc", target_os = "windows"))]
 use crate::playback::smtc::{self, Smtc, SmtcConnection};
 use crate::{
@@ -75,6 +77,9 @@ pub enum Error {
     /// Could not start the SMTC server.
     #[cfg(all(feature = "smtc", target_os = "windows"))]
     SmtcLaunchFailed(String),
+    /// Could not start the Now Playing server.
+    #[cfg(all(feature = "now-playing", target_os = "macos"))]
+    NowPlayingLaunchFailed(String),
     /// One or more state flushes failed at shutdown. Each entry is a complete message;
     /// display joins them with `; `.
     FlushFailed(Vec<String>),
@@ -117,6 +122,10 @@ impl std::fmt::Display for Error {
             }
             #[cfg(all(feature = "smtc", target_os = "windows"))]
             Error::SmtcLaunchFailed(e) => write!(f, "Could not start the SMTC server: {e}"),
+            #[cfg(all(feature = "now-playing", target_os = "macos"))]
+            Error::NowPlayingLaunchFailed(e) => {
+                write!(f, "Could not start the Now Playing server: {e}")
+            }
             Error::FlushFailed(failures) => write!(f, "{}", failures.join("; ")),
         }
     }
@@ -139,6 +148,9 @@ pub struct Backend {
     /// Handle to the Windows media integration (SMTC).
     #[cfg(all(feature = "smtc", target_os = "windows"))]
     pub smtc: smtc::Smtc,
+    /// Handle to the macOS media integration (Now Playing).
+    #[cfg(all(feature = "now-playing", target_os = "macos"))]
+    pub now_playing: now_playing::NowPlaying,
     /// Handle to the playback module.
     pub player: Arc<Player>,
     /// Handle to the statistics tracking module.
@@ -191,6 +203,10 @@ impl Backend {
         let smtc_connection = SmtcConnection::default();
         #[cfg(all(feature = "smtc", target_os = "windows"))]
         let smtc_for_events = smtc_connection.dispatch.clone();
+        #[cfg(all(feature = "now-playing", target_os = "macos"))]
+        let now_playing_connection = NowPlayingConnection::default();
+        #[cfg(all(feature = "now-playing", target_os = "macos"))]
+        let now_playing_for_events = now_playing_connection.dispatch.clone();
 
         let stats_for_events = statistics.clone();
         let player_slot = Arc::new(OnceLock::<Weak<Player>>::new());
@@ -216,6 +232,13 @@ impl Backend {
                 Event::PlayerStateChanged | Event::CoverExtracted | Event::CoverCachePurged
             ) {
                 smtc_for_events.refresh();
+            }
+            #[cfg(all(feature = "now-playing", target_os = "macos"))]
+            if matches!(
+                event,
+                Event::PlayerStateChanged | Event::CoverExtracted | Event::CoverCachePurged
+            ) {
+                now_playing_for_events.refresh();
             }
             handle_event(event);
         });
@@ -279,6 +302,12 @@ impl Backend {
             )?,
             #[cfg(all(feature = "smtc", target_os = "windows"))]
             smtc: Smtc::try_new(player.clone(), covers.clone(), smtc_connection)?,
+            #[cfg(all(feature = "now-playing", target_os = "macos"))]
+            now_playing: NowPlaying::try_new(
+                player.clone(),
+                covers.clone(),
+                now_playing_connection,
+            )?,
             sorter,
             statistics,
             persistence,

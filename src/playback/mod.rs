@@ -17,6 +17,8 @@
 pub mod config;
 #[cfg(feature = "mpris")]
 pub mod mpris;
+#[cfg(all(feature = "now-playing", target_os = "macos"))]
+pub mod now_playing;
 mod queue;
 #[cfg(all(feature = "smtc", target_os = "windows"))]
 pub mod smtc;
