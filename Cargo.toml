@@ -34,7 +34,7 @@ serde_json = "1.0.154"
 libc = "0.2"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-mimalloc = "3.7"
+mimalloc = { version = "3.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", optional = true, features = [ "Media", "Media_Playback", "Storage", "Storage_Streams", "Win32_System_WinRT" ] }
@@ -51,6 +51,8 @@ objc2-media-player = { version = "0.3", optional = true, default-features = fals
 mpris = [ "dep:mpris-server", "dep:pollster" ]
 now-playing = [ "dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-core-foundation", "dep:objc2-foundation", "dep:objc2-media-player" ]
 smtc = [ "dep:windows", "dep:pollster" ]
+# Process-wide allocator on Windows and macOS.
+mimalloc = [ "dep:mimalloc" ]
 
 codec-mp3 = [ "rodio/mp3" ]
 codec-vorbis = [ "rodio/vorbis" ]
@@ -86,7 +88,7 @@ codecs-full = [
   "codec-mpa",
 ]
 
-default = [ "codecs-standard" ]
+default = [ "codecs-standard", "mimalloc" ]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

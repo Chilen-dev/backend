@@ -81,11 +81,12 @@ jobs:
 
       # clippy only type-checks, so the Windows and macOS targets can be checked from Linux without
       # a linker or platform SDK.
+      # mimalloc is excluded: its C code needs the target's compiler/SDK, which Linux lacks.
       - name: Run clippy for Windows
-        run: cargo clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings
+        run: cargo clippy --workspace --all-targets --features mpris,now-playing,smtc,codecs-full --target x86_64-pc-windows-msvc -- -D warnings
 
       - name: Run clippy for macOS
-        run: cargo clippy --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
+        run: cargo clippy --workspace --all-targets --features mpris,now-playing,smtc,codecs-full --target aarch64-apple-darwin -- -D warnings
 
   test-windows:
     name: Test (Windows)
@@ -105,7 +106,7 @@ jobs:
     # for now.
     - name: Run tests with no default features
       if: matrix.toolchain == 'stable'
-      run: cargo test --workspace  --no-default-features --features codec-wav --verbose -- --skip playback::tests
+      run: cargo test --workspace  --no-default-features --features codec-wav--verbose -- --skip playback::tests
 
     - name: Run tests with default configuration
       run: cargo test --workspace --verbose -- --skip playback::tests

@@ -34,11 +34,12 @@ pub use event_pipeline::Event;
 /// The process-wide allocator on Windows and macOS.
 ///
 /// Linux keeps glibc's ptmalloc, tamed with `mallopt`/`malloc_trim` (see [`Backend::run`]
-/// and the cover dispatcher). Windows and macOS have no equivalent knobs, so they embed
-/// mimalloc in the binary, whose options and [`collect`] play those two roles there instead.
+/// and the cover dispatcher). Windows and macOS have no equivalent knobs, so with the
+/// `mimalloc` feature they embed mimalloc in the binary, whose options and [`collect`] play
+/// those two roles there instead.
 ///
 /// [`collect`]: mimalloc::collect
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(all(feature = "mimalloc", any(target_os = "windows", target_os = "macos")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -183,7 +184,7 @@ impl Backend {
 
         // Freed spans are decommitted back to the OS once they age past purge_delay. Lower it so
         // worker bursts give their pages back instead of pooling them.
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(all(feature = "mimalloc", any(target_os = "windows", target_os = "macos")))]
         mimalloc::option_set(mimalloc::sys::mi_option_purge_delay, 100);
 
         let paths = ResolvedPaths::try_new(config.cache_dir.clone(), config.data_dir.clone())?;
