@@ -83,10 +83,10 @@ jobs:
       # a linker or platform SDK.
       # mimalloc is excluded: its C code needs the target's compiler/SDK, which Linux lacks.
       - name: Run clippy for Windows
-        run: cargo clippy --workspace --all-targets --features mpris,now-playing,smtc,codecs-full --target x86_64-pc-windows-msvc -- -D warnings
+        run: cargo clippy --workspace --all-targets --no-default-features --features mpris,now-playing,smtc,codecs-full --target x86_64-pc-windows-msvc -- -D warnings
 
       - name: Run clippy for macOS
-        run: cargo clippy --workspace --all-targets --features mpris,now-playing,smtc,codecs-full --target aarch64-apple-darwin -- -D warnings
+        run: cargo clippy --workspace --all-targets --no-default-features --features mpris,now-playing,smtc,codecs-full --target aarch64-apple-darwin -- -D warnings
 
   test-windows:
     name: Test (Windows)
