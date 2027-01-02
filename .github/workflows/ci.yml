@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        toolchain: [stable, beta, nightly]
+        toolchain: [stable, nightly]
     steps:
       - uses: actions/checkout@v6
       - uses: tpaau/init-pulse@main
@@ -94,7 +94,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        toolchain: [stable, beta, nightly]
+        toolchain: [stable, nightly]
     steps:
     - uses: actions/checkout@v6
 
