@@ -69,25 +69,22 @@ jobs:
 
       - run: rustup component add clippy
 
+      - name: Add cross-check targets
+        run: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
+
       - name: Run clippy with all features
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Run clippy with no default features
         run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
-  clippy-windows:
-    name: Clippy (Windows)
-    runs-on: windows-latest
-    steps:
-    - uses: actions/checkout@v6
+      # clippy only type-checks, so the Windows and macOS targets can be checked
+      # from Linux without a linker or platform SDK.
+      - name: Run clippy for Windows
+        run: cargo clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings
 
-    - name: Update Rust
-      run: rustup update stable && rustup default stable
-
-    - uses: Swatinem/rust-cache@v2
-
-    - name: Run clippy with all features
-      run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run clippy for macOS
+        run: cargo clippy --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
 
   test-windows:
     name: Test (Windows)
