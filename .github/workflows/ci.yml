@@ -40,6 +40,8 @@ jobs:
       - name: Update Rust
         run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Build the project
         run: cargo build --verbose
 
@@ -63,6 +65,8 @@ jobs:
       - name: Update Rust
         run: rustup update stable && rustup default stable
 
+      - uses: Swatinem/rust-cache@v2
+
       - run: rustup component add clippy
 
       - name: Run clippy with all features
@@ -80,6 +84,8 @@ jobs:
     - name: Update Rust
       run: rustup update stable && rustup default stable
 
+    - uses: Swatinem/rust-cache@v2
+
     - name: Run clippy with all features
       run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -94,6 +100,8 @@ jobs:
 
     - name: Update Rust
       run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}
+
+    - uses: Swatinem/rust-cache@v2
 
     # playback tests need a real sink. Runners have no audio device, so that one module is filtered
     # for now.
