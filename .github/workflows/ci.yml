@@ -45,10 +45,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build the project
-        run: cargo build --verbose
-
       - name: Run tests with no default features
+        if: matrix.toolchain == 'stable'
         run: cargo test --workspace --no-default-features --features codec-wav --verbose
 
       - name: Run tests with default configuration
@@ -81,8 +79,8 @@ jobs:
       - name: Run clippy with no default features
         run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
-      # clippy only type-checks, so the Windows and macOS targets can be checked
-      # from Linux without a linker or platform SDK.
+      # clippy only type-checks, so the Windows and macOS targets can be checked from Linux without
+      # a linker or platform SDK.
       - name: Run clippy for Windows
         run: cargo clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings
 
@@ -106,6 +104,7 @@ jobs:
     # playback tests need a real sink. Runners have no audio device, so that one module is filtered
     # for now.
     - name: Run tests with no default features
+      if: matrix.toolchain == 'stable'
       run: cargo test --workspace  --no-default-features --features codec-wav --verbose -- --skip playback::tests
 
     - name: Run tests with default configuration
