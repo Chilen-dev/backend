@@ -115,7 +115,7 @@ jobs:
     # for now.
     - name: Run tests with no default features
       if: matrix.toolchain == 'stable'
-      run: cargo test --workspace  --no-default-features --features codec-wav--verbose -- --skip playback::tests
+      run: cargo test --workspace  --no-default-features --features codec-wav --verbose -- --skip playback::tests
 
     - name: Run tests with default configuration
       run: cargo test --workspace --verbose -- --skip playback::tests
