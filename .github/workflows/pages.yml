@@ -2,6 +2,7 @@
 name: Deploy static content to Pages
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
   DEPS_APT: libasound2-dev
   RUSTDOCFLAGS: --cfg docsrs
 
