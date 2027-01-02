@@ -54,6 +54,8 @@ jobs:
 
       - name: Generate rustdoc documentation
         run: |
+          # The restored cache can carry pages for items that no longer exist.
+          rm -rf target/doc
           cargo +nightly doc --no-deps -p chilen_backend -p bg-atomic-writer --all-features
           mkdir -p publish/
           cp -r ./site/* ./publish/
