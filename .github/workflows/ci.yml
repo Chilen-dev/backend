@@ -120,3 +120,27 @@ jobs:
 
     - name: Run tests with default configuration
       run: cargo test --workspace --verbose -- --skip playback::tests
+
+  test-macos:
+    name: Test (macOS)
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, nightly]
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Update Rust
+      run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}
+
+    - uses: Swatinem/rust-cache@v2
+
+    # playback tests need a real sink. Runners have no audio device, so that one module is filtered
+    # for now.
+    - name: Run tests with no default features
+      if: matrix.toolchain == 'stable'
+      run: cargo test --workspace --no-default-features --features codec-wav --verbose -- --skip playback::tests
+
+    - name: Run tests with default configuration
+      run: cargo test --workspace --verbose --features now-playing -- --skip playback::tests
