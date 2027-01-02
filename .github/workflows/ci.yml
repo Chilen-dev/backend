@@ -8,8 +8,11 @@ env:
   # Debug info is most of the target folder's size and link time; CI has no use for it.
   CARGO_PROFILE_DEV_DEBUG: 0
   DEPS_APT: libasound2-dev
+# A newer push to a pull request cancels the older run. Push runs each get a group of their
+# own so they are never queued or cancelled: the release workflow waits for CI on the
+# tagged commit and treats a cancelled run as a failure.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.ref) || format('ci-run-{0}', github.run_id) }}
   cancel-in-progress: true
 
 jobs:
